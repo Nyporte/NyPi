@@ -1,12 +1,12 @@
 // What waits on the user, drawn (decision D146): the mark every such thing wears while it waits,
 // and the card of each kind with its answer on it: an approval, a machine or a browser asking to
-// join, a task's own question (only where no chat is in front), and the alerts. The Live view sets
-// them in the conversation as entities of Lucia's (views/live/Waiting.tsx); Health's Devices shows
-// the join requests with the same card. An answer that went through shows on its card at once
+// join, and the alerts. A task is never one (decision D152): what it asks is the Principal's to
+// decide, or to ask in the conversation. The Live view sets them in the conversation as entities
+// of Lucia's (views/live/Waiting.tsx); Health's Devices shows the join requests with the same card. An answer that went through shows on its card at once
 // ("已允许"), with nothing left to click twice, until the card leaves with the board's next snapshot.
 // Every colour is a class: nothing here writes a `style`.
 import clsx from "clsx";
-import { ArrowUpRight, Check, Globe, Laptop, MessageSquareReply, ShieldAlert, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, Check, Globe, Laptop, ShieldAlert, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { act } from "@/api/client";
@@ -14,8 +14,6 @@ import type { Action, InboxItem } from "@/api/types";
 import { ago, until } from "@/lib/format";
 import { isComposing } from "@/lib/keys";
 import { useNowTick } from "@/lib/useApi";
-import { stuckWords } from "@/lib/words";
-import { Markdown } from "../Markdown";
 import { Button } from "../ui";
 
 type Of<K extends InboxItem["kind"]> = Extract<InboxItem, { kind: K }>;
@@ -231,38 +229,6 @@ export function JoinRequests({ items }: { items: Of<"join">[] }) {
 function JoinRequest({ item }: { item: Of<"join"> }) {
   const [answered, answer] = useAnswer();
   return <JoinCard item={item} answered={answered} answer={answer} eyebrow />;
-}
-
-/** A task that waits on the user, or stopped moving, where no chat is in front to ask for it:
- * answered in the conversation (Answer puts the task's name in the message box), opened, or
- * dismissed until it asks again. */
-export function TaskCard({ item, onAnswer, onDismiss }: { item: Of<"blocked" | "stuck">; onAnswer?: (text: string) => void; onDismiss: () => unknown }) {
-  const blocked = item.kind === "blocked";
-  return (
-    <Card>
-      <p className="truncate text-sm text-ink-3" title={item.task.goal}>
-        {item.task.goal}
-      </p>
-      {/* The worker's words, in Markdown; where it left none, what its standing says. */}
-      <Markdown className="mt-1.5" text={blocked ? item.question : item.note || stuckWords(item.state)} />
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        {onAnswer && (
-          <Button variant={blocked ? "primary" : undefined} size="sm" onClick={() => onAnswer(`关于任务「${item.task.goal}」(${item.task.id})：`)}>
-            <MessageSquareReply className="h-3.5 w-3.5" />
-            {blocked ? "回答" : "告诉 Lucia"}
-          </Button>
-        )}
-        <Link to={`/task/${encodeURIComponent(item.task.id)}`} className="btn btn-sm">
-          查看任务
-          <ArrowUpRight className="h-3.5 w-3.5" />
-        </Link>
-        <span className="flex-1" />
-        <Button size="sm" variant="quiet" onClick={onDismiss} busyLabel="忽略中…" title="从待你处理中移除；任务再次提问时会重新出现">
-          忽略
-        </Button>
-      </div>
-    </Card>
-  );
 }
 
 /** The alerts, a row each with its own Dismiss. Each row has the DOM id `anchor` gives it, and the

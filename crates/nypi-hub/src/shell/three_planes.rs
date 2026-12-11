@@ -1,19 +1,19 @@
 //! Chat, the Principal, and the task pool's workers behind the shell (decision D84): what
-//! `chat::start` assembles. Chat on the fast model answers at once; the Principal decides and
-//! starts tasks; the workers act. A message goes to chat, never straight to a worker, so the user
-//! is answered while work is under way, and nothing here waits for a task: the runtime's own
-//! commands and the user's shell commands run on the worker's runtime once it is idle, off the
-//! shell's loop.
+//! `chat::start` assembles, and what every conversation runs on (decision D152). Chat answers at
+//! once; the Principal decides and starts tasks; the workers act. A message goes to chat, never
+//! straight to a worker, so the user is answered while work is under way, and nothing here waits
+//! for a task: the runtime's own commands and the user's shell commands run on the worker's
+//! runtime once it is idle, off the shell's loop.
 //!
-//! What differs on the wire: records from a module carry `"module": "chat"` or `"worker"`;
-//! `chat_settled` ends a chat reply (`working` says whether more is to come of that very exchange,
-//! whatever else runs), and each record of a piece of work carries its trace (decision D136); `chat_cancelled` takes back a reply that had begun to
-//! show and was set aside for the user's message (decision D101); `task_started` begins a worker
-//! task; `user_said` is a message of the user's as it was taken, for interfaces that show what
-//! others said. A prompt that is not the user's words (`"source"`) skips chat: a fired schedule's
-//! prompt and webhook material wake the Principal (`P1`), a Global Duty Review asked for by hand
-//! is its `P2` activation (decision D145; the ones that fall due by the clocks it starts
-//! itself), and the rest goes to a worker, after what runs.
+//! On the wire: records from a module carry `"module": "chat"` or `"worker"`; `chat_settled` ends
+//! a chat reply (`working` says whether more is to come of that very exchange, whatever else
+//! runs), and each record of a piece of work carries its trace (decision D136); `chat_cancelled`
+//! takes back a reply that had begun to show and was set aside for the user's message (decision
+//! D101); `task_started` begins a worker task; `user_said` is a message of the user's as it was
+//! taken, for interfaces that show what others said. A prompt that is not the user's words
+//! (`"source"`) skips chat: a fired schedule's prompt and webhook material wake the Principal
+//! (`P1`), a Global Duty Review asked for by hand is its `P2` activation (decision D145; the ones
+//! that fall due by the clocks it starts itself), and the rest goes to a worker, after what runs.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -43,11 +43,11 @@ use crate::records::{
 };
 
 /// How often an idle conversation looks for reflections that have finished, to say what they
-/// learned (the worker alone says it whenever it waits for a command).
+/// learned (the worker alone, behind `nypi rpc`, says it whenever it waits for a command).
 const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Serve a thread with chat in front until its command stream closes. `interrupted` are the
-/// tasks its conversation's last process left; the newest is resumed before anything else.
+/// Serve a conversation until its command stream closes. `interrupted` are the tasks its last
+/// process left; the newest is resumed before anything else.
 pub async fn serve(
     mut runtime: Runtime,
     commands: mpsc::UnboundedReceiver<String>,
@@ -58,14 +58,7 @@ pub async fn serve(
 ) -> Vec<String> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
-    let (chat, events) = match chat::start(runtime, options) {
-        Ok(started) => started,
-        Err(error) => {
-            let message = format!("This conversation could not start its chat module: {error:#}");
-            shell.records.emit(alert_record(&Alert::new(AlertLevel::Error, message)));
-            return Vec::new();
-        }
-    };
+    let (chat, events) = chat::start(runtime, options);
     if let Some(note) = nypi_core::worker::resume_interrupted(chat.worker(), &interrupted) {
         shell.records.emit(alert_record(&Alert::new(AlertLevel::Notice, note)));
     }
@@ -442,7 +435,7 @@ impl Planes for ThreePlanes {
     }
 
     fn state(&self) -> Value {
-        json!({ "isStreaming": self.chat.pool().running() > 0, "chat": true })
+        json!({ "isStreaming": self.chat.pool().running() > 0 })
     }
 
     /// On the worker once it is idle, off the loop. One that leaves the worker on another
@@ -497,7 +490,7 @@ mod tests {
 
     /// Every record until the exchange the command `id` began is over, as an interface follows it.
     async fn exchange(records: &mut mpsc::UnboundedReceiver<Value>, id: &str) -> Vec<Value> {
-        let mut tracker = nypi_hub_proto::ExchangeTracker::new(true);
+        let mut tracker = nypi_hub_proto::ExchangeTracker::new();
         tracker.sent(id, ());
         let mut seen = Vec::new();
         loop {
@@ -522,9 +515,9 @@ mod tests {
         }
     }
 
-    /// A thread with chat on a scripted fast model and the worker on a scripted strong one.
+    /// A conversation's runtime, whose worker is scripted by `worker`; chat and the Principal
+    /// get scripts of their own (`options`, `with_principal`).
     fn thread(home: &std::path::Path, work: &std::path::Path, worker: &FauxProvider) -> Runtime {
-        std::fs::write(home.join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
         Runtime::new(RuntimeOptions {
             cwd: work.to_path_buf(),
             paths: Some(Paths { home: home.to_path_buf() }),
@@ -538,7 +531,7 @@ mod tests {
     }
 
     fn options(chat: &FauxProvider) -> ChatOptions {
-        ChatOptions { model: None, stream_fn: Some(chat.stream_fn()), ..Default::default() }
+        ChatOptions { stream_fn: Some(chat.stream_fn()), ..Default::default() }
     }
 
     fn with_principal(chat: &FauxProvider, principal: &FauxProvider) -> ChatOptions {
@@ -659,8 +652,8 @@ mod tests {
         assert_eq!((task.state, task.owner.as_str(), task.origin.as_str()), (TaskState::Done, "worker", "hub"));
 
         send(json!({ "id": 4, "type": "get_state" }));
-        assert_eq!(next_of(&mut records, "response").await["data"], json!({ "isStreaming": false, "chat": true }));
-        // The session tree is the worker's runtime's, with chat in front as without it.
+        assert_eq!(next_of(&mut records, "response").await["data"], json!({ "isStreaming": false }));
+        // The session tree is the worker's runtime's: chat in front takes no command away.
         send(json!({ "id": 5, "type": "fork" }));
         assert_eq!(next_of(&mut records, "response").await["error"], "entryId is required");
         drop(commands);
@@ -890,11 +883,11 @@ mod tests {
             .expect("the loop ended")
     }
 
-    /// With chat in front, the commands of the worker-only loop still work: the runtime's own
+    /// A conversation takes the commands the worker alone takes (`nypi rpc`): the runtime's own
     /// commands run on the worker once it is idle, `bash` too, and a follow-up while idle is
     /// the next message (decision D72).
     #[tokio::test]
-    async fn chat_in_front_takes_every_command_the_worker_only_loop_takes() {
+    async fn a_conversation_takes_every_command_the_worker_alone_takes() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let chat = FauxProvider::new(vec![FauxResponse::text("Noted.")]);
         let worker = FauxProvider::new(vec![]);
@@ -931,7 +924,6 @@ mod tests {
     #[tokio::test]
     async fn chat_remembers_the_conversation_after_it_is_opened_again() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
         let chat = FauxProvider::new(vec![FauxResponse::text("Noted: blue."), FauxResponse::text("Blue.")]);
         let worker = FauxProvider::new(vec![]);
         let open = |session| {
@@ -970,7 +962,7 @@ mod tests {
     #[tokio::test]
     async fn a_report_under_review_is_held_and_then_told_or_shown() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let settings = json!({ "chat": { "model": "faux/faux-1", "review": "always" } });
+        let settings = json!({ "chat": { "review": "always" } });
         std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
         let said = |ctx: &nypi_ai::Context| {
             ctx.messages

@@ -5,8 +5,8 @@
 //! one that takes the goals first; `nypi dmn`, the name the command had before, still reaches
 //! both. A review is the Principal's alone: the hub's Principal is asked (`asked`) for the same
 //! activation its clocks start, it records it, and what it has to say comes through chat. Where
-//! there is no Principal to ask (no chat model, no hub running, `--standalone`), no review runs,
-//! and `no_principal` says why and what would give one.
+//! there is no Principal to ask (no hub running, or `--standalone`), no review runs, and
+//! `no_principal` says why and what would give one.
 
 use chrono::Utc;
 use nypi_core::config::{Paths, Settings};
@@ -81,12 +81,6 @@ fn status_at(paths: &Paths, settings: &Settings, now: chrono::DateTime<Utc>) -> 
             "Turn it on in the board's Settings, or with {{ \"globalReview\": {{ \"enabled\": true }} }} in \
              ~/.nypi/settings.json."
         );
-    } else if settings.chat.model.is_none() {
-        // The review is the Principal's, and there is none without a chat model in front.
-        nypi_hub::outln!(
-            "No chat model is set (chat.model): a review runs on the Principal, which needs one, so none starts \
-             until it is set."
-        );
     }
     Ok(0)
 }
@@ -101,8 +95,8 @@ fn came_to(outcome: Outcome) -> &'static str {
 }
 
 /// Ask the Principal of the hub running here for the review. None when there is none to ask (no
-/// hub, or no chat in front of its conversation): no review runs then (`no_principal`). A hub
-/// that has a review under way already refuses a second, which is the error handed back.
+/// hub runs here): no review runs then (`no_principal`). A hub that has a review under way
+/// already refuses a second, which is the error handed back.
 pub async fn asked(paths: &Paths, review: Review) -> anyhow::Result<Option<i32>> {
     let source = serde_json::to_value(review.source())?;
     let taken = crate::client::ask_review(paths, &review.words(paths), &source, review.origin()).await?;
@@ -113,28 +107,17 @@ pub async fn asked(paths: &Paths, review: Review) -> anyhow::Result<Option<i32>>
 }
 
 /// Why nobody took a review asked for by hand, and what would. A Global Duty Review is the
-/// Principal's alone (decision D149): it runs where a chat model is set and the hub is up, and
-/// nowhere else, so there is nothing to fall back to and the first thing missing is named.
-pub fn no_principal(chat_model: bool, standalone: bool, hub_running: bool) -> String {
-    let runs_on = "A Global Duty Review runs on the Principal";
-    if !chat_model {
-        format!(
-            "{runs_on}, and there is no Principal without a chat model. Set one (chat.model, in the board's \
-             Settings or in ~/.nypi/settings.json), start the hub again, and ask once more."
-        )
-    } else if standalone {
-        format!("{runs_on}, which is the hub's: --standalone has none to ask. Ask without it.")
-    } else if !hub_running {
-        format!(
-            "{runs_on}, which is the hub's, and no hub is running here. Start it with `nypi hub up`: it reviews by \
-             itself ({}), and `nypi review run` asks for one now.",
+/// Principal's alone (decision D149): it runs in the hub, and nowhere else, so there is nothing to
+/// fall back to and what is missing is named.
+pub fn no_principal(standalone: bool) -> String {
+    let runs_on = "A Global Duty Review runs on the Principal, which is the hub's";
+    match standalone {
+        true => format!("{runs_on}: --standalone has none to ask. Ask without it."),
+        false => format!(
+            "{runs_on}, and no hub is running here. Start it with `nypi hub up`: it reviews by itself ({}), and \
+             `nypi review run` asks for one now.",
             cadence()
-        )
-    } else {
-        format!(
-            "{runs_on}, and the hub here was started with no chat model in front of its conversation. Start the hub \
-             again so the chat model in the settings applies, and ask once more."
-        )
+        ),
     }
 }
 
@@ -156,25 +139,18 @@ mod tests {
     }
 
     /// Where no Principal is, a review asked for by hand says so (decision D149): that a review
-    /// runs on the Principal, and the first thing that is missing for one, the chat model before
-    /// anything else.
+    /// runs on the Principal, and what is missing for one. No model of chat's own is among it
+    /// (decision D152).
     #[test]
     fn a_review_with_no_principal_says_what_it_needs() {
-        for (standalone, hub_running) in [(false, false), (false, true), (true, false), (true, true)] {
-            let said = no_principal(false, standalone, hub_running);
-            assert!(said.starts_with("A Global Duty Review runs on the Principal"), "{said}");
-            assert!(said.contains("no Principal without a chat model") && said.contains("chat.model"), "{said}");
-        }
-        let standalone = no_principal(true, true, true);
+        let standalone = no_principal(true);
         assert!(standalone.contains("--standalone has none to ask"), "{standalone}");
-        let no_hub = no_principal(true, false, false);
+        let no_hub = no_principal(false);
         assert!(no_hub.contains("no hub is running here") && no_hub.contains("`nypi hub up`"), "{no_hub}");
         assert!(no_hub.contains("every 10 minutes while no task runs") && no_hub.contains("`nypi review run`"));
-        let no_chat_in_front = no_principal(true, false, true);
-        assert!(no_chat_in_front.contains("started with no chat model in front"), "{no_chat_in_front}");
-        for said in [standalone, no_hub, no_chat_in_front] {
+        for said in [standalone, no_hub] {
             assert!(said.starts_with("A Global Duty Review runs on the Principal"), "{said}");
-            assert!(!said.contains("dmn") && !said.contains("daemon"), "{said}");
+            assert!(!said.contains("dmn") && !said.contains("daemon") && !said.contains("chat"), "{said}");
         }
     }
 
@@ -205,9 +181,9 @@ mod tests {
         assert!(said.contains("Today: 1 review, 0 tokens."), "{said}");
         assert!(said.contains("quiet → nothing to do"), "{said}");
         assert!(said.contains("Global Duty Review: off") && said.contains("\"globalReview\""), "{said}");
-        // On, with no chat model: no review starts, and nothing offers to run one another way.
-        assert!(said.contains("a review runs on the Principal, which needs one"), "{said}");
-        assert!(!said.contains("runs one now") && !said.contains("dmn"), "{said}");
+        // On, with only the work's model set: the Principal reviews on it (decision D152), so
+        // nothing is said to be missing, and nothing offers to run a review another way.
+        assert!(!said.contains("chat") && !said.contains("runs one now") && !said.contains("dmn"), "{said}");
 
         // A day of many reviews and tokens reads as what it is, with nothing said to have stopped.
         for _ in 0..150 {

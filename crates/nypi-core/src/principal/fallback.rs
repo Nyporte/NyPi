@@ -134,7 +134,7 @@ impl Runner {
     /// What `activation` runs on, as the settings say now. `agent` holds its transcript. An
     /// activation that goes to NyPi's own loop stays there, and lets its session go.
     pub(super) fn engine(&mut self, activation: &mut Activation, agent: &mut Agent) -> Engine {
-        let settings = self.parts.live.as_ref().map(|live| live.settings.settings());
+        let settings = self.parts.live.as_ref().map(|live| live.settings().settings());
         let engine = settings.and_then(|settings| self.acp_engine(activation, agent, &settings));
         match engine {
             Some(acp) => Engine::Acp(Box::new(acp)),
@@ -183,7 +183,7 @@ impl Runner {
             .parts
             .live
             .as_ref()
-            .and_then(|live| live.settings.thinking_of(crate::live_settings::SlotId::Principal));
+            .and_then(|live| live.settings().thinking_of(crate::live_settings::SlotId::Principal));
         let plan = Plan {
             agent: name,
             startup: Duration::from_secs(profile.startup_timeout_seconds.max(1)),

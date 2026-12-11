@@ -6,9 +6,11 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{TaskRef, TaskStanding};
+use crate::TaskRef;
 
-/// Something that waits on the user.
+/// Something that waits on the user. A task's own question or standstill is never one (decisions
+/// D146, D152): it is the Principal's to decide, or to ask as a `Decision`, and what the watchdog
+/// finds of a task comes as an `Alert`.
 #[cfg_attr(test, derive(ts_rs::TS), ts(as = "wire::Keyed"))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum InboxItem {
@@ -27,15 +29,9 @@ pub enum InboxItem {
     /// D146): chat's turn `turn_id`, in which the Principal asked for a decision, with answers
     /// to pick from (`choices`, their labels in order) or a question in words (`question`). It
     /// is that turn and no copy of it: the page marks the turn's own bubble, and the item goes
-    /// once the user says anything after the turn, or dismisses it. Only where chat is in front,
-    /// and only while the conversation as the page is sent it still holds the turn.
+    /// once the user says anything after the turn, or dismisses it. Only while the conversation
+    /// as the page is sent it still holds the turn.
     Decision { turn_id: String, headline: String, question: Option<String>, choices: Vec<String>, since: String },
-    /// A task ended asking the user something. Only where no chat is in front (decision D146):
-    /// with one, a task's question is the Principal's to decide or to ask as a `Decision`.
-    Blocked { task: TaskRef, question: String, since: String },
-    /// A task stopped making progress (`stalled`), or its process died before it finished
-    /// (`interrupted`). Only where no chat is in front, like `Blocked`.
-    Stuck { task: TaskRef, state: TaskStanding, note: String, since: String },
     /// An alert the user has not acknowledged; `record` names the record that raised it.
     Alert { record: String, level: String, message: String, since: String },
     /// A machine or browser asks to join the hub (decision D93): admit it if its code is the one
@@ -49,10 +45,6 @@ impl InboxItem {
         match self {
             InboxItem::Approval { id, .. } => format!("approval:{id}"),
             InboxItem::Decision { turn_id, .. } => format!("decision:{turn_id}"),
-            // With when it began: a task that is answered and blocks again asks anew, even after
-            // the user dismissed its last question.
-            InboxItem::Blocked { task, since, .. } => format!("blocked:{}@{since}", task.id),
-            InboxItem::Stuck { task, since, .. } => format!("stuck:{}@{since}", task.id),
             InboxItem::Alert { record, .. } => format!("alert:{record}"),
             InboxItem::Join { id, .. } => format!("join:{id}"),
         }
@@ -100,7 +92,7 @@ mod wire {
     use serde::{Deserialize, Serialize};
 
     use super::InboxItem;
-    use crate::{TaskRef, TaskStanding};
+    use crate::TaskRef;
 
     /// An item's fields as the wire has them, without its key: serde's `remote` keeps these
     /// variants and fields checked against `InboxItem`'s at compile time.
@@ -124,17 +116,6 @@ mod wire {
             question: Option<String>,
             #[serde(default)]
             choices: Vec<String>,
-            since: String,
-        },
-        Blocked {
-            task: TaskRef,
-            question: String,
-            since: String,
-        },
-        Stuck {
-            task: TaskRef,
-            state: TaskStanding,
-            note: String,
             since: String,
         },
         Alert {
@@ -173,16 +154,24 @@ mod tests {
 
     #[test]
     fn every_item_carries_its_key_and_reads_without_one() {
-        let task = TaskRef { id: "t1".into(), goal: "g".into() };
-        let blocked = InboxItem::Blocked { task, question: "which?".into(), since: "2026-11-30T09:00:00Z".into() };
-        let wire = serde_json::to_value(&blocked).unwrap();
-        assert_eq!(wire["key"], "blocked:t1@2026-11-30T09:00:00Z");
-        assert_eq!(wire["kind"], "blocked");
-        assert_eq!(serde_json::from_value::<InboxItem>(wire.clone()).unwrap(), blocked);
+        let approval = InboxItem::Approval {
+            id: "ap-1".into(),
+            process: "p1".into(),
+            agent: "lucia".into(),
+            tool: "bash".into(),
+            summary: "git push".into(),
+            reason: "pushes to a remote".into(),
+            task: Some(TaskRef { id: "t1".into(), goal: "g".into() }),
+            since: "2026-11-30T09:00:00Z".into(),
+        };
+        let wire = serde_json::to_value(&approval).unwrap();
+        assert_eq!(wire["key"], "approval:ap-1");
+        assert_eq!(wire["kind"], "approval");
+        assert_eq!(serde_json::from_value::<InboxItem>(wire.clone()).unwrap(), approval);
         // As a board before D123 sent it: no key.
         let mut bare = wire;
         bare.as_object_mut().unwrap().remove("key");
-        assert_eq!(serde_json::from_value::<InboxItem>(bare).unwrap(), blocked);
+        assert_eq!(serde_json::from_value::<InboxItem>(bare).unwrap(), approval);
         // A key that disagrees is not believed: the item's own fields name it.
         let lying = serde_json::json!({ "key": "join:x", "kind": "join", "id": "j1", "asker": "machine", "name": "n",
             "system": "s", "from": "f", "code": "123456", "expires": "e" });

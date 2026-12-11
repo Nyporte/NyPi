@@ -106,12 +106,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn options(chat: &FauxProvider, principal: &FauxProvider) -> ChatOptions {
-    ChatOptions {
-        model: Some("faux/faux-1".into()),
-        stream_fn: Some(chat.stream_fn()),
-        principal_stream_fn: Some(principal.stream_fn()),
-        reads: None,
-    }
+    ChatOptions { stream_fn: Some(chat.stream_fn()), principal_stream_fn: Some(principal.stream_fn()), reads: None }
 }
 
 #[tokio::test]
@@ -138,8 +133,7 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
         }
     });
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("I'll look into it.\n[[PRINCIPAL]]")));
-    let (chat, mut events) =
-        chat::start(runtime(home.path(), work.path()), options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path()), options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
     let event = principal.wake(Trigger::SchedulePrompt {
         schedule: "s-1".into(),
@@ -216,7 +210,7 @@ async fn waiting_activations_run_by_priority() {
         }
     });
     let (chat, _events) =
-        chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+        chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model));
     let principal = chat.principal().clone();
     let signal = |topic: &str| Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), None);
     let first = principal.wake(signal("first"));
@@ -263,7 +257,7 @@ async fn a_schedule_the_principal_sets_for_a_goal_records_both() {
         FauxResponse::text("Set a reminder for the passport."),
     ]);
     let (chat, _events) =
-        chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+        chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model));
     let activation = chat.principal().wake(Trigger::user_signal(
         "Remind me about the passport",
         "normal",
@@ -327,7 +321,7 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     });
     let chat_model = FauxProvider::new(vec![]);
     let runtime = runtime_as_set(home.path(), work.path());
-    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
     let told = principal.wake(Trigger::user_signal(
         "The owner's sister had a baby",
@@ -387,7 +381,7 @@ async fn inbound_material_left_unhandled_is_nudged() {
     });
     let chat_model = FauxProvider::new(vec![]);
     let runtime = runtime_as_set(home.path(), work.path());
-    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let material = chat.principal().wake(Trigger::Inbound {
         source: "the inbound webhook".into(),
         note: "00-inbox/2611-newsletter.md".into(),
@@ -457,7 +451,7 @@ async fn a_review_that_fails_is_held_and_run_again() {
         _ => tell_the_user(),
     });
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     chat.principal().wake(signal("Count the files", None));
     let (mut failed, mut reviewed, mut told) = (None, None, None);
     while reviewed.is_none() || told.is_none() {
@@ -495,7 +489,7 @@ async fn a_review_that_fails_twice_tells_the_user_what_the_task_reported() {
     let principal_model = principal_reviewing(|_| FauxResponse::error("the request was rejected: bad schema"));
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     chat.principal().wake(signal("Count the files", None));
     let (mut reviewed, mut told) = (Vec::new(), None);
     while reviewed.is_empty() || told.is_none() {
@@ -531,7 +525,7 @@ async fn a_transient_failure_is_retried_within_the_activation() {
         FauxResponse::text("Handled after a retry."),
     ]);
     let runtime = runtime_as_set(home.path(), work.path());
-    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
     chat.principal().wake(signal("Note the news", None));
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
     let decision = DecisionJournal::new(&paths).load().remove(0);
@@ -564,7 +558,7 @@ async fn each_task_the_principal_starts_begins_with_a_clean_transcript() {
     let principal_model = principal_reviewing(|_| tell_the_user());
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     chat.say("hello there");
     loop {
         if let ModuleEvent::Replied { .. } = next(&mut events).await {
@@ -635,7 +629,7 @@ async fn a_concluded_review_is_not_passed_on_raw_and_a_sent_back_round_stays_the
     });
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     chat.principal().wake(signal("Check the backup", None));
     let mut verdicts = Vec::new();
     while verdicts.len() < 2 {
@@ -693,7 +687,7 @@ async fn a_steer_can_stop_the_command_a_worker_is_stuck_on() {
         })
     });
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     let principal = chat.principal().clone();
     principal.wake(signal("Fetch the dataset", None));
     until("the command runs", || chat.pool().describe(None).contains("bash sleep 30 (running for")).await;
@@ -830,7 +824,7 @@ async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
     }));
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     chat.principal().wake(signal("What is the weather tomorrow?", None));
     let (mut reviewed, mut told) = (None, None);
     while reviewed.is_none() || told.is_none() {
@@ -892,7 +886,7 @@ async fn a_direct_task_with_a_report_delivers_the_report() {
         "review_policy": "direct",
     }));
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     chat.principal().wake(signal("Which mirror is fastest?", None));
     let told = loop {
         if let ModuleEvent::Replied { text, stimulus: true, .. } = next(&mut events).await {
@@ -916,7 +910,7 @@ async fn a_direct_task_that_fails_wakes_the_principal() {
         "review_policy": "direct",
     }));
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     chat.principal().wake(signal("What is the weather tomorrow?", None));
     let (mut reviewed, mut told) = (None, None);
     while reviewed.is_none() || told.is_none() {
@@ -967,7 +961,7 @@ async fn workspaces_and_the_conversation_go_only_to_tasks_that_need_them() {
     let settings = json!({ "sandbox": "off", "tasks": { "maxConcurrent": 5 } });
     std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
     chat.principal().wake(signal("Please fix the importer the way I said", None));
     until("every task asked its worker", || worker.requests().len() >= 5).await;
     let given = |marker: &str| {
@@ -1056,7 +1050,7 @@ async fn a_call_that_ends_the_activation_takes_one_model_call() {
         let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: 14:00.")));
         let principal_model = principal_once(first);
         let runtime = runtime_working(home.path(), work.path(), &worker);
-        let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+        let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
         let activation = chat.principal().wake(signal("Some news", None));
         let decision = decided(&paths, &activation).await;
         assert_eq!(principal_model.requests().len(), 1, "{summary}: one model call");
@@ -1076,7 +1070,7 @@ async fn a_failed_sibling_keeps_the_activation_going() {
     let conclude = ("c1", "conclude_activation", json!({ "disposition": "noted_only", "reason": "filed it" }));
     let principal_model = principal_once(calls(vec![escape, conclude]));
     let runtime = runtime(home.path(), work.path());
-    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
     let activation = chat.principal().wake(signal("File this", None));
     let decision = decided(&paths, &activation).await;
     let requests = principal_model.requests();
@@ -1125,7 +1119,7 @@ async fn an_urgent_user_signal_interrupts_a_running_user_activation_and_runs_fir
         }
     });
     let runtime = runtime(home.path(), work.path());
-    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
     let slow = chat.principal().wake(signal("Research everything", None));
     tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
 
@@ -1179,7 +1173,7 @@ async fn a_request_that_joins_names_the_trace_it_goes_on_in() {
         }
     });
     let runtime = runtime(home.path(), work.path());
-    let (chat, mut events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
     let first = chat.principal().wake(signal("What is the weather?", None).with_trace("turn-1"));
     tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
     let second = chat.principal().wake(signal("And the wind?", None).with_trace("turn-2"));
@@ -1240,7 +1234,7 @@ async fn a_batch_review_that_fails_after_sending_one_back_reviews_the_rest_again
         })
     });
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     chat.principal().wake(signal("Count both", None));
     until("both tasks working", || chat.pool().running() == 2).await;
     // Let both first rounds finish, however late each began to wait.
@@ -1289,7 +1283,7 @@ async fn a_settlement_dropped_from_a_full_queue_is_let_go_and_told() {
     });
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
-    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     // The Principal is busy with one request, and material that came in fills its queue.
     chat.principal().wake(signal("First thing", None));
     until("the Principal busy", || principal_model.requests().len() == 1).await;

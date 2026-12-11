@@ -14,7 +14,8 @@ export function LiveFlight() {
   const workers = useBoard((s) => s.workers);
   const principal = now?.planes?.principal ?? null;
   const runs = workerRuns(now, workers);
-  if (!principal?.on && runs.length === 0) {
+  // Before the stream's first word there is nothing to draw yet.
+  if (!principal && runs.length === 0) {
     return (
       <Empty icon={<Wind />} title="暂无运行">
         Principal 或 Worker 开始运行后，实况会显示在这里：每一步、Context 占用，以及所运行命令的输出。
@@ -23,7 +24,7 @@ export function LiveFlight() {
   }
   return (
     <div className="space-y-3 p-4">
-      {principal?.on && (
+      {principal && (
         <>
           <SectionTitle className="!mb-0 px-1">Principal</SectionTitle>
           <PrincipalCard principal={principal} live={principalLive} />

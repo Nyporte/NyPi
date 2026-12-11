@@ -222,11 +222,10 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
     {
         return Ok(code);
     }
-    // A Global Duty Review is the Principal's alone (decision D149): where none took it (no chat
-    // model, no hub running, or `--standalone`) none runs, and whoever asked is told what it needs.
+    // A Global Duty Review is the Principal's alone (decision D149): where none took it (no hub
+    // running, or `--standalone`) none runs, and whoever asked is told what it needs.
     if review_asked(&cli).is_some() {
-        let chat_model = nypi_core::config::Settings::load(&paths, &cwd).unwrap_or_default().chat.model.is_some();
-        anyhow::bail!(review::no_principal(chat_model, cli.common.standalone, client::hub_running(&paths)));
+        anyhow::bail!(review::no_principal(cli.common.standalone));
     }
     // A person's own words go to the hub's conversation wherever this machine reaches it: the hub
     // here, or the hub this machine is a personal node of (decisions D93, D128); an exec-only
@@ -337,23 +336,16 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
     };
 
     // No daemon (or a session of its own was asked for): the hub runs in this process, on the
-    // runtime these options made, and the same interface talks to it (decision D67, part 2).
-    // A chat model asked for on the command line must exist; one in the settings that does not
-    // is warned about and left out, as the daemon does, rather than stopping the terminal.
-    if let Some(model) = &common.chat_model
-        && runtime.registry.find(model).is_none()
-    {
-        anyhow::bail!("The chat model {model} is not a known model (nypi models lists them)");
-    }
-    let chat = common.chat_model.clone().or_else(|| runtime.settings.chat.model.clone()).filter(|_| !common.no_chat);
-    let chat = chat.filter(|model| {
-        let known = runtime.registry.find(model).is_some();
-        if !known {
-            eprintln!("warning: chat.model {model} is not a known model; this conversation runs without a chat module");
+    // runtime these options made, and the same interface talks to it (decision D67, part 2): chat
+    // in front, the Principal, and the workers, as in every conversation (decision D152). A chat
+    // model asked for on the command line must exist; one the settings name that NyPi does not
+    // know is said by chat's first turn, which runs on the work's model, as in the daemon.
+    if let Some(model) = &common.chat_model {
+        if runtime.registry.find(model).is_none() {
+            anyhow::bail!("The chat model {model} is not a known model (nypi models lists them)");
         }
-        known
-    });
-    runtime.settings.chat.model = chat;
+        runtime.settings.chat.model = Some(model.clone());
+    }
     let link = client::Link::local(runtime, way.answers()).await?;
     way.talk(link, &paths, !common.hide_thinking).await
 }
@@ -405,7 +397,7 @@ impl Way {
 }
 
 /// Why this invocation needs a runtime of its own even though the daemon runs, if it does.
-fn needs_own_runtime(cli: &Cli, settings: &nypi_core::config::Settings) -> Option<&'static str> {
+fn needs_own_runtime(cli: &Cli) -> Option<&'static str> {
     let common = &cli.common;
     // `--mode text` is the conversation as it always is; `json` and `rpc` print this process's own.
     if cli.json || cli.mode.as_deref().is_some_and(|mode| mode != "text") {
@@ -414,8 +406,8 @@ fn needs_own_runtime(cli: &Cli, settings: &nypi_core::config::Settings) -> Optio
         Some("a model, thinking level, or tool set of its own was asked for")
     } else if common.session.is_some() || common.no_session || common.continue_session {
         Some("a particular session was asked for")
-    } else if common.chat_model.is_some() || (settings.chat.model.is_some() && common.no_chat) {
-        Some("a chat model of its own, or none, was asked for")
+    } else if common.chat_model.is_some() {
+        Some("a chat model of its own was asked for")
     } else {
         None
     }
@@ -473,8 +465,7 @@ async fn talk_through_a_hub(
     cwd: &std::path::Path,
     talk: Way,
 ) -> anyhow::Result<Result<i32, Way>> {
-    let settings = nypi_core::config::Settings::load(paths, cwd).unwrap_or_default();
-    if let Some(why) = needs_own_runtime(cli, &settings) {
+    if let Some(why) = needs_own_runtime(cli) {
         if cli.common.on.is_some() {
             anyhow::bail!("--on works through the hub, but {why}");
         }

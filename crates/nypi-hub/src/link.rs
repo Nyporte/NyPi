@@ -142,11 +142,6 @@ impl Link {
         self.own.is_some()
     }
 
-    /// Whether this thread's Lucia has her chat module in front of the worker.
-    pub fn chat(&self) -> bool {
-        self.hello.chat.is_some()
-    }
-
     /// The next record of the conversation, read once into its type. A record this version does
     /// not know is `FromHub::Unknown`.
     pub async fn next(&mut self) -> anyhow::Result<Option<HubRecord>> {
@@ -205,9 +200,9 @@ impl Left {
     }
 }
 
-/// A message to Lucia: it starts a run when she is idle and steers the run when she is not.
+/// A message to Lucia, as the user says it: chat answers it, whatever runs (decision D152).
 pub fn message(id: &str, text: &str) -> Value {
-    json!({ "id": id, "type": "prompt", "message": text, "streamingBehavior": "steer" })
+    json!({ "id": id, "type": "prompt", "message": text })
 }
 
 /// `message`, with what the user attached (decision D141): named by their vault paths, never
@@ -271,14 +266,11 @@ pub async fn deliver_at(
 }
 
 /// Ask the running hub's Principal for a Global Duty Review now (decision D145), handing in
-/// `words` to follow its opening line (none for `nypi review run`). False when no hub listens, or
-/// its conversation has no chat in front: there is no Principal then, and no review (decision
-/// D149). An error when the hub did not take it (another review is under way).
+/// `words` to follow its opening line (none for `nypi review run`). False when no hub listens:
+/// there is no Principal then, and no review (decision D149). An error when the hub did not take
+/// it (another review is under way).
 pub async fn ask_review(paths: &Paths, words: &str, source: &Value, origin: &str) -> anyhow::Result<bool> {
     let Some(mut link) = Link::hub(paths, None, false).await? else { return Ok(false) };
-    if link.hello.chat.is_none() {
-        return Ok(false);
-    }
     let id = new_id();
     link.send(json!({ "id": id, "type": "prompt", "message": words, "source": source, "origin": origin })).await?;
     taken(&mut link, &id).await.map(|()| true)

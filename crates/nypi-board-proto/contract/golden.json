@@ -39,27 +39,6 @@
           "since": "2026-11-30T09:00:40Z"
         },
         {
-          "key": "blocked:t2@2026-11-30T09:01:00Z",
-          "kind": "blocked",
-          "task": {
-            "id": "t2",
-            "goal": "Book the venue"
-          },
-          "question": "Which date?",
-          "since": "2026-11-30T09:01:00Z"
-        },
-        {
-          "key": "stuck:t3@2026-11-30T09:02:00Z",
-          "kind": "stuck",
-          "task": {
-            "id": "t3",
-            "goal": "Index the vault"
-          },
-          "state": "interrupted",
-          "note": "",
-          "since": "2026-11-30T09:02:00Z"
-        },
-        {
           "key": "alert:s1:3",
           "kind": "alert",
           "record": "s1:3",
@@ -172,11 +151,10 @@
       ],
       "planes": {
         "chat": {
-          "on": true,
+          "hasModel": true,
           "live": null
         },
         "principal": {
-          "on": true,
           "model": "provider/model-b",
           "active": {
             "id": "a-7",
@@ -276,27 +254,6 @@
       "question": "What should the release be called?",
       "choices": [],
       "since": "2026-11-30T09:00:40Z"
-    },
-    {
-      "key": "blocked:t2@2026-11-30T09:01:00Z",
-      "kind": "blocked",
-      "task": {
-        "id": "t2",
-        "goal": "Book the venue"
-      },
-      "question": "Which date?",
-      "since": "2026-11-30T09:01:00Z"
-    },
-    {
-      "key": "stuck:t3@2026-11-30T09:02:00Z",
-      "kind": "stuck",
-      "task": {
-        "id": "t3",
-        "goal": "Index the vault"
-      },
-      "state": "stalled",
-      "note": "No word from the model for ten minutes.",
-      "since": "2026-11-30T09:02:00Z"
     },
     {
       "key": "alert:s1:3",
@@ -473,11 +430,6 @@
     "activation",
     "task"
   ],
-  "ReviewStanding": [
-    "off",
-    "running",
-    "noPrincipal"
-  ],
   "LiveEvent": [
     {
       "event": "now",
@@ -488,11 +440,10 @@
         "devices": [],
         "planes": {
           "chat": {
-            "on": false,
+            "hasModel": false,
             "live": null
           },
           "principal": {
-            "on": false,
             "model": "",
             "active": null,
             "suspended": [],
@@ -560,7 +511,6 @@
     {
       "event": "chat",
       "chat": {
-        "model": "provider/model-a",
         "turns": [
           {
             "turnId": "turn-1",
@@ -659,7 +609,6 @@
         }
       },
       "principal": {
-        "on": true,
         "model": "provider/model-b",
         "active": null,
         "suspended": [],
@@ -1533,7 +1482,6 @@
       },
       "globalReview": {
         "enabled": true,
-        "standing": "running",
         "quietMinutes": 10,
         "periodicMinutes": 60,
         "reviewsToday": 3,
@@ -1553,7 +1501,6 @@
       },
       "globalReview": {
         "enabled": false,
-        "standing": "off",
         "quietMinutes": 10,
         "periodicMinutes": 60,
         "reviewsToday": 0

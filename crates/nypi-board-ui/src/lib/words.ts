@@ -72,13 +72,6 @@ export const STATUS: Record<Status, string> = {
   other: "未知",
 };
 
-/** Why a task shows as stuck, when its own note says nothing. */
-export function stuckWords(state: TaskStanding): string {
-  if (state === "interrupted") return "运行它的进程在任务完成前就结束了。";
-  if (state === "stalled") return "任务已有一段时间没有进展。";
-  return STATUS[state];
-}
-
 /** A step in a few words: 思考中, 撰写中, 调用 bash, 重试 2/3, 等你允许 bash. A process's step and a
  * flight's are the same fact, so they read the same. */
 export function stepWords(step: Step): string {
@@ -203,8 +196,6 @@ export const NEED_KIND: Record<Exclude<InboxItem["kind"], "decision">, string> =
   approval: APPROVAL,
   join: "设备加入",
   alert: ALERT,
-  blocked: "任务在问你",
-  stuck: "任务停滞",
 };
 
 /** How far ahead a goal looks. */

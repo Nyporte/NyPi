@@ -17,7 +17,7 @@ The board answers, in this order of urgency:
 
 | # | The user's question | Why it matters | Principle |
 |---|---|---|---|
-| Q1 | Does anything need me right now? | An approval or a blocked task waits on them; nothing else moves until they act | A3, A5, B6 |
+| Q1 | Does anything need me right now? | An approval or a decision Lucia asked for waits on them; nothing else moves until they act | A3, A5, B6 |
 | Q2 | What is Lucia doing right now, and is it going well? | Trust: catching a wrong turn early is cheap, late is expensive | A1 |
 | Q3 | What happened while I was away, and how did it end? | Every run ends Done, Blocked, Failed, or Continuing; none may end silently | B6 |
 | Q4 | Why did she do that, and on what evidence? | Checking an answer means seeing its sources, steps, and the model's reasoning | A2, A4 |
@@ -113,7 +113,9 @@ The conversation with Chat, with everything that waits on the user in it, and th
   the finished ones folded into a count), and the text as it arrives, drawn once a frame with no pacing and no fade
   (decision D138); its finished Markdown blocks keep what they drew and only the last is parsed again. The page follows
   what the conversation writes only while the user is at the bottom, never growth the user caused by opening
-  something; scrolled up, *回到最新* (Jump to latest) leads back. An empty conversation offers a few ways to begin.
+  something; scrolled up, *回到最新* (Jump to latest) leads back. An empty conversation offers a few ways to begin;
+  in a home where no model was chosen yet it says so and leads to the Worker's model card, since Chat and the
+  Principal run on that model until they are given their own (decision D152).
   A reply that asks the user to decide (decision D144) carries its choices beneath it as cards, the recommended one
   marked *推荐*: a click sends the choice's words as the user's message (once, however often it is clicked), the
   pencil beside it puts them in the box to be changed first. Once the user has said anything after it, they settle
@@ -131,9 +133,10 @@ The conversation with Chat, with everything that waits on the user in it, and th
     one entity with a row each, each with *忽略*. The button pressed says what is happening and then what was done.
     Alerts stand first, approvals and join requests last, nearest the box, since a paused tool call or a person at
     another screen waits on those.
-  - *A task that asked something or stopped* (*任务在问你*, *任务停滞*; *回答* puts its name in the box) is shown this way
-    only where no chat model is set. With chat in front, what becomes of a task's question is the Principal's to
-    decide, and the user is asked, as a decision, only when it is theirs.
+  - *A task that asked something or stopped* is never one of these (decision D152): what becomes of its question
+    is the Principal's to decide, and the user is asked, as a decision, only when it is theirs. The task itself
+    stays in Work until it ends (§2.4), and the watchdog's alert for one that stalled or lost its process is an
+    alert like any other.
   - The capsule, the phone's tab, and a deep link (§2.7) lead to an entity by its own id and light it for a moment.
 - **The box.** Enter sends (not while an input method is composing), Shift+Enter is a new line, `/` or ⌘K puts the
   cursor there. *Anywhere* chooses where the user speaks from: the hub, or a connected device, a folder, a place of
@@ -168,7 +171,9 @@ stitches them from the planes' logs (§3).
 
 - **Active Pool:** a card per running task with what it is for, its id, Worker, place, and cost; its step, a
   running command's output tail (its last lines, scrubbed), the tool calls so far, its Context gauge, and *Steer*,
-  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked. A waiting
+  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked
+  (*等待与未结*): every task that has not ended, one that stalled or lost its process included, however long ago it
+  last moved (decision D152). A waiting
   task says the schedules it counts on to bring the agent back, by id (*等待定时任务 s-1、s-2*): a task waits on
   nothing else (decision D150).
 - **Goals & Campaigns:** each goal with its horizon and due date, its campaign (`10-projects/<slug>/plan.md`), and its
@@ -241,7 +246,9 @@ reviewer). A Global Duty Review has no card: it runs on the Principal (decision 
 model it runs on now,
 and a choice of the models NyPi has a key for (those without one when asked, and the one chosen always), grouped by
 provider, with a thinking level beside where the part has one. A part that runs on another's model says so by that
-part's name (*与 Worker 相同*). Saving a model says from when it holds, by the slot's own fact (`appliesFrom`): the
+part's name (*与 Worker 相同*): Chat does until it is given a model of its own, which is a choice of a faster
+model and never what turns chat on (decision D152), so only the Worker's card can be the one that asks for a model.
+Saving a model says from when it holds, by the slot's own fact (`appliesFrom`): the
 next turn, lookup, activation, task, or approval request, the next run of a part that runs now and then, or, for a
 Principal on a coding agent, when NyPi's own loop next takes over. Every card has an address
 (`/settings#model-<slot>`) that opens the page on it and marks it; the notice that Chat has no model (on an empty
@@ -253,8 +260,7 @@ finishes as it began. Between them, *自主推进*: the Global
 Duty Review's one card (decision D145), with a two-state switch (关闭, 开启) that saves the moment it is pressed and
 is followed at once, a sentence for the rule of its two clocks (every ten minutes while no task runs; every hour
 while tasks run), and one line of standing (today's reviews and the last one; or that it is off, and `nypi review
-run` asks the Principal for one; or that no chat model is set, so no review starts, by a clock or by hand, decision
-D149). There is no number to set and no limit to reach (decision D146). Then
+run` asks the Principal for one, decision D149). There is no number to set and no limit to reach (decision D146). Then
 *Specialists*: who Lucia can hand work to, each with its own model and tools, as configured (read only).
 
 ### 2.7 Deep links
@@ -332,13 +338,13 @@ its project folder (`vault`), which is what ties goals to tasks on the board. Th
 
 **What waits on the user** (the home screen's inbox, decision D146) is read the same way and kept nowhere: the
 approvals that wait now, the join requests, the alerts of the day not yet acknowledged (taken from the audit log
-as its lines are read, so a look at a log nothing was appended to reads none of it again, decision D147), and, where
-a chat model is set, each decision Lucia asked for in the conversation that nobody answered: a turn of `chat/turns.jsonl` the
+as its lines are read, so a look at a log nothing was appended to reads none of it again, decision D147), and
+each decision Lucia asked for in the conversation that nobody answered: a turn of `chat/turns.jsonl` the
 Principal had her give with `choices` or a question (`ask_user`), among the turns the page is sent, until a later
-turn holds the user's words or files, or its key (`decision:<turn_id>`) is acknowledged. With chat in front a task
-that ended asking the user, stalled, or lost its process is not listed (its note is a worker's words before any
-review, and the Principal decides what becomes of it); without a chat model those tasks are listed instead, since
-nobody else would ask. The inbox's length is the one count the page's badges and NyPi.app's menu show.
+turn holds the user's words or files, or its key (`decision:<turn_id>`) is acknowledged. A task
+that ended asking the user, stalled, or lost its process is never listed (decision D152: its note is a worker's
+words before any review, and the Principal decides what becomes of it), and the inbox does not read the ledger.
+The inbox's length is the one count the page's badges and NyPi.app's menu show.
 
 **What only exists inside a running process** (the current step, the reply being generated, a pending approval, the
 steering queue, context usage, a retry wait) is published directly in process (decision D127):
@@ -444,9 +450,9 @@ works in temporary homes of its own and never shows on the board.
 
 ## 7. What phase 1 left out, and what became of it
 
-- Replying to a blocked task: without a chat model its entity in the conversation has *回答*, which puts it in the
-  message box, and *忽略*, which clears it (decisions D120, D146); with one, the Principal decides or asks. Resume and
-  cancel are still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
+- Replying to a blocked task: the Principal decides what a task asks, or asks the user as a decision in the
+  conversation (decisions D146, D152); the board has no card for the task's own question. Resume and cancel are
+  still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
 - The Evidence tab: a task's page shows its Evidence Manifest beside its report (decision D87), and the raw events are
   under Traces (`/traces?tab=raw`). The story keeps tool output up to 20,000 characters.
 - Notices link to the board: NyPi.app's notifications and the notices open their card by its deep link (§2.7).

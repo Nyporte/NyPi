@@ -165,24 +165,6 @@ pub fn settled_report(settled: &Settled) -> (nypi_core::inspector::AlertLevel, S
     (level, if text.is_empty() { label } else { format!("{label}: {text}") })
 }
 
-/// The text of a user message that just entered a run's transcript, if this record is one.
-fn user_text(record: &HubRecord) -> Option<String> {
-    match agent_event(record)? {
-        AgentEvent::MessageEnd { message: Message::User(user) } => Some(nypi_ai::text_of(&user.content)),
-        _ => None,
-    }
-}
-
-/// What somebody said on the thread, if this record is that: behind chat the shell says so
-/// itself (`user_said`; the modules' transcripts also hold notes that are nobody's words).
-pub fn said(record: &HubRecord) -> Option<String> {
-    if let FromHub::UserSaid { text } = &record.body {
-        return Some(text.clone());
-    }
-    // What the harness tells the agent between turns is in the transcript as a message too.
-    record.module.is_none().then(|| user_text(record)).flatten().filter(|text| !text.starts_with("[NyPi harness]"))
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -213,7 +195,6 @@ mod tests {
         assert_eq!(show(&ended, false), None, "send prints only the final answer");
         let user = read(json!({ "type": "message_end", "message": Message::user_text("hi") }));
         assert_eq!(show(&user, true), None, "what the user typed is not echoed");
-        assert_eq!(said(&user).as_deref(), Some("hi"));
 
         let approval = read(
             json!({ "type": "approval_request", "id": "approval-2", "tool": "bash", "summary": "git push", "reason": "pushes to a remote" }),

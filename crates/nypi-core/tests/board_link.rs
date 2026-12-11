@@ -82,12 +82,11 @@ async fn a_chat_turn_is_a_flight_with_its_turn_id() {
     let chat_model = FauxProvider::new(vec![FauxResponse::text("Good morning to you.")]);
     let principal_model = FauxProvider::new(vec![]);
     let options = nypi_core::chat::ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, _events) = nypi_core::chat::start(runtime, options).unwrap();
+    let (chat, _events) = nypi_core::chat::start(runtime, options);
     chat.say("good morning");
     let (mut began, mut written, mut ended) = (None, String::new(), None);
     while ended.is_none() {

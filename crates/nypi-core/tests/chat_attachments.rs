@@ -136,12 +136,11 @@ async fn chat_sees_what_the_user_attached_and_hands_it_on_by_name() {
     let principal = FauxProvider::answering(|_| Some(FauxResponse::text("Looked.")));
     let worker = FauxProvider::new(vec![]);
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options).unwrap();
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options);
 
     chat.say_from_with("What happened here?", None, vec![shot.clone(), notes.clone()]);
     let reply = replied(&mut events).await;
@@ -203,12 +202,11 @@ async fn attachments_alone_are_a_message() {
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("A lighthouse.")));
     let worker = FauxProvider::new(vec![]);
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options).unwrap();
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options);
     chat.say_from_with("", None, vec![shot]);
     assert_eq!(replied(&mut events).await, "A lighthouse.");
     assert_eq!(images(latest(&chat_model.requests()[0])).len(), 1);

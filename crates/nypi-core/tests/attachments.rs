@@ -52,7 +52,6 @@ fn runtime(home: &Path, work: &Path, worker: &FauxProvider) -> Runtime {
 
 fn options(principal: &FauxProvider) -> ChatOptions {
     ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(FauxProvider::answering(|_| Some(FauxResponse::text("Told."))).stream_fn()),
         principal_stream_fn: Some(principal.stream_fn()),
         reads: None,
@@ -149,7 +148,7 @@ async fn the_principal_sees_the_users_image_and_the_task_it_starts_takes_it() {
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker);
-    let (chat, _events) = chat::start(runtime, options(&principal)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&principal));
     chat.principal().wake(signal("What is in this picture?").with_attachments(vec![shot.clone()]));
     until("the worker was asked", || !worker.requests().is_empty()).await;
 
@@ -201,7 +200,7 @@ async fn start_task_gives_the_files_it_names_and_refuses_a_path_outside_the_atta
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker);
-    let (chat, _events) = chat::start(runtime, options(&principal)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&principal));
     chat.principal().wake(signal("Look at the log and the picture").with_attachments(vec![shot]));
     until("both tasks asked their worker", || worker.requests().len() >= 2).await;
     until("the Principal read the results", || principal.requests().len() >= 2).await;

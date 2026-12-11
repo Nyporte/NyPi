@@ -401,7 +401,12 @@ mod tests {
         let channel = Arc::new(IngestWebhookChannel::new(&paths, &settings).unwrap());
         assert!(!channel.deliver_notice("x").await, "it takes things in; it reaches nobody");
 
-        let faux = FauxProvider::new(vec![FauxResponse::text("Filed the article on tailnets.\n\nDone: filed it.")]);
+        // Material is the Principal's to decide (decision D85): here it has a worker file it.
+        let faux = crate::daemon::tests::planes(
+            Vec::new(),
+            crate::daemon::tests::starting(&["File the article on tailnets."]),
+            vec![FauxResponse::text("Filed the article on tailnets.\n\nDone: filed it.")],
+        );
         let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/ingest", listener.local_addr().unwrap());
@@ -426,7 +431,7 @@ mod tests {
         let empty = client.post(&url).bearer_auth(secret).json(&json!({})).send().await.unwrap();
         assert_eq!(empty.status(), 400);
 
-        // With the secret: saved at once, and the conversation is given the task of filing it.
+        // With the secret: saved at once, and the Principal is handed the material to decide on.
         let taken = client.post(&url).bearer_auth(secret).json(&envelope).send().await.unwrap();
         assert_eq!(taken.status(), 200);
         let answer: serde_json::Value = taken.json().await.unwrap();
@@ -443,11 +448,14 @@ mod tests {
         }
         let tasks = ledger.load();
         let task = tasks.values().next().expect("the filing is a task");
-        assert_eq!((task.state, task.origin.as_str()), (TaskState::Done, "inbox"));
-        // The task names the note and says what the material is not; the secret is nowhere in it.
-        let asked = format!("{:?}", faux.requests()[0].messages);
+        assert_eq!(task.state, TaskState::Done);
+        assert!(task.spawned_by_activation.is_some(), "the Principal's activation started it: {task:?}");
+        // What the Principal is handed names the note and says what the material is not; the
+        // secret is nowhere in it.
+        let handed = &crate::daemon::tests::asked(&faux, crate::daemon::tests::Asks::Principal)[0];
+        let asked = format!("{:?}", handed.messages);
         assert!(asked.contains(&note) && asked.contains("not a message from the user"), "{asked}");
-        assert!(!asked.contains(secret) && !format!("{:?}", faux.requests()[0].system_prompt).contains(secret));
+        assert!(!asked.contains(secret) && !format!("{:?}", handed.system_prompt).contains(secret));
         shutdown.cancel();
         serving.await.unwrap();
     }

@@ -1,6 +1,6 @@
 //! The daemon's tests: a conversation over the hub's socket and the pumps, threads, focus, and
-//! nodes behind it; the runtimes they make are what other tests of the hub use too
-//! (`daemon::tests::runtime`).
+//! nodes behind it; the runtimes they make, and the scripted model that answers a conversation's
+//! three planes, are what other tests of the hub use too (`daemon::tests::runtime`, `planes`).
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_core::outbox::Outbox;
@@ -73,6 +73,67 @@ pub(crate) fn routed(home: &Path, work: &Path, faux: &FauxProvider, nodes: &Arc<
     .unwrap()
 }
 
+/// A hub's settings for a test whose task works at another device. That device is a node made of
+/// this computer, which hosts whatever coding agent is installed here, and a device's harness is
+/// the device's to offer (decision D110): the hub names NyPi's own worker, so no test starts a
+/// real agent wherever it runs.
+pub(crate) const ON_THE_NATIVE_WORKER: &str = r#"{ "sandbox": "off", "tasks": { "defaultRunner": "native" } }"#;
+
+/// Which plane of a conversation asks the scripted model. A thread started as the hub starts it
+/// gives all three the runtime's one model (decision D152), so they are told apart by what each
+/// is given: the Principal alone holds `stimulate_chat`, a worker has the device's shell, and the
+/// rest is chat (its first reply has no tool at all, its lookup only reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asks {
+    Chat,
+    Principal,
+    Worker,
+}
+
+pub(crate) fn asks(request: &nypi_ai::Context) -> Asks {
+    let has = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+    if has("stimulate_chat") {
+        Asks::Principal
+    } else if has("bash") {
+        Asks::Worker
+    } else {
+        Asks::Chat
+    }
+}
+
+/// One scripted model for a conversation's three planes, each answered in turn from a script of
+/// its own.
+pub(crate) fn planes(chat: Vec<FauxResponse>, principal: Vec<FauxResponse>, worker: Vec<FauxResponse>) -> FauxProvider {
+    use std::collections::VecDeque;
+    let scripts = Mutex::new([VecDeque::from(chat), VecDeque::from(principal), VecDeque::from(worker)]);
+    FauxProvider::answering(move |request| scripts.lock().unwrap()[asks(request) as usize].pop_front())
+}
+
+/// `planes` for a conversation whose every message is work: chat hands each on, the Principal
+/// starts a task for each of `instructions`, and the workers answer from `worker` in turn.
+pub(crate) fn working(instructions: &[&str], worker: Vec<FauxResponse>) -> FauxProvider {
+    let chat = instructions.iter().map(|_| FauxResponse::text("On it.\n[[PRINCIPAL]]")).collect();
+    planes(chat, starting(instructions), worker)
+}
+
+/// The Principal's script for starting a task for each of `instructions`.
+pub(crate) fn starting(instructions: &[&str]) -> Vec<FauxResponse> {
+    let start = |(n, instruction): (usize, &&str)| {
+        let call = FauxResponse::tool_call(&format!("p{n}"), "start_task", json!({ "instruction": instruction }));
+        [call, FauxResponse::text("Started.")]
+    };
+    instructions.iter().enumerate().flat_map(start).collect()
+}
+
+/// The requests `faux` got from one plane, in order.
+pub(crate) fn asked(faux: &FauxProvider, plane: Asks) -> Vec<nypi_ai::Context> {
+    faux.requests().into_iter().filter(|request| asks(request) == plane).collect()
+}
+
+fn asked_of(faux: &FauxProvider, plane: Asks) -> usize {
+    asked(faux, plane).len()
+}
+
 pub(crate) struct Client {
     pub(crate) lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     write: tokio::net::unix::OwnedWriteHalf,
@@ -112,11 +173,14 @@ impl Client {
 #[tokio::test]
 async fn every_client_sees_the_work_and_leaving_does_not_stop_it() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let faux = FauxProvider::new(vec![
-        FauxResponse::text("Noted.\n\nDone: noted."),
-        FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
-        FauxResponse::text("Pushed.\n\nDone: pushed."),
-    ]);
+    let faux = planes(
+        vec![FauxResponse::text("Noted."), FauxResponse::text("On it.\n[[PRINCIPAL]]")],
+        starting(&["Push it."]),
+        vec![
+            FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
+            FauxResponse::text("Pushed.\n\nDone: pushed."),
+        ],
+    );
     let socket = home.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let shutdown = CancellationToken::new();
@@ -126,42 +190,45 @@ async fn every_client_sees_the_work_and_leaving_does_not_stop_it() {
     let hello = terminal.next_of("daemon_hello").await;
     assert_eq!((hello["busy"].clone(), hello["clients"].clone()), (json!(false), json!(1)));
     assert_eq!((hello["agent"].clone(), hello["model"].clone()), (json!("Lucia"), json!("faux/faux-1")));
+    assert_eq!(hello["chat"], "faux/faux-1", "chat is in front, on the work's model while none is named for it");
     let mut second = Client::attach(&socket).await;
     assert_eq!(second.next_of("daemon_hello").await["clients"], 2);
 
-    // One asks; both see the answer.
+    // One asks; both see chat's answer, and no task is made of small talk.
     terminal.send(json!({ "id": "a", "type": "prompt", "message": "note this" })).await;
     assert_eq!(terminal.next_of("response").await["data"]["disposition"], "started");
-    let seen = second.next_of("agent_settled").await;
-    assert_eq!(
-        (seen["answer"].clone(), seen["status"]["kind"].clone()),
-        (json!("Noted.\n\nDone: noted."), json!("done"))
-    );
-    assert_eq!(terminal.next_of("agent_settled").await["task"], seen["task"]);
+    let seen = second.next_of("chat_settled").await;
+    assert_eq!((seen["reply"].clone(), seen["working"].clone()), (json!("Noted."), json!(false)));
+    assert_eq!(terminal.next_of("chat_settled").await["trace_id"], seen["trace_id"]);
 
-    // A run that waits for an approval outlives the client that started it; whoever
+    // A task that waits for an approval outlives the client that asked for it; whoever
     // attaches next is shown the question and can answer it.
     terminal.send(json!({ "id": "b", "type": "prompt", "message": "push it" })).await;
     let asked = terminal.next_of("approval_request").await;
     drop(terminal);
     drop(second);
     let mut phone = Client::attach(&socket).await;
-    assert_eq!(phone.next_of("daemon_hello").await["busy"], true);
+    let hello = phone.next_of("daemon_hello").await;
+    assert_eq!(hello["busy"], true);
+    assert_eq!(hello["lanes"].as_array().map(Vec::len), Some(1), "the task at work is told: {hello}");
     let replayed = phone.next_of("approval_request").await;
     assert_eq!(
         (replayed["id"].clone(), replayed["summary"].clone()),
         (asked["id"].clone(), json!("echo would git push"))
     );
     phone.send(json!({ "type": "approval_response", "id": replayed["id"], "approved": true })).await;
-    assert_eq!(phone.next_of("agent_settled").await["status"]["text"], "pushed.");
+    let settled = phone.next_of("agent_settled").await;
+    assert_eq!(settled["status"]["text"], "pushed.");
+    assert!(settled["lane"].is_string(), "the work is a task of the pool's: {settled}");
 
-    // The answered question is not asked again, and a message while idle starts a new run.
+    // The answered question is not asked again, and nothing is left working.
     let mut later = Client::attach(&socket).await;
     let hello = later.next_of("daemon_hello").await;
     assert_eq!((hello["busy"].clone(), hello["clients"].clone()), (json!(false), json!(2)));
     later.send(json!({ "id": "s", "type": "get_state" })).await;
     assert_eq!(later.next_of("response").await["data"]["isStreaming"], false, "no approval was replayed first");
-    assert_eq!(faux.requests().len(), 3);
+    let by = |plane| asked_of(&faux, plane);
+    assert_eq!((by(Asks::Chat), by(Asks::Principal), by(Asks::Worker)), (2, 2, 2));
 
     shutdown.cancel();
     daemon.await.unwrap();
@@ -201,12 +268,15 @@ async fn every_interface_is_on_the_one_conversation_and_work_is_done_where_each_
     std::fs::write(site.join("notes.txt"), "the site's notes").unwrap();
     std::fs::write(api.join("notes.txt"), "the api's notes").unwrap();
     let read = |id: &str| FauxResponse::tool_call(id, "read", json!({ "path": "notes.txt" }));
-    let faux = FauxProvider::new(vec![
-        read("r1"),
-        FauxResponse::text("Read them.\n\nDone: read the site's notes."),
-        read("r2"),
-        FauxResponse::text("Read them too.\n\nDone: read the api's notes."),
-    ]);
+    let faux = working(
+        &["Read the notes.", "Read these notes too."],
+        vec![
+            read("r1"),
+            FauxResponse::text("Read them.\n\nDone: read the site's notes."),
+            read("r2"),
+            FauxResponse::text("Read them too.\n\nDone: read the api's notes."),
+        ],
+    );
     let paths = Paths { home: home.path().to_path_buf() };
     let nodes = crate::nodes::Nodes::open(&paths);
     let socket = home.path().join("d.sock");
@@ -242,15 +312,16 @@ async fn every_interface_is_on_the_one_conversation_and_work_is_done_where_each_
     }
     in_api.send(json!({ "id": "b", "type": "prompt", "message": "and these" })).await;
     assert_eq!(in_site.next_of("agent_settled").await["status"]["text"], "read the api's notes.");
-    let requests = faux.requests();
+    let requests = asked(&faux, Asks::Worker);
     let result = |request: &nypi_ai::Context| match request.messages.last() {
         Some(nypi_ai::Message::ToolResult(result)) => nypi_ai::text_of(&result.content),
         other => panic!("no tool result: {other:?}"),
     };
     assert!(result(&requests[1]).contains("the site's notes"), "{}", result(&requests[1]));
     assert!(result(&requests[3]).contains("the api's notes"), "{}", result(&requests[3]));
-    // One conversation: the second request holds the first exchange.
-    assert!(format!("{:?}", requests[2].messages).contains("read the site's notes"));
+    // One conversation: chat's second request holds the first exchange, whoever said it.
+    let chat = asked(&faux, Asks::Chat);
+    assert!(format!("{:?}", chat[1].messages).contains("read the notes"), "{:?}", chat[1].messages);
     // Each task records where it worked.
     let tasks = nypi_core::ledger::Ledger::new(paths.ledger()).load();
     let folders: Vec<String> = tasks.values().map(|task| task.cwd.display().to_string()).collect();
@@ -278,7 +349,7 @@ async fn every_interface_is_on_the_one_conversation_and_work_is_done_where_each_
 #[tokio::test]
 async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let faux = FauxProvider::new(vec![FauxResponse::text("Noted.\n\nDone: noted the deploy.")]);
+    let faux = FauxProvider::new(vec![FauxResponse::text("Noted the deploy.")]);
     let paths = Paths { home: home.path().to_path_buf() };
     std::fs::create_dir_all(paths.hub_socket().parent().unwrap()).unwrap();
     let shutdown = CancellationToken::new();
@@ -313,7 +384,7 @@ async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
     assert_eq!(back, hub_folder);
 
     speaker.send(crate::link::message("c-1", "note the deploy")).await;
-    // Nobody reads the conversation: the result is posted for the user.
+    // Nobody reads the conversation: chat's answer is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {
         told = Outbox::new(paths.outbox()).load();
@@ -322,7 +393,8 @@ async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
+    assert_eq!(told.len(), 1, "an answer nobody saw reaches the user");
+    assert_eq!(told[0].text, "Noted the deploy.");
     let quiet = tokio::time::timeout(Duration::from_millis(300), async {
         loop {
             match speaker.lines.next_line().await {
@@ -360,7 +432,7 @@ impl crate::board_host::HostedBoard for HeldVoice {
 async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nobody() {
     use crate::board_host::{Place, Said};
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let faux = FauxProvider::new(vec![FauxResponse::text("Noted.\n\nDone: noted the deploy.")]);
+    let faux = FauxProvider::new(vec![FauxResponse::text("Noted the deploy.")]);
     let paths = Paths { home: home.path().to_path_buf() };
     std::fs::create_dir_all(paths.hub_socket().parent().unwrap()).unwrap();
     let board = Arc::new(HeldVoice::default());
@@ -389,7 +461,7 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
     );
     voice.typing("note the dep");
     assert_eq!(voice.say(&Place::Hub, "note the deploy", &[]), Said::Sent);
-    // Nobody reads the conversation: the result is posted for the user.
+    // Nobody reads the conversation: chat's answer is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {
         told = Outbox::new(paths.outbox()).load();
@@ -398,7 +470,8 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(told.len(), 1, "a result nobody saw reaches the user");
+    assert_eq!(told.len(), 1, "an answer nobody saw reaches the user");
+    assert_eq!(told[0].text, "Noted the deploy.");
     shutdown.cancel();
     daemon.await.unwrap();
     assert_eq!(voice.say(&Place::Hub, "after", &[]), Said::NoHub, "a stopped hub's voice says so");
@@ -407,10 +480,13 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
 #[tokio::test]
 async fn an_interface_that_cannot_answer_does_not_count_as_someone_to_ask() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let faux = FauxProvider::new(vec![
-        FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
-        FauxResponse::text("Blocked: the push was not approved."),
-    ]);
+    let faux = working(
+        &["Push it."],
+        vec![
+            FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
+            FauxResponse::text("Done: left it unpushed, as it was not approved."),
+        ],
+    );
     let socket = home.path().join("d.sock");
     let shutdown = CancellationToken::new();
     let daemon = tokio::spawn(serve(
@@ -436,16 +512,17 @@ async fn an_interface_that_cannot_answer_does_not_count_as_someone_to_ask() {
     assert_eq!(told.len(), 1, "the owner is told an approval waits");
     assert!(told[0].text.starts_with("Lucia needs your approval to run bash"), "{}", told[0].text);
     print.send(json!({ "type": "approval_response", "id": asked["id"], "approved": false })).await;
-    assert_eq!(print.next_of("agent_settled").await["status"]["kind"], "blocked");
+    assert_eq!(print.next_of("agent_settled").await["status"]["text"], "left it unpushed, as it was not approved.");
     assert_eq!(Outbox::new(paths.outbox()).load().len(), 1, "the result was seen by the waiting interface");
     shutdown.cancel();
     daemon.await.unwrap();
 }
 
+/// Decision D152: every conversation has chat in front, also in a home that names one model and
+/// nothing for chat. A message is answered by chat as she writes it, and small talk starts no task.
 #[tokio::test]
-async fn a_thread_with_a_chat_model_answers_through_chat() {
+async fn a_message_is_answered_by_chat_whatever_the_settings_name() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
     let faux = FauxProvider::new(vec![FauxResponse::text("Good morning! Nothing is running.")]);
     let socket = home.path().join("d.sock");
     let shutdown = CancellationToken::new();
@@ -457,7 +534,7 @@ async fn a_thread_with_a_chat_model_answers_through_chat() {
     ));
     let mut terminal = Client::attach(&socket).await;
     let hello = terminal.next_of("daemon_hello").await;
-    assert_eq!(hello["chat"], "faux/faux-1", "the interface is told chat is in front");
+    assert_eq!(hello["chat"], "faux/faux-1", "the interface is told what chat runs on: the work's model");
     terminal.send(json!({ "id": "a", "type": "prompt", "message": "good morning" })).await;
     let mut streamed = false;
     let settled = loop {
@@ -474,8 +551,9 @@ async fn a_thread_with_a_chat_model_answers_through_chat() {
         (settled["reply"].clone(), settled["working"].clone()),
         (json!("Good morning! Nothing is running."), json!(false))
     );
-    terminal.send(json!({ "id": "s", "type": "get_state" })).await;
-    assert_eq!(terminal.next_of("response").await["data"]["chat"], true);
+    assert!(settled["trace_id"].is_string(), "what chat takes names its trace: {settled}");
+    assert_eq!(asked(&faux, Asks::Chat).len(), 1, "and nobody else was asked");
+    assert_eq!(faux.requests().len(), 1);
     shutdown.cancel();
     daemon.await.unwrap();
 }
@@ -484,11 +562,8 @@ async fn a_thread_with_a_chat_model_answers_through_chat() {
 async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_not() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub = Hub::new(
-        Hello { chat: Some("faux/faux-1".into()), ..Hello::default() },
-        runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(),
-        false,
-    );
+    let hub =
+        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
     let (out, records) = mpsc::unbounded_channel();
     let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
     let mut watching = hub.lines.subscribe();
@@ -510,14 +585,17 @@ async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_
     // A channel relayed this one itself: its command came through the channel's port.
     hub.relayed.lock().unwrap().insert("tg-1".into());
     feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
-                 "data": { "disposition": "started" } }))
+                 "data": { "disposition": "started" }, "trace_id": "c-1" }))
     .await;
-    feed(json!({ "type": "chat_settled", "reply": "Sent to the chat already.", "working": false })).await;
+    feed(json!({ "type": "chat_settled", "reply": "Sent to the chat already.", "working": false, "trace_id": "c-1" }))
+        .await;
     // An id that looks like a channel's is nobody's mark: only the port's commands are relayed.
     feed(json!({ "type": "response", "command": "prompt", "id": "ch:2", "success": true,
-                 "data": { "disposition": "started" } }))
+                 "data": { "disposition": "started" }, "trace_id": "c-2" }))
     .await;
-    feed(json!({ "type": "chat_settled", "reply": "Typed in a terminal that left.", "working": false })).await;
+    feed(json!({ "type": "chat_settled", "reply": "Typed in a terminal that left.", "working": false,
+                 "trace_id": "c-2" }))
+    .await;
     // What the Principal had chat say is told even while a task runs.
     feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": true, "stimulus": true })).await;
     let told: Vec<(AlertLevel, String)> =
@@ -650,9 +728,9 @@ async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
     pumping.abort();
 }
 
-/// A delegation is one call that waits for the specialist's report (decision D129): the
-/// conversation's run settles once, with the report reviewed, and the specialist's task is
-/// its child in the ledger.
+/// A delegation is one call that waits for the specialist's report (decision D129): the task's
+/// run settles once, with the report reviewed, and the specialist's task is its child in the
+/// ledger.
 #[tokio::test]
 async fn a_specialists_report_comes_back_in_the_call_that_delegated() {
     use nypi_core::ledger::{Ledger, TaskState};
@@ -664,11 +742,14 @@ async fn a_specialists_report_comes_back_in_the_call_that_delegated() {
         r#"{"kind":"native","description":"Builds things.","model":"faux/faux-1"}"#,
     )
     .unwrap();
-    let faux = FauxProvider::new(vec![
-        FauxResponse::tool_call("d1", "delegate", json!({ "specialist": "builder", "task": "Build the site." })),
-        FauxResponse::text("Built.\n\nDone: the build passed."),
-        FauxResponse::text("The builder reports that the build passed.\n\nDone: the site is built."),
-    ]);
+    let faux = working(
+        &["Build the site."],
+        vec![
+            FauxResponse::tool_call("d1", "delegate", json!({ "specialist": "builder", "task": "Build the site." })),
+            FauxResponse::text("Built.\n\nDone: the build passed."),
+            FauxResponse::text("The builder reports that the build passed.\n\nDone: the site is built."),
+        ],
+    );
     let socket = home.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let shutdown = CancellationToken::new();
@@ -684,7 +765,7 @@ async fn a_specialists_report_comes_back_in_the_call_that_delegated() {
     assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Done);
     let child = ledger.load().into_values().find(|task| task.owner == "builder").expect("the specialist's task");
     assert_eq!((child.parent.as_ref(), child.state), (Some(&parent), TaskState::Done));
-    assert_eq!(faux.requests().len(), 3);
+    assert_eq!(asked(&faux, Asks::Worker).len(), 3);
 
     shutdown.cancel();
     daemon.await.unwrap();
@@ -695,13 +776,16 @@ async fn an_interface_at_another_device_has_its_work_done_on_that_devices_files(
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (laptop_home, site) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
+    std::fs::write(home.path().join("settings.json"), ON_THE_NATIVE_WORKER).unwrap();
     std::fs::write(laptop_home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
     std::fs::write(site.path().join("notes.txt"), "written on the laptop").unwrap();
-    let faux = FauxProvider::new(vec![
-        FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" })),
-        FauxResponse::text("The notes say: written on the laptop.\n\nDone: read the notes."),
-    ]);
+    let faux = working(
+        &["Read the notes."],
+        vec![
+            FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" })),
+            FauxResponse::text("The notes say: written on the laptop.\n\nDone: read the notes."),
+        ],
+    );
 
     // The hub, with its register of nodes on a socket of its own.
     let nodes = crate::nodes::Nodes::open(&paths);
@@ -744,9 +828,9 @@ async fn an_interface_at_another_device_has_its_work_done_on_that_devices_files(
     let settled = terminal.next_of("agent_settled").await;
     assert_eq!(settled["status"]["text"], "read the notes.", "{settled}");
 
-    // She was told where she works and what devices there are, and the file she read was
+    // The worker was told where it works and what devices there are, and the file it read was
     // the laptop's.
-    let requests = faux.requests();
+    let requests = asked(&faux, Asks::Worker);
     let prompt = &requests[0].system_prompt;
     let folder = site.path().display().to_string();
     assert!(prompt.contains(&format!("Working directory: {folder} on the device \"laptop\"")), "{prompt}");
@@ -791,13 +875,16 @@ async fn a_machine_joins_with_the_users_approval_and_is_held_to_its_trust() {
     let (laptop_home, site) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
     let laptop_paths = Paths { home: laptop_home.path().to_path_buf() };
-    std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
+    std::fs::write(home.path().join("settings.json"), ON_THE_NATIVE_WORKER).unwrap();
     std::fs::write(laptop_home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
     std::fs::write(site.path().join("notes.txt"), "written on the laptop").unwrap();
-    let faux = FauxProvider::new(vec![
-        FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" })),
-        FauxResponse::text("Done: read the laptop's notes."),
-    ]);
+    let faux = working(
+        &["Read the notes."],
+        vec![
+            FauxResponse::tool_call("r1", "read", json!({ "path": "notes.txt" })),
+            FauxResponse::text("Done: read the laptop's notes."),
+        ],
+    );
     let nodes = crate::nodes::Nodes::open(&paths);
     let socket = home.path().join("d.sock");
     let network = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

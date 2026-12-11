@@ -273,17 +273,10 @@ impl Module {
     }
 
     /// Before a turn: the system prompt as it reads now, and the model and thinking level the
-    /// settings chose since the last turn (decision D106). Turning chat on or off still takes
-    /// a restart: a `chat.model` taken out keeps the model chat has.
+    /// settings say now (decision D106): `chat.model`, and the work model once that is taken out
+    /// (decision D152).
     fn prepare(&mut self, agent: &mut Agent) {
-        if let Some(warning) = crate::live_settings::follow(
-            &mut agent.config,
-            &self.live_settings,
-            &mut self.live_cursor,
-            &self.models,
-            &self.paths.auth(),
-            crate::live_settings::SlotId::Chat,
-        ) {
+        if let Some(warning) = self.chat_live.follow(&mut agent.config, &self.paths.auth()) {
             self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
         }
         agent.config.system_prompt = self.system_prompt();
@@ -370,8 +363,9 @@ impl Module {
             session_id: None,
             ..chat.config.clone()
         };
-        // Its own model, else the conversation's (`SlotId::Lookup` falls back to `Chat`), as the
-        // settings say now; the level only when its own setting names one.
+        // Its own model, else the conversation's (`SlotId::Lookup` falls back to `Chat`, which
+        // chat follows itself before every turn), as the settings say now; the level only when
+        // its own setting names one.
         use crate::live_settings::{Resolution, SlotId};
         match self.live_settings.resolve(SlotId::Lookup, &self.models) {
             Resolution::Model { by: SlotId::Lookup, model, thinking } => {

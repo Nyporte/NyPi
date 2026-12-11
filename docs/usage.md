@@ -381,8 +381,7 @@ It lists each channel and whether the test notice went out, and names channels t
 | `nypi attach` | talk with the hub: watch, steer, approve, stop; leaving does not stop her |
 | `nypi watchdog` | check the ledger once now (stalled, interrupted, and hopeless tasks) |
 | `nypi telegram` | show how to pair a chat with the hub's Telegram channel; without a hub, start one here in the foreground with the channel on |
-| `nypi --chat-model gateway/gemini-3-flash` | chat mode: a fast model answers, the worker does the work (see below) |
-| `nypi --no-chat` | one agent does everything, even when settings name a chat model |
+| `nypi --chat-model gateway/gemini-3-flash` | a session of its own in which chat answers on that model (see How a conversation runs) |
 | `nypi --tui` | full-screen UI with a live task panel (see below); `--no-tui` forces line mode |
 | `nypi rpc` (or `--mode rpc`) | let another program drive the agent over stdin/stdout (see below) |
 
@@ -406,13 +405,13 @@ End a line with `\` to continue the message on the next line.
 
 `nypi --tui`, or `"tui": true` in settings, opens a full-screen interface: the conversation on the left, a panel on
 the right with the running tasks (time, instruction, last tool calls), recent activity, and any approval waiting,
-and the message editor at the bottom. It works with or without chat mode and with or without the hub (with it,
+and the message editor at the bottom. It works with or without the hub (with it,
 Ctrl-D leaves her running), and falls back to line mode when stdout is not a terminal or stdin is piped. Under the
 editor it shows what Lucia remembers for the message you are typing.
 
 | Key | Action |
 |---|---|
-| Enter | send (while work runs: steers it, or chat decides in chat mode) |
+| Enter | send (chat answers at once, whatever works) |
 | Alt+Enter, Ctrl-J | new line |
 | ↑ / ↓ | previous / next sent message |
 | PgUp / PgDn | scroll the conversation (PgDn back to the bottom follows new output) |
@@ -421,26 +420,32 @@ editor it shows what Lucia remembers for the message you are typing.
 | Ctrl-D | quit (empty editor) |
 
 When an approval is waiting, the editor asks: `y` approves, Enter denies, other text denies with that reason.
-`/followup <text>` queues a message for after the task, `/task` and `/abort` work as in chat mode, and other slash
-commands wait until the run has ended. Paste works, including several lines.
+`/followup <text>`, `/task`, and `/abort` work as in the line terminal, and other slash commands run once the
+worker is idle. Paste works, including several lines.
 
-### Chat mode
+### How a conversation runs
 
-A fast model talks with you, and the strong model works in the background, so you never wait for a reply. Turn it on
-in `~/.nypi/settings.json`:
+Every conversation is three parts of Lucia, whichever way you reach her (`nypi` in a folder, the full-screen UI,
+`nypi -p`, `nypi send`, `nypi attach`, the board, Telegram), with the hub or without it: chat talks with you and
+answers at once, the Principal decides what is to be done, and workers do it in the background, so you never wait for
+a reply. There is nothing to turn on, and one model is enough: chat and the Principal run on `defaultModel`, the
+model the work runs on, until you give them their own. A fast model for chat makes her answers quicker; choose one on
+Chat's card on the board's Settings page (it reads 与 Worker 相同 until you do), or in `~/.nypi/settings.json`:
 
 ```json
 { "chat": { "model": "gateway/gemini-3-flash" } }
 ```
 
-(`thinking`, default `off`, and `historyMessages`, default 80, are optional.) The worker keeps `defaultModel`, every
-tool, approvals, and the session. This is part of Lucia herself, not a mode of one program: every conversation has
-the chat module in front, with the hub or without it, whichever way you reach it (`nypi` in a folder, the
-full-screen UI, `nypi -p`, `nypi send`, `nypi attach`, Telegram). Restart the hub after changing the setting. `nypi -p` prints
-chat's answer when she answers herself, and the worker's report when she hands the work over.
+(`thinking`, default `off`, and `historyMessages`, default 80, are optional.) The change holds from chat's next
+reply, and taking the model away again puts chat back on the worker's. A model NyPi does not know is said once, in
+chat's first reply, and chat answers on the worker's model meanwhile. The worker keeps `defaultModel`, every tool,
+approvals, and the session. `nypi -p` prints chat's answer when she answers herself, and the worker's report when
+she hands the work over.
+
 - Talk normally. Chat answers simple things itself, and hands anything to be done, decided, or worked out to the
   Principal: Lucia's executive, on the strongest model, which starts the tasks and checks them. Chat tells you it
-  is on it; the worker's tool calls show as `· task: ...` lines (in Telegram, as batched logs). Chat is the only
+  is on it; the worker's tool calls show as `· task: ...` lines (Telegram gets her replies and the task's report,
+  not its steps). Chat is the only
   one who talks to you: what the Principal wants you to know, chat tells you, in the same voice.
 - What you said reaches the task in your own words: the Principal names the task in a line, and the recent
   conversation is handed over with it as it was (a pasted error or log arrives whole). The worker writes down in
@@ -485,9 +490,10 @@ chat's answer when she answers herself, and the worker's report when she hands t
   tool calls actually returned for each `[tN]` it cites, references that match nothing, and a warning when the task
   changed a file and said Done without checking it afterwards; it can read any step in full. Several tasks for one
   goal can be reviewed together, and you then hear their outcome once.
-- `/followup <text>` queues a message for after the task, as without chat. Other slash commands (`/model`,
-  `/compact`, ...) act on the worker and run once its task ends, and so does every RPC command a program sends
-  (`set_model`, `fork`, `bash`, ...): turning chat on takes none away.
+- `/followup <text>` queues a message for after the conversation's own task while one runs (one that was
+  interrupted and is being resumed, say); otherwise it is a message like any other. Other slash commands (`/model`,
+  `/compact`, ...) act on the worker and run once it is idle, and so does every command a program sends on the hub's
+  socket (`set_model`, `fork`, `bash`, ...).
 - **Lucia checks before she asks.** When a request could mean two or three things that a quick look can tell
   apart (which service, which file), she checks them in the background and comes back once with what she found
   and what she recommends. She asks you first only for a matter of taste, or when the first step is yours alone:
@@ -967,9 +973,10 @@ build passes", "every weekday at 8 summarize my inbox") and she sets a schedule.
 | `nypi schedule cancel s-e3e5ad687fe6` | cancel one |
 | `nypi schedule tick` | fire whatever is due now |
 
-A notice shows in the open terminal and goes to your notification channels. A task runs in the folder it was set
-from, inside the hub (in that folder's conversation) or inside the terminal that is open, and its result
-reaches you as a notice. With chat mode on, the Principal takes it and chat tells you what came of it. A time the
+A notice shows in the open terminal and goes to your notification channels. A prompt goes to the Principal, which
+starts what it calls for in the folder it was set from, and chat tells you what came of it (as a notice when nobody
+is there). With no hub running, `nypi schedule tick` runs it as a task of its own and its result reaches you as a
+notice. A time the
 clock skips when it is set forward is the first minute after the gap. Schedules are checked while the hub runs or a terminal is open; anything missed fires
 once when one starts again. A task a terminal was running for a schedule is cut off when you close that terminal,
 and is taken up again as interrupted; with the hub that does not happen. To check with neither, run
@@ -1038,8 +1045,9 @@ Nothing else holds a review back. There is no limit on a day's reviews or on the
 set: the two clocks, one review at a time, and the switch are all that pace them. `nypi review` and the board show
 how many reviews the day has had and what they cost, as a record.
 
-The reviews are the Principal's alone, so they need a chat model (see Chat mode) and the hub. Where a terminal has a
-session of its own beside the hub, the hub reviews and that session does not. You can also ask for one:
+The reviews are the Principal's alone, and the hub's Principal runs them: they need the hub running and nothing
+else, on one model or several. Where a terminal has a session of its own beside the hub, the hub reviews and that
+session does not. You can also ask for one:
 
 | Command | What it does |
 |---|---|
@@ -1048,10 +1056,9 @@ session of its own beside the hub, the hub reviews and that session does not. Yo
 | `nypi goals review` | one review now that takes your goals first |
 
 Both hand the review to the hub's Principal, and what it has to tell you comes through chat; a second one asked for
-while one is under way is refused. They work with the switch off too. Without a chat model there is no Principal and
-so no review, by the clocks or by hand: the command tells you that a Global Duty Review runs on the Principal, and to
-set a chat model (`chat.model`, on the board's Settings page or in `settings.json`) and start the hub again. With a
-chat model and no hub running it tells you to start the hub (`nypi hub up`); with `--standalone`, to ask without it.
+while one is under way is refused. They work with the switch off too. With no hub running the command tells you that
+a Global Duty Review runs on the hub's Principal and to start the hub (`nypi hub up`); with `--standalone`, to ask
+without it.
 `nypi dmn`, the command's older name, still works wherever `nypi review` does.
 
 A review also keeps her vault in order. As it starts, the workspace of a task that has been settled for a week is
@@ -1158,7 +1165,7 @@ one `- [ ]` line per goal under `## Short term`, `## Medium term`, or `## Long t
 tool; she cannot rewrite the file any other way, and every change she or the commands make keeps the previous version,
 with its reason, in `~/.nypi/goals-history/`.
 
-**A goal that takes more than one task is a campaign.** With chat in front, the Principal gives it a folder in the
+**A goal that takes more than one task is a campaign.** The Principal gives it a folder in the
 vault, `10-projects/<name>/`, names it on the goal (`vault: 10-projects/<name>`), and keeps a `plan.md` there: the
 objective, the workstreams with each item open `[ ]`, under way `[~]`, blocked `[!]`, or done `[x]`, the decisions
 taken, and the notes that belong to it. Every task it starts for the goal sees that plan above its own workspace, and
@@ -1175,8 +1182,7 @@ It asks for a Global Duty Review that takes your goals first (see The Global Dut
 matters most and can move without you, does the step as a checked draft (or starts a task for it), records what moved
 and the next step, and goes on with the rest of her duties. A step that already waits on your answer is not asked
 about again: she takes another step of that goal, or the deeper work that would put you ahead on it.
-Where the hub runs with chat in front the review is the Principal's, and you hear of it through chat. Anywhere else
-it runs as a task of its own and can change files in the goal's `dir`, like any task. Nothing has to be set for your
+The review is the hub's Principal's, and you hear of it through chat. Nothing has to be set for your
 goals to be looked at regularly: every Global Duty Review does, urgent and overdue deadlines first, then the goal left
 longest.
 
@@ -1258,25 +1264,25 @@ nypi attach
 `nypi send --no-wait "..."` returns as soon as the message is taken; the result then reaches you as a notice.
 Telegram is the same conversation, at the hub's own folder.
 
-**More than one thing at once.** Without a chat model one task runs at a time and a message during it steers it.
-With one (see Chat mode), a separate request starts a task beside the first, up to `tasks.maxConcurrent`. She is
+**More than one thing at once.** A separate request starts a task beside the first, up to `tasks.maxConcurrent`
+(see How a conversation runs). She is
 told what else is under way (tasks beside this one, jobs a schedule started, runs in other programs), so you can
 ask about any of it.
 
-**Schedules and reviews asked for by hand** go to the hub as messages: a schedule's prompt joins the conversation
-after whatever is running, as a task of its own, and works in the folder (and on the device) it was set in;
-`nypi review run` and `nypi goals review` are handed to the hub's Principal, which alone reviews; with no chat
-model in front there is none, and the command says so.
+**Schedules and reviews asked for by hand** go to the hub's Principal: for a schedule's prompt it starts what the
+prompt calls for, in the folder (and on the device) the schedule was set in; `nypi review run` and
+`nypi goals review` are reviews, which it alone runs.
 
 Conversations the hub held per folder before this version are still in `~/.nypi/sessions/`; open one with
 `nypi --standalone -c` in its folder. The hub does not continue them.
 
 **What still gets a session of its own**, even with the hub running: `--standalone`; a model, thinking level, or
 tool set given on the command line; `--session` and `--no-session`; `--json`, `--mode`, and `nypi rpc`; and a chat
-model of its own (`--chat-model`) or none (`--no-chat`). `nypi` says so when that is why. Such a session runs the
-same hub inside its own process, so the terminal, `-p`, and the full-screen UI behave as they do with the hub;
-it ends when you leave. One Principal of your home starts the Global Duty Review, the hub's when it runs with a chat
-model: a session of its own beside it starts none.
+model of its own (`--chat-model`). `nypi` says so when that is why. Such a session runs the
+same hub inside its own process, chat, the Principal, and the workers as always, so the terminal, `-p`, and the
+full-screen UI behave as they do with the hub; it ends when you leave. `--json` and `nypi rpc` are not conversations:
+they run the worker by itself and print its events. One Principal of your home starts the Global Duty Review, the
+hub's when it runs: a session of its own beside it starts none.
 
 What the hub does when nobody is attached:
 - a finished task's status line, and an approval she is waiting for, reach you as notices (see Status lines and
@@ -1562,9 +1568,9 @@ shown in full. The day's spend is under 健康 (Health), not there.
   answer, the pencil puts it in the box to change first, and 忽略 sets it aside. It closes by itself as soon as you
   say anything after it. A step to allow or not (审批, with a reason she reads), a computer or browser asking to join
   (设备加入; compare its six-digit code first), and alerts (警报) are entries of hers at the end of the conversation,
-  just above the box, each with its buttons in place. Without a chat model, a task that asked you something or
-  stopped is shown the same way; with one, she decides what becomes of it and asks you herself only when it is yours
-  to decide. The 待你处理 count in the top bar (the badge on 实时 on a phone) is the number of these, and pressing it
+  just above the box, each with its buttons in place. A task that asked something or stopped is not among them: she
+  decides what becomes of it and asks you herself only when it is yours to decide, and the task stays listed in 工作
+  until it ends. The 待你处理 count in the top bar (the badge on 实时 on a phone) is the number of these, and pressing it
   leads to each in turn, from any view. In the conversation her reply appears as she writes it, drawn as the words
   arrive, her thinking a quiet pulse you can open, each lookup one line. Under a reply that looked something up or went to the Principal is one
   quiet line of its trace (the planes it went through, how long, whether it went wrong); open it for the cost, Cache

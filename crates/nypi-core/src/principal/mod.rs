@@ -751,56 +751,6 @@ impl PrincipalHandle {
     }
 }
 
-/// How the Principal follows the model settings (decision D106).
-pub struct PrincipalLive {
-    pub settings: Arc<crate::live_settings::LiveSettings>,
-    pub models: nypi_ai::models::ModelRegistry,
-    /// The work model when no setting names one: the runtime's own.
-    pub work: String,
-    /// The model it was last put on.
-    pub on: String,
-    pub cursor: crate::live_settings::LiveCursor,
-    /// Says that a model the settings named is not one NyPi knows.
-    pub warn: Arc<dyn Fn(String) + Send + Sync>,
-}
-
-impl PrincipalLive {
-    /// Before an activation: the Planning model as the settings say now (`principal.model`, else
-    /// the work model; `LiveSettings::resolve`), and `principal.thinking` when it changed.
-    pub fn follow(&mut self, config: &mut AgentConfig, auth: &std::path::Path) {
-        use crate::live_settings::{Resolution, SlotId};
-        let target = match self.settings.resolve(SlotId::Principal, &self.models) {
-            Resolution::Model { model, .. } => Some(Ok(*model)),
-            Resolution::Unknown { by, reference } => Some(Err((by, reference))),
-            Resolution::Unnamed => self.models.find(&self.work).cloned().map(Ok),
-        };
-        let reference = match &target {
-            Some(Ok(model)) => model.reference(),
-            Some(Err((_, reference))) => reference.clone(),
-            None => self.on.clone(),
-        };
-        if reference != self.on {
-            self.on = reference.clone();
-            match target {
-                Some(Ok(_)) => {
-                    if let Err(error) = crate::live_settings::switch(config, &self.models, auth, &reference) {
-                        (self.warn)(format!("principal.model: {error}"));
-                    }
-                }
-                Some(Err((by, reference))) => (self.warn)(format!(
-                    "{}: unknown model {reference}; staying on {}",
-                    by.key(),
-                    config.model.reference()
-                )),
-                None => {}
-            }
-        }
-        if let Some(level) = self.cursor.thinking(&self.settings, "principal.thinking") {
-            config.thinking = config.model.clamp_thinking(level);
-        }
-    }
-}
-
 /// Says that a task's review ended: accepted, whether chat was asked to tell the user, the round.
 pub type ReviewEnded = Arc<dyn Fn(&Settled, bool, bool, u32) + Send + Sync>;
 
@@ -808,8 +758,9 @@ pub type ReviewEnded = Arc<dyn Fn(&Settled, bool, bool, u32) + Send + Sync>;
 pub struct PrincipalParts {
     /// The model, its key, and its stream; the tools and prompt are filled in here.
     pub config: AgentConfig,
-    /// The model settings it follows; None keeps the model it was given (tests).
-    pub live: Option<PrincipalLive>,
+    /// How it follows the Planning model (`principal.model`, else the work model; decision
+    /// D106); None keeps the model it was given (tests).
+    pub live: Option<crate::live_settings::SlotLive>,
     /// How its ACP agent is reached; None runs every activation in NyPi's own loop (a scripted
     /// test model with no connection of its own).
     pub acp: Option<AcpSource>,

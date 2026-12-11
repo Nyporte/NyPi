@@ -22,7 +22,7 @@ use crate::conversation::{Answering, Typed};
 
 const HELP: &str = "Keys: Enter send · Alt+Enter newline · ↑/↓ history · PgUp/PgDn scroll · Esc clear · \
 Ctrl-C abort (quit when idle) · Ctrl-D quit.
-While work runs, a message steers it (with chat on, chat decides). /followup <text> queues one for after.
+A message goes to chat, whatever works: she answers, and hands on what is work.
 /abort stops what works, the pool's tasks too · /task shows it · other commands wait until it is idle.";
 
 /// Restores the terminal however the UI ends, including a panic.
@@ -73,8 +73,7 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
         app.notice(Level::Warn, crate::notify::missed_line(&notice));
     }
     if hello.busy {
-        let next = if app.chat_mode() { "what you type goes to chat" } else { "what you type steers it" };
-        app.notice(Level::Info, format!("{} is working on a task; {next}. /task shows it.", hello.agent()));
+        app.notice(Level::Info, format!("{} is working on a task; /task shows it.", hello.agent()));
     }
     let mut typing = Typing::default();
     // Before the terminal is changed, so there is no moment a signal would leave it changed.
@@ -187,7 +186,7 @@ fn submit(app: &mut App) {
         }
         _ => {}
     }
-    // Behind chat, a command waits for the task to end by itself; a message goes to chat.
+    // A message goes to chat, whatever works; a command waits for the task to end by itself.
     match app.conversation.typed(&text, Answering::Any) {
         Typed::Leave => app.quit = true,
         Typed::Local(note) => app.notice(Level::Info, note),
@@ -226,7 +225,7 @@ fn submit(app: &mut App) {
     }
 }
 
-/// A message of the user's, to the thread: chat answers it, or it starts or steers the worker.
+/// A message of the user's, to the thread: chat answers it.
 fn say(app: &mut App, text: String) {
     app.user(&text);
     app.send(message(&new_id(), &text));

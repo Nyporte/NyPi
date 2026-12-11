@@ -36,8 +36,8 @@ export interface Pending {
   /** The newest user turn id when sent: the turn it becomes comes after it. */
   lastUserTurnId: string | null;
   sentAt: string;
-  /** `sending` until the board took it; `sent` after; `unanswered` when no chat model answers. */
-  status: "sending" | "sent" | "unanswered";
+  /** `sending` until the board took it; `sent` after, until its turn is in the conversation. */
+  status: "sending" | "sent";
 }
 
 let pendingSeq = 0;
@@ -370,8 +370,7 @@ export const Composer = forwardRef<
         restore();
         return false;
       }
-      // Read as it stands now, not as it stood when the message was sent.
-      onSettled(id, useBoard.getState().now?.planes?.chat.on === false ? "unanswered" : "sent");
+      onSettled(id, "sent");
       return true;
     } catch {
       onSettled(id, null);

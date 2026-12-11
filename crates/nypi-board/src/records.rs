@@ -24,24 +24,19 @@ fn pulse_kind(record: &Value) -> &str {
     record["payload"]["payload"]["kind"].as_str().unwrap_or_default()
 }
 
-/// What the inbox is read from.
+/// What the inbox is read from. No task is: what a task asks is the Principal's to decide, or to
+/// ask the user as a decision in the conversation, and a task's own note is never put before the
+/// user raw (decisions D146, D152). What the watchdog finds of a task is among the alerts.
 pub struct Waiting<'a> {
     pub approvals: &'a [Approval],
-    pub tasks: &'a BTreeMap<TaskId, TaskRecord>,
     pub alerts: &'a [AlertNote],
     /// Chat's turns, oldest first (`chat/turns.jsonl`).
     pub turns: &'a [TurnRecord],
-    /// Whether chat is in front (a chat model is set, decision D84). Then what a task asks is
-    /// the Principal's to decide, or to ask the user as a decision in the conversation, and a
-    /// task's own note is never put before the user raw (decision D146). Without it there is no
-    /// Principal to have asked, or to hear an answer: the tasks' own questions wait instead.
-    pub chat_in_front: bool,
 }
 
-/// What waits on the user (decision D146): approvals first; then, with chat in front, what
-/// Lucia asked in the conversation and nobody answered, and where no chat is in front blocked
-/// and stuck tasks instead; then alerts. Nothing `acknowledged` is in it.
-pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>, alive: impl Fn(u32) -> bool) -> Vec<InboxItem> {
+/// What waits on the user (decision D146): approvals first; then what Lucia asked in the
+/// conversation and nobody answered; then alerts. Nothing `acknowledged` is in it.
+pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>) -> Vec<InboxItem> {
     let mut items: Vec<InboxItem> = waiting
         .approvals
         .iter()
@@ -56,39 +51,7 @@ pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>, alive: impl 
             since: a.since.clone(),
         })
         .collect();
-    if waiting.chat_in_front {
-        items.extend(open_decisions(waiting.turns).into_iter().filter(|item| !acknowledged.contains(&item.key())));
-    } else {
-        let mut tasks: Vec<&TaskRecord> = waiting.tasks.values().collect();
-        tasks.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
-        for task in tasks {
-            let task_ref = TaskRef { id: task.id.0.clone(), goal: task.title() };
-            let item = match task.standing(&alive) {
-                Standing::Recorded(TaskState::BlockedOnUser) => Some(InboxItem::Blocked {
-                    task: task_ref,
-                    question: note_text(&task.note).to_string(),
-                    since: task.heartbeat_at.clone(),
-                }),
-                Standing::Recorded(TaskState::Stalled) => Some(InboxItem::Stuck {
-                    task: task_ref,
-                    state: TaskStanding::Stalled,
-                    note: note_text(&task.note).to_string(),
-                    since: task.heartbeat_at.clone(),
-                }),
-                // Its state says what happened; the page has the words for it (decision D148).
-                Standing::Interrupted => Some(InboxItem::Stuck {
-                    task: task_ref,
-                    state: TaskStanding::Interrupted,
-                    note: String::new(),
-                    since: task.heartbeat_at.clone(),
-                }),
-                _ => None,
-            };
-            if let Some(item) = item.filter(|i| !acknowledged.contains(&i.key())) {
-                items.push(item);
-            }
-        }
-    }
+    items.extend(open_decisions(waiting.turns).into_iter().filter(|item| !acknowledged.contains(&item.key())));
     // The same alert raised again shows once, at its newest.
     let mut seen = HashSet::new();
     for alert in waiting.alerts.iter().rev() {
@@ -159,7 +122,10 @@ const GRAPH_RECENT_MINUTES: i64 = 60;
 const GRAPH_SHOWN: usize = 40;
 
 /// The tree of what is being worked on: every open task and what ended within the hour, each
-/// task under the task it works for, newest first. `running` names the process on a task.
+/// task under the task it works for, newest first. `running` names the process on a task. A task
+/// that stalled, or whose process died, is open and stays in it until it ends, however long ago
+/// it last wrote: this is where the user sees it (decision D152; the watchdog's alert says when
+/// it happened).
 pub fn graph(
     tasks: &BTreeMap<TaskId, TaskRecord>,
     now: DateTime<Utc>,
@@ -170,8 +136,8 @@ pub fn graph(
         parse_time(&task.heartbeat_at).is_some_and(|at| (now - at).num_minutes() < GRAPH_RECENT_MINUTES)
     };
     let shown = |task: &TaskRecord| match task.standing(&alive) {
-        Standing::Running | Standing::Recorded(TaskState::Waiting | TaskState::BlockedOnUser) => true,
-        _ => recent(task),
+        Standing::Recorded(state) if state.is_terminal() => recent(task),
+        _ => true,
     };
     let folder = |path: &std::path::Path| {
         path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
@@ -489,40 +455,23 @@ mod tests {
             ] })
     }
 
-    /// Where no chat is in front (the single worker), a task's own question and a stuck task are
-    /// in the inbox as they always were.
+    /// The same alert raised again is one item, at its newest, and what was acknowledged is out.
     #[test]
     fn the_inbox_holds_what_waits_and_forgets_what_was_acknowledged() {
-        let mut tasks = BTreeMap::new();
-        tasks.insert(TaskId("t1".into()), task("t1", TaskState::BlockedOnUser, None, "s1"));
-        let mut running = task("t2", TaskState::Running, None, "s1");
-        running.pid = 999_999;
-        tasks.insert(TaskId("t2".into()), running);
         let day = [alert_note(1, "disk"), alert_note(2, "disk"), alert_note(3, "network")];
-        let waiting = Waiting { approvals: &[], tasks: &tasks, alerts: &day, turns: &[], chat_in_front: false };
-        let items = inbox(&waiting, &HashSet::new(), |_| false);
-        let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
-        let (t1, t2) = (&tasks[&TaskId("t1".into())].heartbeat_at, &tasks[&TaskId("t2".into())].heartbeat_at);
-        assert_eq!(
-            keys,
-            [format!("blocked:t1@{t1}"), format!("stuck:t2@{t2}"), "alert:s1:3".into(), "alert:s1:2".into()]
-        );
-        let acknowledged = HashSet::from(["alert:s1:2".to_string(), format!("stuck:t2@{t2}")]);
-        assert_eq!(inbox(&waiting, &acknowledged, |_| false).len(), 2);
+        let waiting = Waiting { approvals: &[], alerts: &day, turns: &[] };
+        let keys: Vec<String> = inbox(&waiting, &HashSet::new()).iter().map(|i| i.key()).collect();
+        assert_eq!(keys, ["alert:s1:3", "alert:s1:2"]);
+        let acknowledged = HashSet::from(["alert:s1:2".to_string()]);
+        let keys: Vec<String> = inbox(&waiting, &acknowledged).iter().map(|i| i.key()).collect();
+        assert_eq!(keys, ["alert:s1:3"]);
     }
 
-    /// Decision D146: with chat in front, a task's own note never reaches the inbox raw. A
-    /// blocked or stuck task is the Principal's to decide; what the user is asked is the
-    /// decision the Principal put in the conversation, once, and alerts and approvals stay.
+    /// Decisions D146, D152: what the user is asked is the decision the Principal put in the
+    /// conversation, once, beside the approvals and the alerts. No task is an item, whatever its
+    /// ledger says: the inbox is not read from the ledger at all.
     #[test]
-    fn with_chat_in_front_a_tasks_raw_question_is_left_out_and_the_decision_asked_in_chat_waits() {
-        let mut blocked = task("t1", TaskState::BlockedOnUser, None, "s1");
-        blocked.note = "Blocked: the main checkout has 52 uncommitted changes, so the user must decide".into();
-        let mut interrupted = task("t2", TaskState::Running, None, "s1");
-        interrupted.pid = 999_999;
-        let stalled = task("t3", TaskState::Stalled, None, "s1");
-        let tasks: BTreeMap<TaskId, TaskRecord> =
-            [blocked, interrupted, stalled].into_iter().map(|task| (task.id.clone(), task)).collect();
+    fn what_waits_is_the_approvals_the_decision_asked_in_chat_and_the_alerts() {
         let day = [alert_note(1, "disk")];
         let approvals = [Approval {
             id: "ap-1".into(),
@@ -538,12 +487,10 @@ mod tests {
             user_turn("c-1", "2026-12-10T08:00:00Z", "Fix the importer"),
             stimulus_turn("c-2", "2026-12-10T09:30:00Z", merge_or_keep()),
         ];
-        let chat = Waiting { approvals: &approvals, tasks: &tasks, alerts: &day, turns: &turns, chat_in_front: true };
-        let items = inbox(&chat, &HashSet::new(), |_| false);
+        let waiting = Waiting { approvals: &approvals, alerts: &day, turns: &turns };
+        let items = inbox(&waiting, &HashSet::new());
         let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
         assert_eq!(keys, ["approval:ap-1", "decision:c-2", "alert:s1:1"]);
-        let wire = serde_json::to_string(&items).unwrap();
-        assert!(!wire.contains("52 uncommitted") && !wire.contains("blocked") && !wire.contains("stuck"), "{wire}");
         assert_eq!(
             items[1],
             InboxItem::Decision {
@@ -554,14 +501,43 @@ mod tests {
                 since: "2026-12-10T09:30:00Z".into(),
             }
         );
+    }
 
-        // The single worker keeps its fallback: the same stores without chat show the tasks.
-        let alone = Waiting { chat_in_front: false, ..chat };
-        let keys: Vec<String> = inbox(&alone, &HashSet::new(), |_| false).iter().map(|i| i.key()).collect();
-        assert_eq!(keys.iter().filter(|key| key.starts_with("blocked:")).count(), 1, "{keys:?}");
-        assert_eq!(keys.iter().filter(|key| key.starts_with("stuck:")).count(), 2, "{keys:?}");
-        // And no decision: with no chat there is no Principal to have asked it or to hear of it.
-        assert!(!keys.iter().any(|key| key.starts_with("decision:")), "{keys:?}");
+    /// Decision D152: a task that stalled, one whose process died, and one that waits on the user
+    /// are in the tree of work until they end, however long ago they last wrote, each as it
+    /// stands; what ended is in it for the hour.
+    #[test]
+    fn the_tree_holds_every_open_task_until_it_ends() {
+        let now = DateTime::parse_from_rfc3339("2026-11-05T10:20:00+00:00").unwrap().with_timezone(&Utc);
+        let long_ago = |mut task: TaskRecord| {
+            task.heartbeat_at = "2026-11-01T08:00:00+00:00".into();
+            task
+        };
+        let mut interrupted = long_ago(task("t-interrupted", TaskState::Running, None, "s1"));
+        interrupted.pid = 999_999;
+        let all = [
+            long_ago(task("t-stalled", TaskState::Stalled, None, "s1")),
+            interrupted,
+            long_ago(task("t-blocked", TaskState::BlockedOnUser, None, "s1")),
+            long_ago(task("t-waiting", TaskState::Waiting, None, "s1")),
+            long_ago(task("t-done-long-ago", TaskState::Done, None, "s1")),
+            long_ago(task("t-failed-long-ago", TaskState::Failed, None, "s1")),
+            task("t-done-just-now", TaskState::Done, None, "s1"),
+        ];
+        let tasks: BTreeMap<TaskId, TaskRecord> = all.into_iter().map(|task| (task.id.clone(), task)).collect();
+        let tree = graph(&tasks, now, |_| false, |_| None);
+        let mut shown: Vec<(&str, TaskStanding)> = tree.iter().map(|node| (node.id.as_str(), node.state)).collect();
+        shown.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            shown,
+            [
+                ("t-blocked", TaskStanding::Blocked),
+                ("t-done-just-now", TaskStanding::Done),
+                ("t-interrupted", TaskStanding::Interrupted),
+                ("t-stalled", TaskStanding::Stalled),
+                ("t-waiting", TaskStanding::Waiting),
+            ]
+        );
     }
 
     /// Decision D146: a decision waits from the turn that asked it until the user says anything
@@ -597,10 +573,9 @@ mod tests {
 
         // Dismissed: out of the inbox, and the other one stays.
         let waiting = |turns: &'_ [TurnRecord]| -> Vec<String> {
-            let none = BTreeMap::new();
-            let waiting = Waiting { approvals: &[], tasks: &none, alerts: &[], turns, chat_in_front: true };
+            let waiting = Waiting { approvals: &[], alerts: &[], turns };
             let acknowledged = HashSet::from(["decision:c-2".to_string()]);
-            inbox(&waiting, &acknowledged, |_| true).iter().map(|i| i.key()).collect()
+            inbox(&waiting, &acknowledged).iter().map(|i| i.key()).collect()
         };
         assert_eq!(waiting(&turns), ["decision:c-4"]);
 

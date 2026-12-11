@@ -1,8 +1,9 @@
-//! The worker alone behind the shell: one runtime, which runs one job at a time and holds the
-//! conversation while it does (Pi's RPC mode, decision D16). It serves `nypi rpc`, a job nobody
-//! is talking to, and a conversation with no chat model. Between runs the runtime is here; while
-//! a job or the user's shell command runs, the run owns it and gives it back when it ends, so
-//! the shell's one loop keeps taking commands, approvals, and alerts meanwhile.
+//! The worker alone behind the shell: one runtime, which runs one job at a time and holds its
+//! thread while it does (Pi's RPC mode, decision D16). It serves `nypi rpc`, which speaks Pi's
+//! protocol to a program, and a job nobody is talking to; no conversation runs on it (decision
+//! D152: every conversation is `three_planes`). Between runs the runtime is here; while a job or
+//! the user's shell command runs, the run owns it and gives it back when it ends, so the shell's
+//! one loop keeps taking commands, approvals, and alerts meanwhile.
 
 use std::future::Future;
 use std::ops::ControlFlow;

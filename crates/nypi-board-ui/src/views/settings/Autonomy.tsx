@@ -6,7 +6,7 @@
 import clsx from "clsx";
 import { useEffect, useState } from "react";
 import { act } from "@/api/client";
-import type { Action, ActionResult, GlobalReviewSetting, ReviewStanding } from "@/api/types";
+import type { Action, ActionResult, GlobalReviewSetting } from "@/api/types";
 import { ago } from "@/lib/format";
 import { REVIEW, REVIEW_OUTCOME } from "@/lib/words";
 import { SectionTitle } from "@/components/ui";
@@ -21,18 +21,13 @@ export function cadenceLine(review: Pick<GlobalReviewSetting, "quietMinutes" | "
   return `没有任务运行时，每 ${span(review.quietMinutes)}复盘一次；任务持续运行时，每 ${span(review.periodicMinutes)}复盘一次。`;
 }
 
-/** What comes of the switch as things are, and whether it deserves a second look. */
-export function standingLine(review: GlobalReviewSetting, now: number = Date.now()): { text: string; tone: "plain" | "warn" } {
+/** What comes of the switch: off, how to ask for a review by hand; on, the day's count and the
+ * last review. A review is the Principal's alone (decision D149), and every home has one (D152). */
+export function standingLine(review: GlobalReviewSetting, now: number = Date.now()): string {
+  if (!review.enabled) return "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。";
   const today = review.reviewsToday > 0 ? `今日已复盘 ${review.reviewsToday} 次` : "今日尚未复盘";
   const last = review.lastAt ? `，上次 ${ago(review.lastAt, now)}${review.lastOutcome ? `（${REVIEW_OUTCOME[review.lastOutcome]}）` : ""}` : "";
-  // A review is the Principal's alone (decision D149): by hand it is asked of the hub's Principal
-  // (`nypi review run`), and with no chat model there is none to ask.
-  const lines: Record<ReviewStanding, { text: string; tone: "plain" | "warn" }> = {
-    off: { text: "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。", tone: "plain" },
-    running: { text: `${today}${last}。`, tone: "plain" },
-    noPrincipal: { text: "尚未设置 Chat 模型：复盘由 Principal 执行，而 Principal 需要 Chat 模型，所以现在不会自动开始，也无法手动发起。", tone: "warn" },
-  };
-  return lines[review.standing];
+  return `${today}${last}。`;
 }
 
 /** Save the switch. The board writes `globalReview.enabled` and the hub follows it at once. */
@@ -56,7 +51,6 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
     if (!saved) setShown(review.enabled);
     reload();
   };
-  const standing = standingLine(review);
   return (
     <article className={clsx("rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70")} aria-busy={busy || undefined}>
       {/* The name and its switch share a row at every width; what it does reads beneath, full width. */}
@@ -75,9 +69,8 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
         Lucia 以幕僚长的身份逐项履职：盯住进行中的任务，核对承诺是否兑现，推进目标并先交出可验证的草稿；清单上的事做完了或正在等你时，继续做更深一层的排查、准备与沉淀。没有值得你看的结果，就不打扰你。
       </p>
       <p className={clsx("mt-4 text-sm", shown ? "text-ink" : "text-ink-3")}>{cadenceLine(review)}</p>
-      <p className={clsx("mt-2 flex items-start gap-2 text-xs", standing.tone === "warn" ? "text-warn" : "text-ink-3")} role="status">
-        {standing.tone === "warn" && <span className="dot mt-[5px] bg-warn" />}
-        <span>{standing.text}</span>
+      <p className="mt-2 text-xs text-ink-3" role="status">
+        {standingLine(review)}
       </p>
     </article>
   );

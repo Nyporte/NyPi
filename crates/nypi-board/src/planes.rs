@@ -43,13 +43,21 @@ pub(super) fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
         .map_or(now, |start| start.with_timezone(&Utc))
 }
 
-/// Chat and the Principal for the home screen. Of chat the page reads whether it is in use and
-/// its flight, which the caller puts in.
+/// Chat and the Principal for the home screen. Of chat the page reads whether it has a model to
+/// answer on and its flight, which the caller puts in.
 pub fn planes(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes {
     Planes {
-        chat: ChatCard { on: settings.chat.model.is_some(), live: None },
+        chat: ChatCard { has_model: has_model(paths, settings, now), live: None },
         principal: principal_card(reads, paths, settings, now),
     }
+}
+
+/// Whether chat has a model to answer on (decision D152): the settings name one for chat or for
+/// the work, which chat runs on without one of its own, or a hub runs (its runtime has one,
+/// however it was chosen). False only in a home where no model was chosen yet.
+fn has_model(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> bool {
+    let named = |model: &Option<String>| model.as_deref().is_some_and(|model| !model.trim().is_empty());
+    named(&settings.chat.model) || named(&settings.default_model) || nypi_hub::daemon::alive(paths, now)
 }
 
 /// How urgent an activation is, on the wire.
@@ -85,7 +93,6 @@ pub(super) fn principal_card(
     let decisions = DecisionJournal::new(paths).snapshot();
     let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
     PrincipalCard {
-        on: settings.chat.model.is_some(),
         model: super::settings::principal_model(settings),
         active: status.active.as_ref().map(card_of),
         suspended: status.suspended.iter().map(card_of).collect(),
@@ -99,18 +106,12 @@ pub(super) fn principal_card(
 /// The newest `limit` turns, oldest first, each with what opens beneath it, built afresh: what
 /// `/api/chat` serves, kept, through `chat_view_shared`.
 #[cfg(test)]
-pub fn chat_view(paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
-    chat_view_reading(&ReadCache::new(), paths, settings, limit, &mut Inputs::default())
+pub fn chat_view(paths: &Paths, limit: usize) -> ChatView {
+    chat_view_reading(&ReadCache::new(), paths, limit, &mut Inputs::default())
 }
 
 /// `/api/chat`'s turns, recording every file it reads.
-fn chat_view_reading(
-    reads: &ReadCache,
-    paths: &Paths,
-    settings: &Settings,
-    limit: usize,
-    inputs: &mut Inputs,
-) -> ChatView {
+fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> ChatView {
     inputs.read(paths.chat_turns());
     let turns = nypi_core::chat::turns(paths);
     let from = turns.len().saturating_sub(limit);
@@ -126,7 +127,7 @@ fn chat_view_reading(
             ..chat_turn(turn)
         })
         .collect();
-    ChatView { model: settings.chat.model.clone(), turns, live: None }
+    ChatView { turns, live: None }
 }
 
 /// The conversation with its attachments and its turns' traces (`chat_view`, then
@@ -136,16 +137,16 @@ fn chat_view_reading(
 /// the ledger, the Principal's index, journal, and status (which the traces read), and each
 /// attached task's `report.md` and session, which a worker writes without the vault's index
 /// knowing.
-pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, settings: &Settings, limit: usize) -> ChatView {
+pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, limit: usize) -> ChatView {
     // Whether the Principal's process lives decides what its saved status says, file unchanged.
     let alive = principal::saved_status(paths).is_some();
-    let salt = format!("{limit}|{:?}|{alive}", settings.chat.model);
+    let salt = format!("{limit}|{alive}");
     reads
         .view(&paths.home, "chat", &salt, |inputs| {
             for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
                 inputs.read(file);
             }
-            let mut view = chat_view_reading(reads, paths, settings, limit, inputs);
+            let mut view = chat_view_reading(reads, paths, limit, inputs);
             super::traces::attach(reads, paths, &mut view.turns);
             Some(view)
         })
@@ -741,7 +742,7 @@ mod tests {
                 { "name": "inspect_task", "arguments": {}, "durationMs": 5, "outputExcerpt": "", "timedOut": false, "isError": false },
                 { "name": "read", "arguments": {}, "durationMs": 1500, "outputExcerpt": "", "timedOut": true, "isError": true },
                 { "name": "inspect_task", "arguments": {}, "durationMs": 5, "outputExcerpt": "", "timedOut": false, "isError": false } ] }));
-        let view = chat_view(&home.paths, &Settings::default(), 50);
+        let view = chat_view(&home.paths, 50);
         let of = |id: &str| view.turns.iter().find(|turn| turn.turn_id == id).unwrap().attachments.clone();
         let told = of("c-1");
         assert_eq!(
@@ -805,7 +806,6 @@ mod tests {
             home.turn(json!({ "turnId": "c-1", "at": home.ago(30), "origin": "principalStimulus", "replyText": reply,
                 "stimulus": { "activation": "a-1", "kind": "result", "headline": "Tests", "mustConvey": [], "taskIds": ["t-1"] } }));
         }
-        let settings = Settings::default();
         let report = |view: &ChatView| {
             view.turns[0].attachments.iter().find_map(|attachment| match attachment {
                 TurnAttachment::Report { has_report_md, .. } => Some(*has_report_md),
@@ -817,18 +817,18 @@ mod tests {
         };
         // One cache for both homes, as a board that served two would hold: views stay apart.
         let reads = ReadCache::new();
-        let first = chat_view_shared(&reads, &one.paths, &settings, 50);
+        let first = chat_view_shared(&reads, &one.paths, 50);
         assert_eq!(first.turns[0].reply_text, "Here is the report.");
         assert_eq!((report(&first), evidence(&first)), (Some(false), false));
-        assert_eq!(chat_view_shared(&reads, &two.paths, &settings, 50).turns[0].reply_text, "Another home.");
+        assert_eq!(chat_view_shared(&reads, &two.paths, 50).turns[0].reply_text, "Another home.");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/tests")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/tests/report.md"), "The tests pass [t1].\n").unwrap();
-        let reported = chat_view_shared(&reads, &one.paths, &settings, 50);
+        let reported = chat_view_shared(&reads, &one.paths, 50);
         assert_eq!((report(&reported), evidence(&reported)), (Some(true), false));
         std::fs::copy(&written, later(&one)).unwrap();
-        let evidenced = chat_view_shared(&reads, &one.paths, &settings, 50);
+        let evidenced = chat_view_shared(&reads, &one.paths, 50);
         assert_eq!((report(&evidenced), evidence(&evidenced)), (Some(true), true));
-        let theirs = chat_view_shared(&reads, &two.paths, &settings, 50);
+        let theirs = chat_view_shared(&reads, &two.paths, 50);
         assert_eq!((report(&theirs), evidence(&theirs)), (Some(false), false), "the other home's view is its own");
     }
 
@@ -865,7 +865,7 @@ mod tests {
             "stimulus": { "activation": "a-run", "kind": "update", "headline": "Started", "mustConvey": ["Started."],
                 "taskIds": ["t-run"] } }),
         );
-        let view = chat_view(&home.paths, &Settings::default(), 50);
+        let view = chat_view(&home.paths, 50);
         let of = |id: &str| view.turns.iter().find(|turn| turn.turn_id == id).unwrap().attachments.clone();
         assert_eq!(
             of("c-direct"),

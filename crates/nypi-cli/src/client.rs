@@ -5,8 +5,8 @@
 //! there is one way of talking to Lucia and it behaves the same in all three. `send` gives one
 //! message and, unless told not to wait, prints the result when the run settles: `nypi -p` in a
 //! folder, `nypi send` to the home thread. `attach` is a conversation: plain `nypi` in a folder,
-//! `nypi attach` to the home thread. Lines typed go to Lucia (they steer her when she is
-//! working) and everything she does is shown; leaving a hub's thread leaves her running,
+//! `nypi attach` to the home thread. Lines typed go to Lucia (chat answers them, whatever works:
+//! decision D152) and everything she does is shown; leaving a hub's thread leaves her running,
 //! leaving one's own ends it. The full-screen UI (tui/) is the third interface on the same link.
 //! Both conversations read the hub's typed records through one `Conversation` (decision D128).
 
@@ -65,10 +65,7 @@ pub fn focus_label(hello: &Hello) -> Option<String> {
 }
 
 fn greeting(hello: &Hello) -> String {
-    let models = match &hello.chat {
-        Some(chat) => format!("chat {chat}, worker {}", hello.model()),
-        None => hello.model().to_string(),
-    };
+    let models = hello.models();
     if hello.local {
         // A session of this terminal's own: nothing was under way before it.
         let thinking = hello.thinking.as_deref().unwrap_or("off");
@@ -173,7 +170,7 @@ struct Answer {
 
 impl Answer {
     fn new(hello: &Hello) -> Answer {
-        let mut exchange = ExchangeTracker::new(false);
+        let mut exchange = ExchangeTracker::new();
         exchange.greeted(hello);
         Answer { exchange, code: None, failed: false }
     }
@@ -241,17 +238,11 @@ impl Answer {
             self.code = Some(1);
             return;
         }
-        match response.disposition() {
-            // A slash command: answered at once, no run.
-            Some(Disposition::Handled) => {
-                said.push(Said::Result(response.output().unwrap_or_default().to_string()));
-                self.code = Some(0);
-                return;
-            }
-            Some(Disposition::Queued) => {
-                said.push(Said::Note("[Lucia is working; your message goes into the task she is on]".into()));
-            }
-            _ => {}
+        // A slash command: answered at once, no run.
+        if response.disposition() == Some(Disposition::Handled) {
+            said.push(Said::Result(response.output().unwrap_or_default().to_string()));
+            self.code = Some(0);
+            return;
         }
         // Nothing of it is to come here (it was put on the schedule), or nobody waits for it.
         if !wait || !self.exchange.following() {
@@ -295,8 +286,8 @@ fn draw_chat(renderer: &mut Renderer, record: &HubRecord) {
     }
 }
 
-/// Draw a record of the worker behind chat: its activity as compact lines. What it writes stays
-/// back until its report, which is shown whole when the task settles.
+/// Draw a record of the conversation's own worker: its activity as compact lines. What it writes
+/// stays back until its report, which is shown whole when the task settles.
 fn draw_worker(renderer: &mut Renderer, record: &HubRecord) {
     match runtime_event(record) {
         Some(RuntimeEvent::Agent { event: AgentEvent::ToolExecutionStart { tool_name, arguments, .. } }) => {
@@ -319,10 +310,10 @@ fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str,
     let hello = &link.hello;
     let mut lines = Vec::new();
     let help = match link.is_local() {
-        true => "Type to talk, /help for commands. While she works, what you type steers her and Ctrl-C stops the run.",
+        true => "Type to talk, /help for commands. She answers whatever works, and Ctrl-C stops what runs.",
         false => {
-            "Type to talk; while she works, what you type steers her and Ctrl-C stops the run. /approve and /deny \
-             answer an approval, /detach leaves her running, /help lists the rest."
+            "Type to talk: she answers whatever works, and Ctrl-C stops what runs. /approve and /deny answer an \
+             approval, /detach leaves her running, /help lists the rest."
         }
     };
     lines.push(("2", help.to_string()));
@@ -351,8 +342,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
     for (color, line) in open_lines(&link, paths, "the terminal") {
         println!("{}", renderer.paint(color, &line));
     }
-    // With the chat module in front, chat's replies are drawn as she writes them and the
-    // worker's task as compact lines and a report.
+    // Chat's replies are drawn as she writes them, a task as compact lines and its report.
     let local = link.is_local();
     let mut conversation = Conversation::new(&link.hello);
     let mut input = spawn_stdin_reader();
@@ -379,7 +369,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     break 1;
                 };
                 let observed = conversation.observe(&record);
-                if draw(&mut renderer, &record, &observed, &conversation) && conversation.ready() {
+                if draw(&mut renderer, &record, &observed) && conversation.ready() {
                     prompt(&renderer);
                 }
             }
@@ -392,7 +382,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     }
                     continue;
                 }
-                // Behind chat, a command waits for the task to end by itself; a message goes to chat.
+                // A message goes to chat, whatever works; a command waits for the task to end by itself.
                 match conversation.typed(line, Answering::Bare) {
                     Typed::Leave => break 0,
                     Typed::Local(text) => renderer.note("2", &text),
@@ -403,8 +393,8 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                // Ctrl-C stops what runs, a task of the pool's too, and leaves when nothing does. The questions waiting go by
-                // their own close, which the hub sends as the run stops.
+                // Ctrl-C stops what runs, a task of the pool's too, and leaves when nothing does. The
+                // questions waiting go by their own close, which the hub sends as the run stops.
                 if conversation.idle() {
                     break 0;
                 }
@@ -421,12 +411,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
 
 /// Draw one record in the line-based terminal. True when it ends something, so the prompt is
 /// shown again once nothing more is coming.
-fn draw(
-    renderer: &mut Renderer,
-    record: &HubRecord,
-    observed: &crate::conversation::Observed,
-    conversation: &Conversation,
-) -> bool {
+fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversation::Observed) -> bool {
     // A task of the pool: its start and its end are said; what several do on the way would only
     // interleave. True at its end, as below.
     if let Some(lane) = &record.lane {
@@ -515,15 +500,12 @@ fn draw(
             renderer.end_block();
             let elapsed = observed.took.unwrap_or_default();
             let reviewing = settled.under_review();
-            if conversation.chat() {
-                let review = if reviewing { " · under review" } else { "" };
-                renderer.note("1;36", &format!("── task {} · {} s{review} ──", settled.kind(), elapsed.as_secs()));
-                // The worker's report, whole and as she wrote it (decision D19), unless the
-                // principal reads it first (D78): then its words, or the report it lets stand,
-                // follow.
-                if let Some(answer) = settled.answer().filter(|_| !reviewing) {
-                    println!("{}", answer.trim_end());
-                }
+            let review = if reviewing { " · under review" } else { "" };
+            renderer.note("1;36", &format!("── task {} · {} s{review} ──", settled.kind(), elapsed.as_secs()));
+            // The worker's report, whole and as she wrote it (decision D19), unless the Principal
+            // reads it first (D78): then its words, or the report it lets stand, follow.
+            if let Some(answer) = settled.answer().filter(|_| !reviewing) {
+                println!("{}", answer.trim_end());
             }
             if let Some(sources) = settled.sources.as_ref().filter(|_| !reviewing) {
                 renderer.note("2", sources);
@@ -543,7 +525,7 @@ fn draw(
                 true
             }
             Some(nypi_hub::records::Disposition::Queued) => {
-                renderer.note("2", "[queued: goes in after the current step]");
+                renderer.note("2", "[queued for when the task ends]");
                 false
             }
             _ => false,
@@ -645,6 +627,7 @@ fn admin_result(line: &str) -> Option<(String, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nypi_ai::providers::faux::{FauxProvider, FauxResponse};
     use nypi_ai::{Message, text_of};
 
     #[test]
@@ -654,6 +637,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(greeting(&hello), "Lucia · faux/faux-1 · you are at /Users/x · working on a task");
+        // Chat's model is named beside the worker's only when it is another (decision D152).
+        let same = Hello { chat: hello.model.clone(), ..hello.clone() };
+        assert_eq!(greeting(&same), greeting(&hello));
+        let fast = Hello { chat: Some("faux/fast".into()), busy: false, ..hello.clone() };
+        assert_eq!(greeting(&fast), "Lucia · chat faux/fast, worker faux/faux-1 · you are at /Users/x · idle");
         let delta: HubRecord = serde_json::from_value(
             json!({ "type": "message_update", "event": { "type": "text_delta", "index": 0, "delta": "Hel" } }),
         )
@@ -688,15 +676,11 @@ mod tests {
         }
     }
 
-    fn chat_in_front() -> Hello {
-        Hello { chat: Some("fast".into()), ..Default::default() }
-    }
-
     /// With `chat.review: "off"`, the task this message led to is its result; those of a schedule
     /// or of another message, whenever they began, are not (decisions D132, D136).
     #[test]
     fn only_its_own_task_is_the_result() {
-        let mut sent = Sent::taken(&chat_in_front());
+        let mut sent = Sent::taken(&Hello::default());
         let on_it = sent.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true, "trace_id": "a" }));
         assert_eq!(on_it, [Said::Note("On it.".into())], "what is said on the way is no result");
         for (lane, trace) in [("t-0", "nightly"), ("t-1", "a")] {
@@ -715,7 +699,7 @@ mod tests {
     /// A reviewed task ends `nypi send` with what chat tells of it, not with another's report.
     #[test]
     fn a_reviewed_task_ends_with_what_is_told_of_it() {
-        let mut sent = Sent::taken(&chat_in_front());
+        let mut sent = Sent::taken(&Hello::default());
         sent.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true, "trace_id": "a" }));
         sent.take(json!({ "type": "task_started", "task": "x", "lane": "t-1", "trace_id": "a" }));
         sent.take(json!({ "type": "activation_finished", "activationId": "x", "trace_id": "a" }));
@@ -738,7 +722,7 @@ mod tests {
     #[test]
     fn a_reply_a_failure_and_a_gap_each_end_it() {
         let lanes = vec![nypi_hub::records::LaneSummary { id: "t-0".into(), ..Default::default() }];
-        let hello = Hello { busy: true, lanes, ..chat_in_front() };
+        let hello = Hello { busy: true, lanes, ..Default::default() };
         let mut sent = Sent::taken(&hello);
         let reply = sent.take(json!({ "type": "chat_settled", "reply": "Hi.", "working": false, "trace_id": "a" }));
         assert_eq!((reply, sent.0.code), (vec![Said::Result("Hi.".into())], Some(0)));
@@ -752,32 +736,36 @@ mod tests {
         assert_eq!(sent.0.code, Some(1));
     }
 
-    /// The worker alone, whose records carry no trace, and a hub of before decision D136.
-    #[test]
-    fn without_traces_the_order_tells() {
-        let taken = json!({ "type": "response", "id": "c-1", "command": "prompt", "success": true,
-                            "data": { "disposition": "started" } });
-        let mut alone = Sent(Answer::new(&Hello::default()));
-        alone.0.exchange.sent("c-1", ());
-        alone.take(taken.clone());
-        alone.take(json!({ "type": "agent_start" }));
-        let settled = alone.take(json!({ "type": "agent_settled", "answer": "done", "error": "boom" }));
-        assert_eq!((settled.first(), alone.0.code), (Some(&Said::Result("done".into())), Some(1)));
+    /// One scripted model for the three planes of a hub of this process, each answered in turn
+    /// from a script of its own. All three run on the runtime's one model (decision D152), so who
+    /// asks is told by what it is given: the Principal alone holds `stimulate_chat`, a worker has
+    /// the shell, and the rest is chat.
+    fn planes(chat: &[&str], instruction: &str, worker: Vec<FauxResponse>) -> FauxProvider {
+        use std::collections::VecDeque;
+        let chat: VecDeque<_> = chat.iter().map(|text| FauxResponse::text(text)).collect();
+        let start = FauxResponse::tool_call("p0", "start_task", json!({ "instruction": instruction }));
+        let principal = VecDeque::from([start, FauxResponse::text("Started.")]);
+        let scripts = std::sync::Mutex::new([chat, principal, VecDeque::from(worker)]);
+        FauxProvider::answering(move |request| scripts.lock().unwrap()[plane(request)].pop_front())
+    }
 
-        let mut older = Sent(Answer::new(&chat_in_front()));
-        older.0.exchange.sent("c-1", ());
-        older.take(taken);
-        older.take(json!({ "type": "chat_settled", "reply": "On it.", "working": true }));
-        older.take(json!({ "type": "task_started", "task": "x", "lane": "t-1" }));
-        older.take(json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "answer": "42 files" }));
-        assert_eq!(older.0.code, Some(0));
+    /// Which of `planes`' scripts a request is answered from: chat's, the Principal's, a worker's.
+    fn plane(request: &nypi_ai::Context) -> usize {
+        let has = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+        if has("stimulate_chat") {
+            1
+        } else if has("bash") {
+            2
+        } else {
+            0
+        }
     }
 
     /// A runtime on a scripted model, for a hub of this process.
     fn faux_runtime(
         home: &std::path::Path,
         work: &std::path::Path,
-        faux: &nypi_ai::providers::faux::FauxProvider,
+        faux: &FauxProvider,
     ) -> nypi_core::runtime::Runtime {
         nypi_core::runtime::Runtime::new(nypi_core::runtime::RuntimeOptions {
             cwd: work.to_path_buf(),
@@ -806,22 +794,25 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_daemon_the_same_interface_talks_to_a_hub_of_its_own() {
-        use nypi_ai::providers::faux::{FauxProvider, FauxResponse};
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let faux = FauxProvider::new(vec![
+        let worker = vec![
             FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
             FauxResponse::text("Pushed.\n\nDone: pushed."),
-        ]);
+        ];
+        let faux = planes(&["On it.\n[[PRINCIPAL]]"], "Push it.", worker);
         let runtime = faux_runtime(home.path(), work.path(), &faux);
         let mut link = Link::local(runtime, true).await.unwrap();
-        assert!(link.is_local() && !link.chat());
+        assert!(link.is_local());
         assert_eq!((link.hello.local, link.hello.busy), (true, false));
+        // The three planes on the one model a home names (decision D152): it is named once.
+        assert_eq!(link.hello.chat.as_deref(), Some("faux/faux-1"));
         assert_eq!(greeting(&link.hello), "Lucia · faux/faux-1 · thinking off");
 
-        // The protocol is the daemon's: a message starts a run, its question is put to this
-        // interface, and the answer is told to everyone showing it.
+        // The protocol is the daemon's: chat answers a message and hands the work on, the task's
+        // question is put to this interface, and the answer is told to everyone showing it.
         link.send(message("m1", "push it")).await.unwrap();
         assert_eq!(next_of(&mut link, "response").await["data"]["disposition"], "started");
+        assert_eq!(next_of(&mut link, "chat_settled").await["reply"], "On it.");
         let asked = next_of(&mut link, "approval_request").await;
         assert_eq!(asked["summary"], "echo would git push");
         link.send(json!({ "type": "approval_response", "id": asked["id"], "approved": true })).await.unwrap();
@@ -836,17 +827,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_nobody_can_answer_is_denied_at_once_and_the_run_goes_on() {
-        use nypi_ai::providers::faux::{FauxProvider, FauxResponse};
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let faux = FauxProvider::new(vec![
+        let worker = vec![
             FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
-            FauxResponse::text("I could not push.\n\nBlocked: nobody was there to approve the push."),
-        ]);
+            FauxResponse::text("I could not push.\n\nDone: left it unpushed, as nobody was there to approve it."),
+        ];
+        let faux = planes(&["On it.\n[[PRINCIPAL]]"], "Push it.", worker);
         // `nypi -p` with no daemon: nobody is at the run, nobody can attach, and Telegram is not there.
         let mut link = Link::local(faux_runtime(home.path(), work.path(), &faux), false).await.unwrap();
         let code = send_over(&mut link, "push it", true).await.unwrap();
-        assert_eq!(code, 0, "blocked is an answer, not a failure of the run");
-        let requests = faux.requests();
+        assert_eq!(code, 0, "the task went on to its end, and that is the answer");
+        let requests: Vec<_> = faux.requests().into_iter().filter(|request| plane(request) == 2).collect();
         let Some(Message::ToolResult(result)) = requests[1].messages.last() else { panic!("no tool result") };
         assert!(result.is_error);
         assert!(text_of(&result.content).contains("no one can answer"), "{}", text_of(&result.content));

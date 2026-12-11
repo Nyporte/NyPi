@@ -13,7 +13,6 @@ import type { ChatTurn, TraceSummary, UserAttachment } from "@/api/types";
 import type { Decision } from "@/lib/decisions";
 import { clock } from "@/lib/format";
 import { failureOf } from "@/lib/replies";
-import { modelCardHref } from "@/lib/routes";
 import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
 import { WaitingMark } from "@/components/needs/Needs";
@@ -25,7 +24,7 @@ import { TurnAttachments } from "./TurnAttachments";
 import { BubbleFiles } from "./UserFiles";
 import { LIT } from "./Waiting";
 
-const STATUS_TEXT = { sending: "发送中…", sent: "已发送", unanswered: "未回复：尚未设置 Chat 模型" } as const;
+const STATUS_TEXT = { sending: "发送中…", sent: "已发送" } as const;
 
 const NO_FILES: readonly UserAttachment[] = [];
 
@@ -54,12 +53,7 @@ export function UserBubble({ text, files = NO_FILES, place, status }: { text: st
             </span>
           )}
           {place && status && <span aria-hidden>·</span>}
-          {status && <span className={clsx(status === "unanswered" && "text-warn")}>{STATUS_TEXT[status]}</span>}
-          {status === "unanswered" && (
-            <Link to={modelCardHref("chat")} className="font-medium text-ink-2 underline decoration-ink/25 underline-offset-2 hover:text-ink">
-              去设置
-            </Link>
-          )}
+          {status && <span>{STATUS_TEXT[status]}</span>}
         </p>
       )}
     </div>

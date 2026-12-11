@@ -13,7 +13,7 @@
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
     ActionResult, AppliesFrom, GlobalReviewSetting, ModelChoice, ModelSetting, ModelSlot, PrincipalSetting,
-    PromptSetting, ReviewStanding, RunnerChoice, RunnerProblem, SettingsView,
+    PromptSetting, RunnerChoice, RunnerProblem, SettingsView,
 };
 use nypi_core::config::{Paths, Settings, TaskSettings, WorkerRunner};
 use nypi_core::live_settings::{self, MODEL_SLOTS, SlotId, value_at};
@@ -138,20 +138,10 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
 pub fn global_review(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> GlobalReviewSetting {
     use nypi_core::global_review::{PERIODIC, QUIET};
     let log = nypi_core::review_log::PassLog::new(paths.dmn_passes());
-    let enabled = settings.global_review.enabled;
-    let standing = if !enabled {
-        ReviewStanding::Off
-    } else if settings.chat.model.is_none() {
-        // The clocks are the Principal's, and there is none without chat in front.
-        ReviewStanding::NoPrincipal
-    } else {
-        ReviewStanding::Running
-    };
     let passes = log.passes();
     let last = passes.last();
     GlobalReviewSetting {
-        enabled,
-        standing,
+        enabled: settings.global_review.enabled,
         quiet_minutes: (QUIET.as_secs() / 60) as u32,
         periodic_minutes: (PERIODIC.as_secs() / 60) as u32,
         reviews_today: u32::try_from(log.today(now).0).unwrap_or(u32::MAX),
@@ -394,13 +384,15 @@ mod tests {
         let chat = view.models.iter().find(|slot| slot.key == "chat.model").unwrap();
         assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (None, Some("off")));
         // Each card's facts, which the page has the words for (decision D148): which part it is,
-        // whose model runs when it has none of its own, and what a model chosen now first runs. A
-        // new home's Principal runs on a coding agent, so its model only stands in.
+        // whose model runs when it has none of its own, and what a model chosen now first runs.
+        // Only the work needs a model of its own: chat runs on it until one is chosen for chat
+        // (decision D152). A new home's Principal runs on a coding agent, so its model only stands
+        // in.
         let facts: Vec<_> = view.models.iter().map(|slot| (slot.slot, slot.fallback, slot.applies_from)).collect();
         assert_eq!(
             facts,
             [
-                (ModelSlot::Chat, None, AppliesFrom::Turn),
+                (ModelSlot::Chat, Some(ModelSlot::Work), AppliesFrom::Turn),
                 (ModelSlot::Lookup, Some(ModelSlot::Chat), AppliesFrom::Lookup),
                 (ModelSlot::Principal, Some(ModelSlot::Work), AppliesFrom::Takeover),
                 (ModelSlot::Work, None, AppliesFrom::Task),
@@ -429,6 +421,11 @@ mod tests {
         assert!(!set_model(&paths, "principal.model", Some("nobody/nothing")).ok);
         assert!(!set_model(&paths, "settings.entry", Some(&known)).ok, "only model keys");
         assert!(!set_model(&paths, "defaultModel", None).ok, "work needs a model");
+        // Chat's model is a choice like the Principal's (decision D152): set, and taken back, which
+        // leaves chat on the work's model.
+        assert!(set_model(&paths, "chat.model", Some(&known)).ok);
+        let back = set_model(&paths, "chat.model", None);
+        assert!(back.ok && back.message.contains("the Work model"), "{back:?}");
         let file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
         assert_eq!(file["principal"]["model"], serde_json::json!(known));
@@ -621,7 +618,10 @@ mod tests {
         assert!(fresh.enabled, "a file that says nothing of it");
         assert_eq!((fresh.quiet_minutes, fresh.periodic_minutes), (10, 60));
         assert_eq!((fresh.reviews_today, fresh.last_at.as_deref(), fresh.last_outcome), (0, None, None));
-        assert_eq!(fresh.standing, ReviewStanding::NoPrincipal, "no chat model, so no Principal to review");
+        // The switch is all there is to say of it (decision D152): no model of chat's own stands
+        // between a home and its reviews.
+        let wire = serde_json::to_value(&fresh).unwrap();
+        assert!(wire.get("standing").is_none(), "{wire}");
 
         // Whoever waits on the settings in this process is told the moment the switch is saved.
         let changed = nypi_core::shared::settings_changed(&paths.home);
@@ -634,7 +634,7 @@ mod tests {
             futures::FutureExt::now_or_never(told.as_mut()).is_some(),
             "the save wakes what follows the settings (the Principal's review clocks)"
         );
-        assert_eq!((shown().enabled, shown().standing), (false, ReviewStanding::Off));
+        assert!(!shown().enabled);
         assert!(!live.settings().global_review.enabled, "read again with no restart");
         let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();
         assert_eq!(file["globalReview"], serde_json::json!({ "enabled": false }));
@@ -691,10 +691,9 @@ mod tests {
     }
 
     #[test]
-    fn the_review_says_what_comes_of_the_switch_and_counts_every_pass_of_the_day() {
+    fn the_review_counts_every_pass_of_the_day_against_no_limit() {
         use nypi_core::review_log::{Outcome, PassLog};
         let (_dir, paths) = home();
-        std::fs::write(paths.settings(), r#"{ "chat": { "model": "provider/model-a" } }"#).unwrap();
         let settings = load(&paths).unwrap();
         // Noon of the local day, so the passes written around it are all of today.
         let now = chrono::Local::now()
@@ -704,7 +703,7 @@ mod tests {
             .map(|noon| noon.with_timezone(&Utc))
             .unwrap_or_else(Utc::now);
         let minutes = chrono::Duration::minutes;
-        assert_eq!(global_review(&paths, &settings, now).standing, ReviewStanding::Running);
+        assert!(global_review(&paths, &settings, now).enabled);
 
         let log = PassLog::new(paths.dmn_passes());
         // Lines of every age count: one from before D142 (no kind), one of each D142 engine.
@@ -728,7 +727,6 @@ mod tests {
         assert_eq!(shown.reviews_today, 5);
         assert_eq!(shown.last_at.as_deref(), Some((now - minutes(5)).to_rfc3339().as_str()));
         assert_eq!(shown.last_outcome, Some(nypi_board_proto::ReviewOutcome::Failed));
-        assert_eq!(shown.standing, ReviewStanding::Running);
 
         // No day's limit (decision D146): however many reviews and tokens the day holds, the
         // clocks run and the count is what it is.
@@ -737,13 +735,7 @@ mod tests {
                 .unwrap();
         }
         let busy = global_review(&paths, &settings, now);
-        assert_eq!((busy.standing, busy.reviews_today), (ReviewStanding::Running, 205));
-        let standings =
-            serde_json::to_value([ReviewStanding::Off, ReviewStanding::Running, ReviewStanding::NoPrincipal]);
-        assert_eq!(standings.unwrap(), serde_json::json!(["off", "running", "noPrincipal"]), "and no fourth");
-        let mut off = settings.clone();
-        off.global_review.enabled = false;
-        assert_eq!(global_review(&paths, &off, now).standing, ReviewStanding::Off, "off comes first");
+        assert_eq!((busy.enabled, busy.reviews_today), (true, 205));
     }
 
     /// A project's file never sets the switch (`USER_ONLY_SETTINGS`): only the user's own does.

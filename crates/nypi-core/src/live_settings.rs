@@ -13,8 +13,10 @@
 //! Every model a part of NyPi runs on is a slot (`SlotId`), and which model a slot runs on now is
 //! decided in one place, `LiveSettings::resolve` (decision D126): the slot's own setting as the
 //! files say now (or as the process started), else the slot it falls back to, down its chain
-//! (the lookup to the conversation, the approval reviewer to planning, planning and the passes
-//! to work). The planes, the reviewer, the observer, and the one-shot passes all ask it.
+//! (the lookup to the conversation, the approval reviewer to planning; the conversation,
+//! planning, and the passes to work, decision D152). The planes, the reviewer, the observer, and
+//! the one-shot passes all ask it. Only work needs a model of its own, so a home that names one
+//! model runs every part of NyPi on it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,14 +67,17 @@ impl SlotId {
         self.slot().key
     }
 
-    /// The slot whose model runs when this one names none. The conversation and the work need
-    /// one of their own (the work's is the runtime's own model when no setting names one).
+    /// The slot whose model runs when this one names none. Only the work needs one of its own
+    /// (the runtime's own model when no setting names one): the conversation runs on it too
+    /// unless a model is named for it (decision D152).
     pub fn falls_back_to(self) -> Option<SlotId> {
         match self {
             SlotId::Lookup => Some(SlotId::Chat),
             SlotId::Guardian => Some(SlotId::Principal),
-            SlotId::Principal | SlotId::Reflection | SlotId::Portrait | SlotId::Observer => Some(SlotId::Work),
-            SlotId::Chat | SlotId::Work => None,
+            SlotId::Chat | SlotId::Principal | SlotId::Reflection | SlotId::Portrait | SlotId::Observer => {
+                Some(SlotId::Work)
+            }
+            SlotId::Work => None,
         }
     }
 
@@ -130,7 +135,7 @@ pub const MODEL_SLOTS: &[ModelSlot] = &[
         key: "chat.model",
         thinking: Some("chat.thinking"),
         title: "Conversation",
-        fallback: None,
+        fallback: Some("the Work model"),
     },
     ModelSlot {
         id: SlotId::Lookup,
@@ -427,28 +432,83 @@ impl LiveCursor {
     }
 }
 
-/// Bring a plane's agent to what is new in the settings for it (chat's before a turn): the
-/// model `model_key` names (taken out, the agent keeps its model) and the level `thinking_key`
-/// names. Returns a warning when the model named is not one NyPi knows; the agent then stays on
-/// its model.
-pub fn follow(
-    config: &mut nypi_agent::AgentConfig,
-    live: &LiveSettings,
-    cursor: &mut LiveCursor,
-    models: &nypi_ai::models::ModelRegistry,
-    auth: &Path,
+/// How a plane follows the model its slot runs on (decisions D106, D152), for chat and the
+/// Principal alike: before each of its turns or activations it is put on the model its chain names
+/// now, and on the thinking level its own setting names when that changed.
+pub struct SlotLive {
     slot: SlotId,
-) -> Option<String> {
-    let mut warning = None;
-    if let Some(Some(reference)) = cursor.model(live, slot.key()) {
-        warning = switch(config, models, auth, &reference).err().map(|error| format!("{}: {error}", slot.key()));
+    settings: Arc<LiveSettings>,
+    models: nypi_ai::models::ModelRegistry,
+    /// The model the runtime works on: the work model while the files name no other.
+    work: String,
+    /// The model it was last put on.
+    on: String,
+    cursor: LiveCursor,
+}
+
+impl SlotLive {
+    /// `slot` as followed by an agent that starts on the model `on`, beside a runtime that works
+    /// on `work`.
+    pub fn new(
+        slot: SlotId,
+        settings: Arc<LiveSettings>,
+        models: nypi_ai::models::ModelRegistry,
+        work: String,
+        on: String,
+    ) -> SlotLive {
+        SlotLive { slot, settings, models, work, on, cursor: LiveCursor::default() }
     }
-    if let Some(thinking_key) = slot.slot().thinking
-        && let Some(level) = cursor.thinking(live, thinking_key)
-    {
-        config.thinking = config.model.clamp_thinking(level);
+
+    /// The settings it follows.
+    pub fn settings(&self) -> &LiveSettings {
+        &self.settings
     }
-    warning
+
+    /// Put `config` on what the settings say now. Returns a warning when the model named is not
+    /// one NyPi knows; the agent then stays on its model.
+    ///
+    /// Where the chain comes down to work and the files have not changed `defaultModel` since
+    /// the process started, the model is the runtime's own (`work`): what it started on may be
+    /// a flag's, a session's, or the first model with a key, and none of those is in the files.
+    pub fn follow(&mut self, config: &mut nypi_agent::AgentConfig, auth: &Path) -> Option<String> {
+        let resolved = self.settings.resolve(self.slot, &self.models);
+        let by_work = match &resolved {
+            Resolution::Model { by, .. } | Resolution::Unknown { by, .. } => *by == SlotId::Work,
+            Resolution::Unnamed => true,
+        };
+        let target = match resolved {
+            _ if by_work && self.settings.changed(SlotId::Work.key()).is_none() => {
+                self.models.find(&self.work).cloned().map(Ok)
+            }
+            Resolution::Model { model, .. } => Some(Ok(*model)),
+            Resolution::Unknown { by, reference } => Some(Err((by, reference))),
+            Resolution::Unnamed => self.models.find(&self.work).cloned().map(Ok),
+        };
+        let reference = match &target {
+            Some(Ok(model)) => model.reference(),
+            Some(Err((_, reference))) => reference.clone(),
+            None => self.on.clone(),
+        };
+        let mut warning = None;
+        if reference != self.on {
+            self.on = reference.clone();
+            warning = match target {
+                Some(Ok(_)) => switch(config, &self.models, auth, &reference)
+                    .err()
+                    .map(|error| format!("{}: {error}", self.slot.key())),
+                Some(Err((by, reference))) => {
+                    Some(format!("{}: unknown model {reference}; staying on {}", by.key(), config.model.reference()))
+                }
+                None => None,
+            };
+        }
+        if let Some(key) = self.slot.slot().thinking
+            && let Some(level) = self.cursor.thinking(&self.settings, key)
+        {
+            config.thinking = config.model.clamp_thinking(level);
+        }
+        warning
+    }
 }
 
 /// Put `config` on the model `reference` names, with its key, from the next request.
@@ -575,7 +635,7 @@ mod tests {
     }
 
     /// Each slot runs on its own model, else down its chain, as the files say now (decision
-    /// D126): the reviewer follows planning, planning follows work, the lookup follows chat.
+    /// D126): the reviewer follows planning, planning and chat follow work, the lookup follows chat.
     #[test]
     fn a_slot_resolves_down_its_chain_as_the_files_say_now() {
         let (dir, paths) = home();
@@ -593,7 +653,10 @@ mod tests {
         };
         assert_eq!(on(SlotId::Guardian), "work<-defaultModel");
         assert_eq!(on(SlotId::Observer), "work<-defaultModel");
-        assert_eq!(on(SlotId::Lookup), "Unnamed", "chat names none");
+        // Decision D152: the conversation runs on the work model until one is named for it, and
+        // the lookup follows the conversation.
+        assert_eq!(on(SlotId::Chat), "work<-defaultModel");
+        assert_eq!(on(SlotId::Lookup), "work<-defaultModel", "chat names none, so down to work");
         write(
             &paths,
             r#"{"defaultModel": "faux/work", "principal": {"model": "faux/plan"}, "chat": {"model": "faux/chat"}}"#,

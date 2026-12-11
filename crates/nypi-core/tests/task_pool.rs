@@ -84,12 +84,7 @@ fn relaying_chat() -> FauxProvider {
 }
 
 fn chat_options(chat: &FauxProvider, principal: &FauxProvider) -> ChatOptions {
-    ChatOptions {
-        model: Some("faux/faux-1".into()),
-        stream_fn: Some(chat.stream_fn()),
-        principal_stream_fn: Some(principal.stream_fn()),
-        reads: None,
-    }
+    ChatOptions { stream_fn: Some(chat.stream_fn()), principal_stream_fn: Some(principal.stream_fn()), reads: None }
 }
 
 fn tool_results(ctx: &Context) -> usize {
@@ -144,7 +139,7 @@ async fn a_task_with_a_brief_gets_a_workspace_that_stays_in_view() {
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("The importer duplicates rows when it runs twice. Fix it.");
     // The Principal's task runs in a runtime of its own beside the conversation's (D104).
     let (task, outcome) = loop {
@@ -237,7 +232,7 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("Three things, please.");
     let mut order = Vec::new();
     while order.len() < 2 {
@@ -381,7 +376,7 @@ async fn the_principal_sends_a_shallow_report_back_before_the_user_hears_of_it()
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("The date parser is broken, fix it.");
 
     let (mut replies, mut verdicts, mut settled) = (Vec::new(), Vec::new(), 0);
@@ -483,7 +478,7 @@ async fn a_task_ends_with_its_report_and_the_review_sees_the_manifest_beside_it(
         ..Default::default()
     })
     .unwrap();
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("Note down when Atlas renews.");
     loop {
         if let ModuleEvent::Reviewed { accepted, .. } = next(&mut events).await {
@@ -569,7 +564,7 @@ async fn sibling_tasks_for_one_goal_are_reviewed_in_one_pass() {
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("Get the shop ready.");
     // The pricing settles first, while shipping still works: it is held, not reviewed.
     let mut settled = 0;
@@ -672,7 +667,7 @@ async fn a_batch_waits_longer_while_a_sibling_is_getting_on() {
         })
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
-    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
+    let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("Get the shop ready.");
     loop {
         if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), .. }) = next(&mut events).await {

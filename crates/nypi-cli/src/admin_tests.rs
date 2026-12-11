@@ -343,7 +343,7 @@ fn a_flag_anywhere_carries_nothing_the_allowlist_leaves_out() {
         (&["review", "run"], false),
         (&["tasks", "--all", "resume", "t-1"], false),
         (&["tasks", "resume", "t-1", "--all"], false),
-        (&["memory", "--no-chat", "model"], false),
+        (&["memory", "--chat-model", "faux/faux-1", "model"], false),
         (&["eval", "--model", "faux/faux-1"], false),
         (&["eval", "--scenario", "x"], false),
         (&["update"], false),

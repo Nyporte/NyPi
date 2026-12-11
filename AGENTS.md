@@ -97,6 +97,11 @@ before changing what a rule protects. Code is named only where a change must go 
 
 ## The three planes (D84)
 
+- **Every conversation is three planes** (D152): the hub's, a terminal's own hub, what a channel brings, a fired
+  schedule, a review. Never add a setting, a flag, or a branch that runs a conversation on the worker alone, or a
+  field that says whether chat is on. `chat.model` chooses a model and switches nothing: chat falls back to the
+  work's model through `MODEL_SLOTS`, like any slot. The worker alone (`shell/worker_only.rs`, `run_once.rs`) is only
+  for what is not a conversation: `nypi rpc`, a run that prints and ends, a job's thread, `nypi eval`'s worker mode.
 - **Chat** (`nypi-core/src/chat/`) alone speaks to the user; it reads everything and changes nothing. Its first reply
   has no tools and never waits (no embedding); a reply ending `[[LOOKUP]]` gets a lookup whose tools only read (D114).
   A request goes up when a reply ends `[[PRINCIPAL]]` or `[[INTERRUPT]]`, with the user's own words: there is no tool
@@ -150,7 +155,7 @@ before changing what a rule protects. Code is named only where a change must go 
   the same activation. The Principal that runs the clocks holds the round lock `run/review.lock`; another process's
   Principal, and a hub being moved, start none.
 - **It is the Principal's alone**: never a worker's task, a command's own process, or a model slot of its own. With no
-  Principal to ask, the command says so; it never falls back.
+  hub running there is no Principal to ask: the command says so; it never falls back.
 - **Its opening is put together once, as it starts.** The radar says the goals, the tasks at work, and the near
   schedules; the review's own material is the briefing pack's `Idle` arm alone, as typed items; `principal-idle` holds
   the duties and no state. Never build a review's state where it is asked for, repeat what the radar says, or read
@@ -264,9 +269,10 @@ before changing what a rule protects. Code is named only where a change must go 
   lines, never joined into a Chinese sentence.
 - **What waits on the user is one list, drawn once** (D146): `Now.inbox`, the only list and the only count (every
   badge, the window's title, and NyPi.app's menu-bar item read its length; NyPi.app posts no banner for a `Decision`).
-  With chat in front it never holds a task's raw note. What Lucia asked and nobody answered is an
-  `InboxItem::Decision`, gone by one rule the service and the page share. Never add a second place that lists or
-  counts what waits, draw an item twice, or work out on the page what waits.
+  It never holds a task's raw note, and never reads the ledger (D152): what a task asks is the Principal's to decide
+  or to ask as a decision, and a task that has not ended stays in `Now.graph` until it ends. What Lucia asked and
+  nobody answered is an `InboxItem::Decision`, gone by one rule the service and the page share. Never add a second
+  place that lists or counts what waits, draw an item twice, or work out on the page what waits.
 
 ## The hub: shell, records, channels
 
@@ -274,17 +280,19 @@ before changing what a rule protects. Code is named only where a change must go 
   the message, and a call is judged for where it goes and carried out under that node's own rules. A new device tool
   must work with a folder given per call.
 - **One shell** (D123, `nypi-hub/src/shell/`). Every thread speaks the protocol through it; what depends on the planes
-  goes behind the `Planes` trait, and `shell::tests` sends both kinds the shell's commands. What the Principal decides
-  of a prompt that is not the user's words is `principal::handed`, never the shell's.
+  goes behind the `Planes` trait (`three_planes` for every conversation, `worker_only` for the RPC mode and a job's
+  thread, D152), and `shell::tests` sends both kinds the shell's commands. What the Principal decides of a prompt
+  that is not the user's words is `principal::handed`, never the shell's.
 - **Records are typed** (D128, D150): emitted as `nypi_hub_proto::Record`s, matched in process, serialized once, where
   they leave. Never build a record as a `json!` value, re-parse a line inside the process, match a record's type by
   its text, or serialize a value of core's to parse it back. A new record is a `FromHub` variant with a wire-shape
   test.
-- **Whose a record is, is told by its trace** (D136): a record of a piece of work carries `trace_id` from the response
-  that begins it to its last word. What an interface or a channel asked is followed by
-  `nypi_hub_proto::ExchangeTracker` alone, which is given every record: never count running tasks, guess by order, or
-  keep a flag beside it. `ChatSettled::working` says whether this reply handed something on, never whether the pool
-  works. The pool's tasks are lanes: only the prompt does not wait for them.
+- **Whose a record is, is told by its trace** (D136, D152): a record of a piece of work carries `trace_id` from the
+  response that begins it to its last word, and an exchange begins only when a response names one. What an interface
+  or a channel asked is followed by `nypi_hub_proto::ExchangeTracker` alone, which is given every record: never count
+  running tasks, guess by order, or keep a flag beside it (whether the conversation's own run is under way is its
+  `own_run`). `ChatSettled::working` says whether this reply handed something on, never whether the pool works. The
+  pool's tasks are lanes: only the prompt does not wait for them.
 - **One copy of the conversation in the program**: `nypi-cli` follows records through one `Conversation`, for every
   interface, and reaches the hub through `Link::reach`.
 - **A channel is not an interface** (D81; `nypi-hub/src/channels/`): it holds no model, session, or tool, and hands

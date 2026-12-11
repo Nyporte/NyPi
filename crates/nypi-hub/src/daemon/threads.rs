@@ -1,6 +1,8 @@
 //! A thread of the hub: one runtime put to work, with its record stream and its command
-//! stream. The hub's conversation is one (primary.rs); a job nobody is talking to is another
-//! (jobs.rs), and so is the one thread of a hub inside a terminal's process.
+//! stream. The hub's conversation is one (primary.rs), and so is the one thread of a hub inside a
+//! terminal's process: each is three planes, chat in front, the Principal, and the workers
+//! (decision D152). A job nobody is talking to is another (jobs.rs): no conversation, the worker
+//! alone.
 
 use super::*;
 
@@ -48,16 +50,10 @@ impl Thread {
             Role::Local(front_end) => (true, front_end),
             Role::Job { origin } => (true, origin),
         };
-        // The chat module is part of Lucia wherever a chat model is named (the user's first
-        // concept), not a mode of one front end. A job is not a conversation: the worker alone.
-        let wanted = runtime.settings.chat.model.clone().filter(|_| !matches!(role, Role::Job { .. }));
-        let chat = wanted.filter(|model| {
-            let known = runtime.registry.find(model).is_some();
-            if !known {
-                log(&format!("chat.model {model} is not a known model; this conversation runs without a chat module"));
-            }
-            known
-        });
+        // Every conversation has chat in front (decision D152), on the model named for it or the
+        // one the work runs on (`chat::start`). A job is not a conversation: the worker alone.
+        let conversation = !matches!(role, Role::Job { .. });
+        let chat = conversation.then(|| nypi_core::chat::model_for(&runtime).reference());
         let notifier = Notifier::of_hub(&runtime, outlets);
         let notifies = notifier.channels();
         let about = Hello {
@@ -65,7 +61,7 @@ impl Thread {
             agent: Some(runtime.settings.agent_name.clone()),
             model: Some(runtime.model().reference()),
             thinking: Some(runtime.agent.config.thinking.as_str().to_string()),
-            chat: chat.clone(),
+            chat,
             // The folder the conversation works in, and the device it is on when that is not this one.
             cwd: Some(match runtime.device() {
                 Some(_) => runtime.place().folder().to_string(),
@@ -102,16 +98,17 @@ impl Thread {
         let (out, records) = mpsc::unbounded_channel::<Outgoing>();
         let (release, gate) = oneshot::channel();
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, local.then_some(gate))).abort_handle();
-        // With chat in front, only the newest interrupted task is taken up again, by the worker.
-        let resuming = if chat.is_some() { interrupted.len().min(1) } else { interrupted.len() };
+        // A conversation's worker takes up only the newest task its last process left; a job
+        // takes up every one its session left.
+        let resuming = if conversation { interrupted.len().min(1) } else { interrupted.len() };
         // The sender is kept in the thread, so the runtime never sees its input close when an
         // interface leaves.
-        let serving = match chat {
-            Some(_) => tokio::spawn(async move {
+        let serving = match conversation {
+            true => tokio::spawn(async move {
                 let options = nypi_core::chat::ChatOptions::default();
                 crate::shell::three_planes::serve(runtime, inbox, out, channel, interrupted, options).await
             }),
-            None => tokio::spawn(async move {
+            false => tokio::spawn(async move {
                 let first: Vec<Job> = interrupted.into_iter().map(|task| Job::Resume(task.id)).collect();
                 crate::shell::worker_only::serve(runtime, inbox, out, channel, first).await
             }),

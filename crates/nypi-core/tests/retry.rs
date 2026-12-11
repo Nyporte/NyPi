@@ -289,12 +289,8 @@ async fn the_chat_module_retries_its_reply() {
     let worker_model = FauxProvider::new(vec![]);
     let chat_model = FauxProvider::new(vec![FauxResponse::error(DROPPED), FauxResponse::text("Hello!")]);
     let runtime = runtime(home.path(), work.path(), &worker_model, json!({ "retry": { "baseDelayMs": 1 } }));
-    let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
-        stream_fn: Some(chat_model.stream_fn()),
-        ..Default::default()
-    };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let options = ChatOptions { stream_fn: Some(chat_model.stream_fn()), ..Default::default() };
+    let (chat, mut events) = chat::start(runtime, options);
 
     chat.say("hi");
     let mut notices = Vec::new();

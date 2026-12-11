@@ -1,7 +1,7 @@
 // Live (`/`): the conversation with Lucia, centred and quiet. What waits on the user is part of it
 // (decision D146), each thing once: a decision Lucia asked for is the bubble of its own turn, marked
-// while it waits, and an approval, a join request, an alert (and a task's own question where no chat
-// is in front) is an entity of hers at the conversation's tail (Waiting.tsx). There is no box of
+// while it waits, and an approval, a join request, or an alert is an entity of hers at the
+// conversation's tail (Waiting.tsx). There is no box of
 // them beside the conversation. While the reader is at the bottom (within 60px) the view follows
 // what the conversation writes (turns, the reply being written, messages sent, what waits), never
 // what the reader opens; scrolling up lets go, and a pill leads back. `?turn=`, `?approval=`, and
@@ -539,7 +539,7 @@ export function LiveView() {
                     </>
                   )}
                   {/* What waits and is not a turn of its own: Lucia's entities, nearest the box. */}
-                  <WaitingTail items={tail} lit={lit} onAnswer={fillComposer} />
+                  <WaitingTail items={tail} lit={lit} />
                 </div>
               </DismissedProvider>
             )}

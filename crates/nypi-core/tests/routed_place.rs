@@ -255,8 +255,8 @@ async fn a_runtime_without_the_hubs_devices_is_as_before() {
     assert_eq!(runtime.folder_at(None), work.path());
 }
 
-/// With the chat module in front, a message says where its sender is: chat reads there itself,
-/// and the task the Principal starts for it works there without naming the folder (D79, D84).
+/// A message says where its sender is: chat reads there itself, and the task the Principal
+/// starts for it works there without naming the folder (D79, D84).
 #[tokio::test]
 async fn a_task_started_through_chat_works_where_the_message_came_from() {
     use nypi_core::chat::{self, ChatOptions, ModuleEvent};
@@ -293,12 +293,11 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
     })
     .unwrap();
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     chat.say_from("What do the notes say?", Some(Focus::here(other.path())));
     let outcome = loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(20), events.recv()).await.unwrap().unwrap();

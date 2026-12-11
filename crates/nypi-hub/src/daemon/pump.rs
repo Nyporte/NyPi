@@ -186,19 +186,9 @@ impl Port {
         self.hub.lines.subscribe()
     }
 
-    /// Whether the conversation's own run is under way.
-    pub fn busy(&self) -> bool {
-        self.hub.busy.load(Ordering::SeqCst)
-    }
-
     /// How the thread stands, as an interface that attaches is told.
     pub fn hello(&self) -> Hello {
         self.hub.hello()
-    }
-
-    /// Whether this thread's Lucia has her chat module in front of the worker.
-    pub fn chat(&self) -> bool {
-        self.hub.about.chat.is_some()
     }
 
     pub fn approval_waiting(&self, id: &str) -> bool {
@@ -342,7 +332,7 @@ pub(super) async fn pump(
         let _ = gate.await;
     }
     let mut run: Option<Run> = None;
-    let mut relays = Relays::new(hub.about.chat.is_some());
+    let mut relays = Relays::new();
     let mut ticks = tokio::time::interval(STALL_CHECK_INTERVAL);
     loop {
         let out = tokio::select! {
@@ -594,57 +584,14 @@ mod tests {
         pumping.abort();
     }
 
-    /// A channel's exchange is relayed by the channel; a run a schedule started meanwhile is not
-    /// the channel's, and its end still reaches the user (one flag for every run took it before).
-    #[tokio::test]
-    async fn what_a_channel_relays_is_its_own_exchange_only() {
-        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let paths = Paths { home: home.path().to_path_buf() };
-        let runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
-        let chat = Hello { chat: Some("faux/faux-1".into()), ..Hello::default() };
-        let hub = Hub::new(chat, runtime.inspector(), false);
-        let (out, records) = mpsc::unbounded_channel();
-        let teller = Teller::new(paths.clone(), Notifier::of_outlets(&paths, crate::notify::Outlets::default()));
-        let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));
-        let mut watching = hub.lines.subscribe();
-        let mut feed = async |record: Value| {
-            out.send(super::super::tests::typed(record)).unwrap();
-            watching.recv().await.unwrap();
-        };
-        // Telegram's message: its port marks the command as the channel's.
-        hub.relayed.lock().unwrap().insert("tg-1".into());
-        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
-                     "data": { "disposition": "started" } }))
-        .await;
-        // A schedule's run settles while chat is still answering the channel.
-        feed(json!({ "type": "agent_start", "module": "worker" })).await;
-        feed(json!({ "type": "agent_settled", "status": { "kind": "done", "text": "the backup ran" } })).await;
-        feed(json!({ "type": "chat_settled", "reply": "Relayed by Telegram.", "working": false })).await;
-        let told: Vec<String> = Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect();
-        assert_eq!(told, ["Done: the backup ran"]);
-        // A chat exchange the channel started that hands work on: the work is the channel's too.
-        hub.relayed.lock().unwrap().insert("tg-2".into());
-        feed(json!({ "type": "response", "command": "prompt", "id": "tg-2", "success": true,
-                     "data": { "disposition": "started" } }))
-        .await;
-        feed(json!({ "type": "chat_settled", "reply": "On it.", "working": true })).await;
-        feed(json!({ "type": "task_started", "task": "push it" })).await;
-        feed(json!({ "type": "agent_start", "module": "worker" })).await;
-        feed(json!({ "type": "agent_settled", "status": { "kind": "done", "text": "pushed" } })).await;
-        assert_eq!(Outbox::new(paths.outbox()).load().len(), 1, "the channel told its own result");
-        assert!(hub.relayed.lock().unwrap().is_empty(), "each mark goes once its response came");
-        pumping.abort();
-    }
-
-    /// A pump of a thread with chat in front, nobody attached, and a way to feed it records.
+    /// A pump of a conversation's thread, nobody attached, and a way to feed it records.
     async fn chat_pump(
         paths: &Paths,
         work: &std::path::Path,
     ) -> (Arc<Hub>, mpsc::UnboundedSender<Outgoing>, broadcast::Receiver<Arc<Outgoing>>, tokio::task::JoinHandle<()>)
     {
         let runtime = super::super::tests::runtime(&paths.home, work, &FauxProvider::new(vec![]));
-        let chat = Hello { chat: Some("faux/faux-1".into()), ..Hello::default() };
-        let hub = Hub::new(chat, runtime.inspector(), false);
+        let hub = Hub::new(Hello::default(), runtime.inspector(), false);
         let (out, records) = mpsc::unbounded_channel();
         let teller = Teller::new(paths.clone(), Notifier::of_outlets(paths, crate::notify::Outlets::default()));
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));
@@ -656,10 +603,16 @@ mod tests {
         Outbox::new(paths.outbox()).load().into_iter().map(|notice| notice.text).collect()
     }
 
+    /// The hub took the channel's message `id`, whose work carries `trace`.
+    fn taken(id: &str, trace: &str) -> Value {
+        json!({ "type": "response", "command": "prompt", "id": id, "success": true,
+                "data": { "disposition": "started" }, "trace_id": trace })
+    }
+
     /// Decision D132: a channel that follows the conversation streams what chat says next, the
     /// lookup's second reply (decision D114) and what the Principal had chat tell the user among
-    /// it, so neither is told again as a notice (Telegram heard each twice); once chat has said
-    /// something with nothing more to come, a stimulus nobody follows is a notice again.
+    /// it, so neither is told again as a notice (Telegram heard each twice); what chat is told to
+    /// say of work nobody on the channel asked for is a notice.
     #[tokio::test]
     async fn what_a_following_channel_streams_is_not_told_again() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -670,24 +623,28 @@ mod tests {
             watching.recv().await.unwrap();
         };
         hub.relayed.lock().unwrap().insert("tg-1".into());
-        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
-                     "data": { "disposition": "started" } }))
+        feed(taken("tg-1", "c-1")).await;
+        feed(json!({ "type": "chat_settled", "reply": "Let me look.", "pulse": "p-1", "working": true,
+                     "lookup": true, "trace_id": "c-1" }))
         .await;
-        feed(json!({ "type": "chat_settled", "reply": "Let me look.", "pulse": "p-1", "working": true })).await;
-        feed(json!({ "type": "chat_settled", "reply": "It ran at noon.", "pulse": "p-1", "working": false })).await;
+        feed(json!({ "type": "chat_settled", "reply": "It ran at noon.", "pulse": "p-1", "working": false,
+                     "trace_id": "c-1" }))
+        .await;
         assert!(told(&paths).is_empty(), "the lookup's reply streamed to the channel: {:?}", told(&paths));
 
         hub.relayed.lock().unwrap().insert("tg-2".into());
-        feed(json!({ "type": "response", "command": "prompt", "id": "tg-2", "success": true,
-                     "data": { "disposition": "started" } }))
+        feed(taken("tg-2", "c-2")).await;
+        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true, "trace_id": "c-2" })).await;
+        feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": false, "stimulus": true,
+                     "trace_id": "c-2" }))
         .await;
-        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true })).await;
-        feed(json!({ "type": "chat_settled", "reply": "The report is filed.", "working": false, "stimulus": true }))
-            .await;
         assert!(told(&paths).is_empty(), "the stimulus streamed to the channel: {:?}", told(&paths));
+        assert!(hub.relayed.lock().unwrap().is_empty(), "each mark goes once its response came");
 
-        feed(json!({ "type": "chat_settled", "reply": "A note for later.", "working": false, "stimulus": true })).await;
-        assert_eq!(told(&paths), ["A note for later."], "nobody follows: a notice");
+        feed(json!({ "type": "chat_settled", "reply": "A note for later.", "working": false, "stimulus": true,
+                     "trace_id": "a-7" }))
+        .await;
+        assert_eq!(told(&paths), ["A note for later."], "nobody follows that trace: a notice");
         pumping.abort();
     }
 
@@ -703,40 +660,18 @@ mod tests {
             watching.recv().await.unwrap();
         };
         hub.relayed.lock().unwrap().insert("tg-1".into());
-        feed(json!({ "type": "response", "command": "prompt", "id": "tg-1", "success": true,
-                     "data": { "disposition": "started" } }))
+        feed(taken("tg-1", "c-1")).await;
+        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true, "trace_id": "c-1" })).await;
+        feed(json!({ "type": "activation_finished", "activationId": "a", "stimulatedChat": true, "words": true,
+                     "trace_id": "c-1" }))
         .await;
-        feed(json!({ "type": "chat_settled", "reply": "Passing that on.", "working": true })).await;
-        feed(json!({ "type": "chat_settled", "reply": "", "working": false, "stimulus": true })).await;
-        assert!(told(&paths).is_empty(), "{:?}", told(&paths));
-        feed(json!({ "type": "chat_settled", "reply": "For later.", "working": false, "stimulus": true })).await;
-        assert_eq!(told(&paths), ["For later."], "the channel follows nothing more, so it is a notice");
-        pumping.abort();
-    }
-
-    /// Decision D132: a reply the user stopped is settled next, empty, and that settle takes its
-    /// exchange's mark; the cancel takes none, or the next exchange's answer would be told twice.
-    #[tokio::test]
-    async fn a_reply_set_aside_takes_its_exchange_mark_once() {
-        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let paths = Paths { home: home.path().to_path_buf() };
-        let (hub, out, mut watching, pumping) = chat_pump(&paths, work.path()).await;
-        let mut feed = async |record: Value| {
-            out.send(super::super::tests::typed(record)).unwrap();
-            watching.recv().await.unwrap();
-        };
-        for id in ["tg-1", "tg-2"] {
-            hub.relayed.lock().unwrap().insert(id.into());
-            feed(json!({ "type": "response", "command": "prompt", "id": id, "success": true,
-                         "data": { "disposition": "started" } }))
+        feed(json!({ "type": "chat_settled", "reply": "", "working": false, "stimulus": true, "trace_id": "c-1" }))
             .await;
-        }
-        feed(json!({ "type": "chat_cancelled" })).await;
-        feed(json!({ "type": "chat_settled", "reply": "", "working": false })).await;
-        feed(json!({ "type": "chat_settled", "reply": "The second answer.", "working": false })).await;
-        assert!(told(&paths).is_empty(), "both exchanges were the channel's: {:?}", told(&paths));
-        feed(json!({ "type": "chat_settled", "reply": "Said from elsewhere.", "working": false })).await;
-        assert_eq!(told(&paths), ["Said from elsewhere."]);
+        assert!(told(&paths).is_empty(), "{:?}", told(&paths));
+        feed(json!({ "type": "chat_settled", "reply": "For later.", "working": false, "stimulus": true,
+                     "trace_id": "c-1" }))
+        .await;
+        assert_eq!(told(&paths), ["For later."], "the channel follows nothing more, so it is a notice");
         pumping.abort();
     }
 

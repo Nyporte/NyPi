@@ -62,12 +62,10 @@ pub(crate) struct CommonArgs {
     /// Hide model thinking output.
     #[arg(long, global = true)]
     pub(crate) hide_thinking: bool,
-    /// Put a fast chat module on this model in front of the worker.
+    /// The model chat answers on in this session (default: your settings' chat.model, else the
+    /// model the work runs on).
     #[arg(long, global = true)]
     pub(crate) chat_model: Option<String>,
-    /// One agent does everything, even when settings name a chat model.
-    #[arg(long, global = true)]
-    pub(crate) no_chat: bool,
     /// Full-screen terminal UI with a live task panel (or set "tui": true in settings).
     #[arg(long, global = true)]
     pub(crate) tui: bool,
@@ -205,7 +203,7 @@ pub(crate) enum Command {
     },
     /// Check the task ledger once: flag stalled tasks, resume interrupted ones, fail hopeless ones.
     Watchdog,
-    /// Give the hub a message and print the result. While she is working, it steers her.
+    /// Give the hub a message and print the result. Chat answers it, whatever works.
     Send {
         text: Vec<String>,
         /// Return once the message is taken; the result reaches you as a notice.

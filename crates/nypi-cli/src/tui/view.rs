@@ -226,8 +226,6 @@ fn draw_editor(frame: &mut Frame, app: &App, area: Rect, rows: &[String], cursor
         .collect();
     let (title, style) = if app.approval.is_some() {
         (" Approve? y = yes · Enter = no · or type why not ", Style::new().fg(Color::Yellow))
-    } else if app.busy() {
-        (" Message · Enter sends (steers the work) · Alt+Enter newline ", Style::new())
     } else {
         (" Message · Enter sends · Alt+Enter newline ", Style::new())
     };
@@ -246,10 +244,7 @@ fn draw_editor(frame: &mut Frame, app: &App, area: Rect, rows: &[String], cursor
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect, narrow: bool) {
-    let models = match &app.chat_model {
-        Some(chat) => format!("chat {chat} · worker {}", app.worker_model),
-        None => app.worker_model.clone(),
-    };
+    let models = &app.models;
     let oldest = app.tasks().map(|task| task.started.elapsed().as_secs()).max().filter(|_| narrow);
     let task = match (oldest, app.tasks().count()) {
         (Some(seconds), 1) => format!(" · task {seconds} s"),

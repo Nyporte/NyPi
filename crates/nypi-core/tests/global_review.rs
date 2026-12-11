@@ -47,12 +47,7 @@ fn started(
 }
 
 fn options(chat: &FauxProvider, principal: &FauxProvider) -> ChatOptions {
-    ChatOptions {
-        model: Some("faux/faux-1".into()),
-        stream_fn: Some(chat.stream_fn()),
-        principal_stream_fn: Some(principal.stream_fn()),
-        reads: None,
-    }
+    ChatOptions { stream_fn: Some(chat.stream_fn()), principal_stream_fn: Some(principal.stream_fn()), reads: None }
 }
 
 fn said(message: &Message) -> Option<String> {
@@ -123,7 +118,7 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
     let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
     assert!(Settings::load(&paths, &paths.home).unwrap().global_review.enabled, "on unless turned off");
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
 
     pass(QUIET - SECOND).await;
     assert!(reviews(&paths).is_empty() && principal_model.requests().is_empty(), "nothing before ten minutes");
@@ -190,7 +185,7 @@ async fn the_switch_is_followed_without_a_restart() {
     let off = json!({ "sandbox": "off", "globalReview": { "enabled": false } });
     let (_home, _work, paths, runtime) = started(off, &nobody);
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
     let switch = |enabled: bool| {
         Settings::update_global_section(&paths, "globalReview", |section| {
             section.insert("enabled".into(), json!(enabled));
@@ -260,7 +255,7 @@ async fn work_that_never_stops_is_reviewed_hourly_and_ten_minutes_after_it_stops
         })
     });
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("Hi.")));
-    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
     principal.wake(Trigger::user_signal(
         "Count the files",
@@ -345,7 +340,7 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
         }
     });
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("The draft is ready.")));
-    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
     let by_hand = || Trigger::Idle { why: Why::Manual.word().into(), digest: String::new() };
 
@@ -401,7 +396,7 @@ async fn no_count_of_the_days_reviews_or_tokens_holds_one_back() {
         log.append(&Pass { tokens: 50_000, ..Pass::now(Why::Quiet, Outcome::Note) }).unwrap();
     }
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
 
     pass(QUIET + SECOND).await;
     until("the review after a full day's worth", || log.load().len() == spent + 1).await;
@@ -422,7 +417,7 @@ async fn one_principal_of_a_home_reviews_by_the_clocks() {
     // The hub's process, as this one sees it: the round lock of the home's reviews is taken.
     let hubs = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run").join("review.lock")).unwrap();
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
 
     pass(PERIODIC * 3).await;
     assert!(principal_model.requests().is_empty() && reviews(&paths).is_empty(), "the reviews are the hub's");
@@ -454,7 +449,7 @@ async fn a_hub_being_moved_starts_no_review() {
     let moving = nypi_core::runtime::HandingOver::default();
     runtime.share_handover(moving.clone());
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
     pass(QUIET + SECOND).await;
     until("the first review", || reviews(&paths).len() == 1).await;
 
@@ -624,7 +619,7 @@ async fn a_review_opens_with_each_thing_once() {
     let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
     let lived = lived_in(&paths);
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
     pass(QUIET + SECOND).await;
     until("the review", || reviews(&paths).len() == 3).await;
     let opening = opening(&principal_model.requests()[0]);
@@ -713,7 +708,7 @@ async fn the_vaults_upkeep_is_done_when_a_review_starts_and_never_for_one_let_go
             })
         }
     });
-    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model)).unwrap();
+    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
     let principal = chat.principal().clone();
     let by_hand = |paths: &Paths| {
         let asked = Handed {

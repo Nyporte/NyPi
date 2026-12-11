@@ -668,15 +668,14 @@ async fn run_through_planes(
 ) -> anyhow::Result<ScenarioResult> {
     let runtime = runtime(fixture, options)?;
     let vault = runtime.vault().cloned();
-    let chat_model = runtime.settings.chat.model.clone().unwrap_or_else(|| runtime.model().reference());
+    // Chat runs on the model the run's settings name for it, else on the worker's (decision D152).
     let chat_options = ChatOptions {
-        model: Some(chat_model),
         stream_fn: options.chat_stream_fn.clone(),
         principal_stream_fn: options.principal_stream_fn.clone(),
         reads: None,
     };
     let paths = Paths { home: fixture.home.clone() };
-    let (chat, mut events) = nypi_core::chat::start(runtime, chat_options)?;
+    let (chat, mut events) = nypi_core::chat::start(runtime, chat_options);
     let started = Instant::now();
     chat.say_from((scenario.prompt)(fixture), Some(nypi_core::place::Focus::here(&fixture.work)));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(PLANES_SECONDS);

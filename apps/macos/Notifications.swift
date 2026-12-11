@@ -139,15 +139,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             case .join(_, let code, let name, let asker, let from):
                 current.insert(key)
                 if notified.insert(key).inserted && !looking { postJoin(code: code, name: name, asker: asker, from: from, key: key) }
-            case .blocked(let task, let goal, let question):
-                current.insert(key)
-                if notified.insert(key).inserted && !looking {
-                    post(key: key, title: "A task asks you something", body: question.isEmpty ? goal : question,
-                         info: ["path": "/task/\(pathPart(task))"])
-                }
             case .decision, .other:
                 // Counted, with no banner of its own: a decision's is the banner of the reply
-                // that asked it (`turns`), and an alert or a stuck task has none.
+                // that asked it (`turns`), and an alert has none.
                 continue
             }
         }
@@ -286,9 +280,6 @@ func queryPart(_ value: String) -> String {
     allowed.insert(charactersIn: "-._~")
     return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
 }
-
-/// One step of a path.
-func pathPart(_ value: String) -> String { queryPart(value) }
 
 func parseDate(_ text: String) -> Date? {
     let formatter = ISO8601DateFormatter()

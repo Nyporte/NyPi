@@ -38,7 +38,7 @@ export function ActivePool() {
   if (!now) return <Skeleton lines={6} />;
   return (
     <div className="space-y-10">
-      {now.planes?.principal.on && (
+      {now.planes && (
         <section id="principal" className="scroll-mt-6">
           <SectionTitle>Principal</SectionTitle>
           <div className="max-w-[860px]">

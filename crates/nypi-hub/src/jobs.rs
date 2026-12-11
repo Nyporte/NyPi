@@ -410,7 +410,12 @@ mod tests {
         let site = home.path().join("site");
         std::fs::create_dir_all(&site).unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        let faux = FauxProvider::new(vec![FauxResponse::text("Checked.\n\nDone: the links are fine.")]);
+        // A fired prompt is the Principal's to decide (decision D85): here it has a worker check.
+        let faux = crate::daemon::tests::planes(
+            Vec::new(),
+            crate::daemon::tests::starting(&["Check the links."]),
+            vec![FauxResponse::text("Checked.\n\nDone: the links are fine.")],
+        );
         let nodes = crate::nodes::Nodes::open(&paths);
         let threads =
             crate::daemon::tests::primary(crate::daemon::tests::routed(home.path(), home.path(), &faux, &nodes));
@@ -432,7 +437,7 @@ mod tests {
             cause: Some(fired.clone()),
         });
         jobs.wait().await;
-        // Handing it over is the job; the conversation runs it and tells the owner.
+        // Handing it over is the job; the Principal has it done, and the owner is told.
         let ledger = Ledger::new(paths.ledger());
         for _ in 0..200 {
             if ledger.load().values().any(|task| task.state == TaskState::Done) {
@@ -442,7 +447,8 @@ mod tests {
         }
         let tasks = ledger.load();
         let task = tasks.values().next().expect("the run is in the ledger");
-        assert_eq!((task.state, task.origin.as_str()), (TaskState::Done, "timer"));
+        assert_eq!(task.state, TaskState::Done);
+        assert!(task.spawned_by_activation.is_some(), "the Principal's activation started it: {task:?}");
         assert_eq!(task.cwd, nypi_core::protected::real_path(&site));
         for _ in 0..100 {
             if !Outbox::new(paths.outbox()).load().is_empty() {
@@ -452,13 +458,13 @@ mod tests {
         }
         assert_eq!(Outbox::new(paths.outbox()).load()[0].text, "Done: the links are fine.");
 
-        // The run's first pulse is the conversation's and names the timer's firing, which
-        // belongs to no thread, as its cause: one chain across the hub.
+        // The task's first pulse is the Principal handing it out, and names the timer's firing,
+        // which belongs to no thread, as its cause: one chain across the hub.
         let heard: Vec<_> = std::iter::from_fn(|| hub.try_recv()).collect();
         let started = heard
             .iter()
-            .find(|pulse| matches!(pulse.payload, nypi_core::pulse::PulsePayload::UserMessage { .. }))
-            .expect("the run began with a message pulse");
+            .find(|pulse| matches!(pulse.payload, nypi_core::pulse::PulsePayload::Delegated { .. }))
+            .expect("the task began with the Principal's hand-over");
         assert!(started.thread.is_some());
         assert_eq!(started.causation.as_ref(), Some(&fired));
         assert!(heard.iter().any(|pulse| pulse.id == fired && pulse.thread.is_none()));

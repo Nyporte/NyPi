@@ -56,34 +56,28 @@ pub fn spawn_with(
     jobs: Jobs,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> tokio::task::JoinHandle<()> {
-    // Read once: whether a conversation has chat in front is settled when the hub starts.
-    let taker = Taker::Daemon { chat: names_chat(&load_settings(&paths)) };
-    spawn_in(taker, paths, inspector, notifier, bus, shown_in, jobs, devices)
+    spawn_in(Taker::Daemon, paths, inspector, notifier, bus, shown_in, jobs, devices)
 }
 
-/// Whose conversation a fired prompt goes to, as the process doing the round knows it.
+/// Who takes a fired prompt, as the process doing the round knows it.
 #[derive(Clone, Copy, Debug)]
 enum Taker {
-    /// The daemon's own, in this process.
-    Daemon { chat: bool },
-    /// The daemon's when one runs beside this process, else a job here, which has no chat.
+    /// The daemon's own conversation, in this process.
+    Daemon,
+    /// The daemon's conversation when one runs beside this process, else a job here.
     Other,
 }
 
 impl Taker {
-    /// Whether chat is in front of what takes the prompt: it is then the Principal's activation
-    /// and chat says what comes of it, so nothing is posted beside them (decision D85).
-    fn has_chat(self, paths: &Paths, settings: &Settings) -> bool {
+    /// Whether a conversation takes the prompt: it is then the Principal's activation and chat
+    /// says what comes of it, so nothing is posted beside them (decisions D85, D152). A job has
+    /// nobody to say it started.
+    fn conversation(self, paths: &Paths) -> bool {
         match self {
-            Taker::Daemon { chat } => chat,
-            Taker::Other => names_chat(settings) && crate::daemon::alive(paths, Utc::now()),
+            Taker::Daemon => true,
+            Taker::Other => crate::daemon::alive(paths, Utc::now()),
         }
     }
-}
-
-/// Whether the settings put chat in front of the hub's conversation.
-fn names_chat(settings: &Settings) -> bool {
-    settings.chat.model.is_some()
 }
 
 /// The user's own settings (never a project's).
@@ -183,7 +177,7 @@ async fn run_for(
                 let remote = firing.schedule.remote.clone();
                 let source = source(&firing);
                 orders.push(Order::Prompt { schedule, cwd, remote, text: prompt, source, cause: fired });
-                if !taker.has_chat(paths, &settings) {
+                if !taker.conversation(paths) {
                     let started = format!("⏰ Started scheduled task {}: {text}", firing.schedule.id);
                     reports.push((AlertLevel::Notice, started));
                 }
@@ -380,10 +374,11 @@ mod tests {
         assert!(!home.path().join("run").join("schedules").exists(), "no log of a helper process");
     }
 
-    /// Decision D136: with chat in front a fired prompt is the Principal's, so no notice says it
-    /// started (D85); a schedule's own notice is still told, and without chat the start is.
+    /// Decisions D136, D152: a fired prompt a conversation takes is the Principal's, so no notice
+    /// says it started (D85); a schedule's own notice is still told, and so is the start of a
+    /// prompt that runs as a job because no hub is there to take it.
     #[tokio::test]
-    async fn no_notice_says_a_prompt_started_when_chat_is_in_front() {
+    async fn no_notice_says_a_prompt_started_when_a_conversation_takes_it() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         let store = ScheduleStore::new(paths.schedules());
@@ -395,19 +390,15 @@ mod tests {
 
         set(prompt());
         set(Action::Notify { text: "Call the dentist".into() });
-        let round = run_for(Taker::Daemon { chat: true }, &paths, &mut BTreeMap::new(), None, None).await;
+        let round = run_for(Taker::Daemon, &paths, &mut BTreeMap::new(), None, None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
 
-        set(prompt());
-        let round = run_for(Taker::Daemon { chat: false }, &paths, &mut BTreeMap::new(), None, None).await;
-        assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
-
-        // Chat is named in the settings, but no daemon has it in front: the prompt is a job here.
-        std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+        // No daemon runs beside this process: the prompt is a job here, and its start is told.
         set(prompt());
         let round = run_once(&paths, &mut BTreeMap::new(), None).await;
         assert_eq!((round.reports.len(), round.orders.len()), (1, 1));
+        assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
         // One runs beside this process: its Principal gets the prompt.
         let now = Utc::now().to_rfc3339();
         let beat = serde_json::json!({
@@ -517,7 +508,7 @@ mod tests {
         ];
         for file in files {
             std::fs::write(paths.settings(), file).unwrap();
-            for taker in [Taker::Other, Taker::Daemon { chat: true }, Taker::Daemon { chat: false }] {
+            for taker in [Taker::Other, Taker::Daemon] {
                 let round = run_for(taker, &paths, &mut BTreeMap::new(), None, None).await;
                 assert!(round.orders.is_empty() && round.reports.is_empty(), "{file}: {round:?}");
             }

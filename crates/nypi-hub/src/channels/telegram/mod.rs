@@ -5,11 +5,11 @@
 //! foreground with this channel on.
 //!
 //! What a chat is sent: what came of its own messages, each followed to its end by its trace
-//! (`ExchangeTracker`, decision D136): chat's replies, the run the chat started or spoke into (tool
-//! calls in batches, each reply, how it ended), and the Principal's tasks' reports. What somebody
-//! else began is not, and reaches the chat only as the notice everything gets when nobody watches. An approval question always goes to the
-//! paired chats, whoever started the run, and other NyPi processes' questions arrive here too
-//! (the bridge socket).
+//! (`ExchangeTracker`, decision D136): chat's replies, and the reports of the tasks the Principal
+//! started for them; a task's steps on the way are not relayed (decision D152). What somebody else
+//! began is not, and reaches the chat only as the notice everything gets when nobody watches. An
+//! approval question always goes to the paired chats, whoever started the run, and other NyPi
+//! processes' questions arrive here too (the bridge socket).
 //!
 //! A paired chat's photo or document (decision D141) is fetched, bounded, kept in the vault's
 //! `attachments/` (`nypi_core::attachments::store`), and said with its caption as one prompt that
@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{self, BridgeDecision, RemoteApproval};
 use crate::daemon::{CHANNEL_ID, Port, log};
-use crate::records::{Disposition, FromHub, HubRecord, Module, Response, RunEvent};
+use crate::records::{Disposition, FromHub, HubRecord, Response, RunEvent};
 use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, recv_remote, spawn_poller};
 use live::LiveReply;
 use nypi_core::attachments::{self, UserAttachment};
@@ -50,8 +50,6 @@ mod live;
 
 /// The name the channel has in the daemon's heartbeat and on the board's map.
 pub const NAME: &str = "telegram";
-/// Tool calls gathered before they are sent as one message.
-const TOOL_LOG_LINES: usize = 8;
 /// Wrong codes before the code is replaced, and before pairing closes.
 const TRIES_PER_CODE: u32 = 5;
 const TRIES_IN_ALL: u32 = 15;
@@ -213,11 +211,6 @@ struct Channel {
     exchanges: ExchangeTracker<i64>,
     asks: Vec<(u64, Ask)>,
     next_ask: u64,
-    /// Tool calls not sent yet, and the chats whose run they are of.
-    tool_log: Vec<String>,
-    log_to: Vec<i64>,
-    /// The conversation's own run is under way.
-    busy: bool,
     /// Chat's reply as it streams into the chats it answers (decision D101).
     live: Vec<LiveReply>,
     scrubber: Arc<LiveScrubber>,
@@ -253,13 +246,6 @@ impl Channel {
         }
     }
 
-    async fn flush_log(&mut self) {
-        let (lines, chats) = (std::mem::take(&mut self.tool_log), std::mem::take(&mut self.log_to));
-        if !lines.is_empty() {
-            self.to_each(&chats, &lines.join("\n")).await;
-        }
-    }
-
     async fn to_each(&self, chats: &[i64], text: &str) {
         for chat in chats {
             self.send(*chat, text).await;
@@ -269,7 +255,7 @@ impl Channel {
     /// Whether anything is there to stop: the conversation's run, a task of the Principal's, or
     /// a reply some chat waits for.
     fn works(&self) -> bool {
-        self.busy || self.exchanges.lanes_work() || self.exchanges.following()
+        self.exchanges.own_run() || self.exchanges.lanes_work() || self.exchanges.following()
     }
 
     /// Records went by too fast to read: what they said is not known, so nothing is followed that
@@ -277,7 +263,6 @@ impl Channel {
     fn lagged(&mut self) {
         self.exchanges.lagged();
         self.exchanges.greeted(&self.port.hello());
-        self.busy = self.port.busy();
     }
 
     fn waiting(&self, ask: &Ask) -> bool {
@@ -398,10 +383,6 @@ impl Channel {
                 "Stopping.".into()
             }
             "/abort" | "/stop" => "Nothing is running.".into(),
-            // Behind chat, a command waits for the task to end by itself.
-            _ if text.starts_with('/') && self.busy && !self.port.chat() => {
-                "Commands wait until the run ends; /abort stops it, plain text steers it.".into()
-            }
             _ => match self.prompt(chat, &text, &[]) {
                 true => return,
                 false => "The hub is stopping; send that again in a moment.".into(),
@@ -415,8 +396,8 @@ impl Channel {
         Paths { home: self.access_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default() }
     }
 
-    /// Say `text` and `attachments` as the user, for `chat` to follow: it starts a run when she is
-    /// idle and steers the run when she is not. False when the hub is stopping.
+    /// Say `text` and `attachments` as the user, for `chat` to follow: Lucia's chat answers it,
+    /// whatever works. False when the hub is stopping.
     fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
         let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
         self.exchanges.sent(id.clone(), chat);
@@ -497,10 +478,9 @@ impl Channel {
         (kept, failed)
     }
 
-    /// How a run ended, to the chats it was for.
+    /// How a task ended, to the chats it was for: its report, whole (decision D19).
     async fn report(&mut self, chats: &[i64], settled: &crate::records::Settled) {
-        // Behind chat the worker's words were held back; its report is shown whole (D19).
-        if let (true, Some(answer)) = (self.port.chat(), settled.answer()) {
+        if let Some(answer) = settled.answer() {
             self.to_each(chats, answer.trim()).await;
         }
         if let Some(sources) = &settled.sources {
@@ -517,15 +497,10 @@ impl Channel {
             let why = response.error.as_deref().unwrap_or("the hub gave no reason");
             return self.send(chat, &format!("Not taken: {why}")).await;
         }
-        match response.disposition() {
-            Some(Disposition::Handled) => {
-                let output = response.output().unwrap_or_default();
-                self.send(chat, if output.trim().is_empty() { "Done." } else { output }).await;
-            }
-            Some(Disposition::Queued) => {
-                self.send(chat, "Got it. I'll take that into account right after the current step.").await;
-            }
-            _ => {}
+        // A command's output; a message's answer is chat's reply, which follows.
+        if response.disposition() == Some(Disposition::Handled) {
+            let output = response.output().unwrap_or_default();
+            self.send(chat, if output.trim().is_empty() { "Done." } else { output }).await;
         }
     }
 
@@ -539,15 +514,7 @@ impl Channel {
                     self.response(chat, response).await;
                 }
             }
-            FromHub::Event(RunEvent::Agent(AgentEvent::AgentStart)) if !chat_said && record.lane.is_none() => {
-                self.busy = true
-            }
-            FromHub::ChatSettled(settled) => {
-                self.finish_live().await;
-                if !settled.working {
-                    self.flush_log().await;
-                }
-            }
+            FromHub::ChatSettled(_) => self.finish_live().await,
             // Set aside for the user's message: what was shown of it goes (decision D101).
             FromHub::ChatCancelled => {
                 for mut live in std::mem::take(&mut self.live) {
@@ -570,7 +537,6 @@ impl Channel {
             }
             // A reply that streamed ends with its last edit, not a second message.
             FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if chat_said && !self.live.is_empty() => {
-                self.flush_log().await;
                 self.finish_live().await;
             }
             FromHub::ChatFailed(failed) => {
@@ -578,7 +544,6 @@ impl Channel {
                 self.to_each(&chats, &format!("The chat model did not answer ({}).{next}", failed.error)).await;
             }
             FromHub::ApprovalRequest(asked) => {
-                self.flush_log().await;
                 let body = format!(".\n{}: {}\nWhy approval is needed: {}", asked.tool, asked.summary, asked.reason);
                 self.ask(Ask::Hub(asked.id.clone()), body).await;
             }
@@ -588,49 +553,17 @@ impl Channel {
                 self.asks.retain(|(_, ask)| !matches!(ask, Ask::Hub(asked) if asked == id));
             }
             // A pool task's end that nobody reviews (`chat.review` off) is what a reviewed one's
-            // `task_report` is: the answer to the chats that asked for it. Its run was beside the
-            // conversation's, which may be busy.
+            // `task_report` is: the answer to the chats that asked for it.
             FromHub::AgentSettled(settled) if record.lane.is_some() && settled.review.is_none() => {
-                self.flush_log().await;
                 self.report(&chats, settled).await;
             }
-            FromHub::TaskReport(settled) => {
-                self.flush_log().await;
-                self.report(&chats, settled).await;
-            }
-            // A task beside the main one is the pool's; its steps are not relayed.
-            _ if record.lane.is_some() => {}
-            // The principal reads this report first: its words, or the report it lets stand
-            // (`task_report`), are what the chat hears.
-            FromHub::AgentSettled(settled) if settled.under_review() => {
-                self.busy = false;
-                self.flush_log().await;
-            }
-            FromHub::AgentSettled(settled) => {
-                self.busy = false;
-                self.flush_log().await;
-                self.report(&chats, settled).await;
-            }
-            // Chat's own tool calls only hand work over; the worker's are the work.
-            FromHub::Event(RunEvent::Agent(
-                event @ (AgentEvent::ToolExecutionStart { .. } | AgentEvent::ToolExecutionEnd { .. }),
-            )) if !chats.is_empty() && !chat_said => {
-                if let Some(line) = crate::records::show(record, false) {
-                    self.tool_log.push(line);
-                    self.log_to = chats;
-                }
-                if matches!(event, AgentEvent::ToolExecutionStart { .. }) && self.tool_log.len() >= TOOL_LOG_LINES {
-                    self.flush_log().await;
-                }
-            }
-            // Behind chat, what the worker writes on the way waits for its report.
-            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if record.module == Some(Module::Worker) => {
-            }
+            FromHub::TaskReport(settled) => self.report(&chats, settled).await,
+            // What a worker does and writes on the way waits for its report.
+            _ if !chat_said => {}
+            // A reply of chat's that did not stream, and a retry that holds one up.
             FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. }))
-            | FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. }))
-            | FromHub::CompactionStart { .. } => {
+            | FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. })) => {
                 if let (false, Some(text)) = (chats.is_empty(), crate::records::show(record, true)) {
-                    self.flush_log().await;
                     self.to_each(&chats, &text).await;
                 }
             }
@@ -718,8 +651,7 @@ async fn serve_with(
     }
     let mut records = port.records();
     let mut incoming = spawn_poller(api.clone(), shutdown.clone());
-    let busy = port.busy();
-    let mut exchanges = ExchangeTracker::new(port.chat());
+    let mut exchanges = ExchangeTracker::new();
     exchanges.greeted(&port.hello());
     let mut channel = Channel {
         port,
@@ -731,9 +663,6 @@ async fn serve_with(
         exchanges,
         asks: Vec::new(),
         next_ask: 0,
-        tool_log: Vec::new(),
-        log_to: Vec::new(),
-        busy,
         live: Vec::new(),
         scrubber,
     };
@@ -809,6 +738,7 @@ mod tests {
     use super::api::tests::{Files, mock_bot_api, mock_bot_api_files, mock_bot_api_with, update};
     use super::*;
     use crate::daemon::tests::{Client, runtime};
+    use crate::records::Module;
 
     type Sent = Arc<Mutex<Vec<(i64, String)>>>;
 
@@ -905,10 +835,7 @@ mod tests {
     #[tokio::test]
     async fn a_paired_chat_talks_to_the_daemons_lucia_and_a_stranger_learns_nothing() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let faux = FauxProvider::new(vec![
-            FauxResponse::tool_call("t1", "bash", json!({ "command": "echo hi" })),
-            FauxResponse::text("Hello from Lucia.\n\nDone: greeted you."),
-        ]);
+        let faux = FauxProvider::new(vec![FauxResponse::text("Hello from Lucia.")]);
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let updates = vec![
             ("", update(1, 666, "hello?")),
@@ -926,7 +853,7 @@ mod tests {
             Some(setup_for(home.path(), &base, "123456")),
         ));
         until(&sent, "Hello from Lucia").await;
-        // The run was relayed to the chat, so it is not also reported as a notice.
+        // Her reply streamed into the chat, so it is not also reported as a notice.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut terminal = Client::attach(&socket).await;
         assert_eq!(terminal.next_of("daemon_hello").await["channels"], json!(["telegram"]));
@@ -941,8 +868,8 @@ mod tests {
         assert!(!to(666).iter().any(|text| text.contains("Lucia")), "a stranger learns nothing: {sent:?}");
         let mine = to(42);
         assert_eq!(mine[0], "Paired. I'm Lucia; what should we work on?");
-        assert_eq!(mine[1], "· bash echo hi", "tool calls reach the chat that started the run");
-        assert_eq!(mine[2], "Hello from Lucia.\n\nDone: greeted you.");
+        assert_eq!(mine[1].trim_end_matches(" ▍"), "Hello from Lucia.", "chat's reply, in the chat that asked");
+        assert_eq!(mine.len(), 2, "and nothing else: {sent:?}");
         assert_eq!(
             Access::load(&home.path().join("telegram.json")).allowed_chat_ids.into_iter().collect::<Vec<_>>(),
             [42]
@@ -954,17 +881,20 @@ mod tests {
         );
         let paths = Paths { home: home.path().to_path_buf() };
         assert!(Outbox::new(paths.outbox()).load().is_empty(), "relayed, so not reported twice");
-        assert_eq!(faux.requests().len(), 2);
+        assert_eq!(faux.requests().len(), 1, "chat answered, and the strangers' words reached no model");
     }
 
     #[tokio::test]
     async fn an_approval_for_a_run_started_elsewhere_is_answered_from_the_chat() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
-        let faux = FauxProvider::new(vec![
-            FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
-            FauxResponse::text("Pushed.\n\nDone: pushed after approval."),
-        ]);
+        let faux = crate::daemon::tests::working(
+            &["Push it."],
+            vec![
+                FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
+                FauxResponse::text("Pushed.\n\nDone: pushed after approval."),
+            ],
+        );
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let updates = vec![
             ("Approval #1 needed", update(1, 42, "/deny 7")),
@@ -1011,16 +941,15 @@ mod tests {
             ]
         );
         assert!(
-            !sent.iter().any(|text| text.contains("Pushed.")),
-            "a run started at the terminal is not relayed: {sent:?}"
+            !sent.iter().any(|text| text.contains("Pushed.") || text.contains("On it.")),
+            "what was asked at the terminal is not relayed: {sent:?}"
         );
     }
 
     #[tokio::test]
-    async fn with_the_chat_module_a_chat_gets_her_reply_and_no_notice() {
+    async fn a_chat_gets_her_reply_once_as_she_writes_it_and_no_notice() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
-        std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
         let faux = FauxProvider::new(vec![FauxResponse::text("Nothing is running; the last task ended at noon.")]);
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
@@ -1117,12 +1046,9 @@ mod tests {
             access_path,
             pairing: Pairing::open(code_path, code),
             agent_name,
-            exchanges: ExchangeTracker::new(true),
+            exchanges: ExchangeTracker::new(),
             asks: Vec::new(),
             next_ask: 0,
-            tool_log: Vec::new(),
-            log_to: Vec::new(),
-            busy: true,
             live: Vec::new(),
             scrubber,
         }
@@ -1169,7 +1095,6 @@ mod tests {
         feed(json!({ "type": "agent_settled", "lane": "t-c-1", "error": "the model went away", "trace_id": "c-1" }))
             .await;
         assert_eq!(channel.exchanges.keys(), [7], "under review: the Principal's words come later");
-        assert!(channel.busy, "a pool task's end is not the conversation's run's");
         let sent = sent.lock().unwrap().clone();
         assert_eq!(sent, [(42, "error: the model went away".to_string())]);
     }
@@ -1201,7 +1126,6 @@ mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let mut channel = channel(home.path(), work.path(), &sent).await;
-        channel.busy = false;
         let stop = || Incoming { chat_id: 42, from: "the user".into(), text: "/stop".into(), attachments: Vec::new() };
         channel.message(stop()).await;
         channel.record(&typed(json!({ "type": "task_started", "task": "x", "lane": "t-1", "trace_id": "a-9" }))).await;

@@ -1,17 +1,17 @@
 // What waits on the user, set in the conversation (decision D146): each thing is one entity of
 // Lucia's at the conversation's tail, under her name like a reply of hers, with what it is (审批,
-// 设备加入, 警报, and without chat 任务在问你 or 任务停滞), the mark of what waits while it does, and its
-// answer on it. A decision she asked for is not here: it is the bubble of its own turn (Turn.tsx),
+// 设备加入, 警报), the mark of what waits while it does, and its answer on it. A task is never one
+// (decision D152). A decision she asked for is not here: it is the bubble of its own turn (Turn.tsx),
 // so nothing is drawn twice. Every entity has a DOM id of its own (`needAnchor`), which a link
 // (`/?approval=`, `/?join=`) and the top bar's capsule lead to; `lit` is the one being shown.
 import clsx from "clsx";
-import { Laptop, ListTodo, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Laptop, ShieldCheck, TriangleAlert } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import type { InboxItem } from "@/api/types";
 import { ago } from "@/lib/format";
 import { needAnchor, type TailNeed } from "@/lib/needs";
 import { NEED_KIND } from "@/lib/words";
-import { AlertRows, ApprovalCard, JoinCard, TaskCard, useAnswer, WaitingMark } from "@/components/needs/Needs";
+import { AlertRows, ApprovalCard, JoinCard, useAnswer, WaitingMark } from "@/components/needs/Needs";
 import { useDismiss } from "./dismiss";
 
 type Of<K extends InboxItem["kind"]> = Extract<InboxItem, { kind: K }>;
@@ -57,15 +57,6 @@ function JoinEntity({ item, lit }: { item: Of<"join">; lit: boolean }) {
   );
 }
 
-function TaskEntity({ item, lit, onAnswer }: { item: Of<"blocked" | "stuck">; lit: boolean; onAnswer: (text: string) => void }) {
-  const dismiss = useDismiss();
-  return (
-    <Entity id={needAnchor(item)} lit={lit} kind={NEED_KIND[item.kind]} icon={<ListTodo className={ICON} />} since={item.since} waiting>
-      <TaskCard item={item} onAnswer={onAnswer} onDismiss={() => dismiss(item.key)} />
-    </Entity>
-  );
-}
-
 /** The alerts as one entity, a row each: Lucia says them together, as messages in a row from one
  * sender are; each row is led to and dismissed by itself. */
 function AlertsEntity({ items, lit }: { items: Of<"alert">[]; lit: string | null }) {
@@ -78,8 +69,8 @@ function AlertsEntity({ items, lit }: { items: Of<"alert">[]; lit: string | null
 }
 
 /** The entities of the conversation's tail, in the order given (lib/needs.ts `tailNeeds`: the alerts
- * first). `onAnswer` puts words in the box the user talks in. */
-export const WaitingTail = memo(function WaitingTail({ items, lit, onAnswer }: { items: readonly TailNeed[]; lit: string | null; onAnswer: (text: string) => void }) {
+ * first). */
+export const WaitingTail = memo(function WaitingTail({ items, lit }: { items: readonly TailNeed[]; lit: string | null }) {
   if (!items.length) return null;
   const alerts = items.filter((item): item is Of<"alert"> => item.kind === "alert");
   return (
@@ -90,9 +81,6 @@ export const WaitingTail = memo(function WaitingTail({ items, lit, onAnswer }: {
         switch (item.kind) {
           case "alert":
             return null;
-          case "blocked":
-          case "stuck":
-            return <TaskEntity key={item.key} item={item} lit={shown} onAnswer={onAnswer} />;
           case "approval":
             return <ApprovalEntity key={item.key} item={item} lit={shown} />;
           case "join":

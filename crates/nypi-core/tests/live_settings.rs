@@ -131,12 +131,11 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
     .unwrap();
     runtime.set_channel("test");
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(noting(&chat_model, &chat_seen)),
         principal_stream_fn: Some(noting(&principal_model, &principal_seen)),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     chat.say("hello");
     replied(&mut events).await;
@@ -180,12 +179,108 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
     assert_eq!(decisions[1].model, "faux/faux-2");
     assert!(decisions.iter().all(|decision| decision.duration_ms < 20_000));
 
-    // Taken out again, planning goes back to the work model; chat keeps the model it has.
+    // Taken out again, both go back to the work model (decision D152).
     std::fs::write(paths.settings(), settings("", None).to_string()).unwrap();
     chat.say("once more");
     replied(&mut events).await;
     chat.principal().wake(idle());
     until("the third planning step", || DecisionJournal::new(&paths).load().len() == 3).await;
-    assert_eq!(chat_seen.lock().unwrap().last().map(String::as_str), Some("faux-2"));
+    assert_eq!(chat_seen.lock().unwrap().last().map(String::as_str), Some("faux-1"));
     assert_eq!(principal_seen.lock().unwrap().last().map(String::as_str), Some("faux-1"));
+}
+
+/// A conversation's three planes on one scripted model each, in a home whose settings are
+/// `settings`, with the worker's runtime started on `flag` when one is given.
+fn planes_of(
+    settings: serde_json::Value,
+    flag: Option<&str>,
+) -> (tempfile::TempDir, tempfile::TempDir, Paths, chat::ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>, Seen) {
+    let (home, work, paths) = home_with(settings);
+    let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("Fine.")));
+    let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
+    let seen = Seen::default();
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: work.path().to_path_buf(),
+        paths: Some(paths.clone()),
+        model: flag.map(str::to_string),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
+        session: SessionMode::Ephemeral,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime.set_channel("test");
+    let options = ChatOptions {
+        stream_fn: Some(noting(&chat_model, &seen.chat)),
+        principal_stream_fn: Some(noting(&principal_model, &seen.principal)),
+        reads: None,
+    };
+    let (chat, events) = chat::start(runtime, options);
+    (home, work, paths, chat, events, seen)
+}
+
+/// The model of every request chat and the Principal made.
+#[derive(Default)]
+struct Seen {
+    chat: Arc<Mutex<Vec<String>>>,
+    principal: Arc<Mutex<Vec<String>>>,
+}
+
+/// Decision D152: every conversation has chat in front, on the work model until the settings
+/// name one for it. A home that names one model runs all three planes on it; a model named for
+/// chat is taken at its next turn; taken out, chat is back on the work model, and follows it.
+#[tokio::test]
+async fn chat_runs_on_the_work_model_until_one_is_named_for_it() {
+    let settings = |work: &str, chat: Option<&str>| json!({ "sandbox": "off", "defaultModel": work, "chat": { "model": chat }, "principal": { "enforceDisposition": "off" } });
+    let (_home, _work, paths, chat, mut events, seen) = planes_of(settings("faux/faux-1", None), None);
+    let mut says = async |what: &str| {
+        chat.say(what);
+        replied(&mut events).await;
+        seen.chat.lock().unwrap().last().cloned().unwrap_or_default()
+    };
+    assert_eq!(says("hello").await, "faux-1", "one model named: chat answers on it");
+    std::fs::write(paths.settings(), settings("faux/faux-1", Some("faux/faux-2")).to_string()).unwrap();
+    assert_eq!(says("a model of its own").await, "faux-2");
+    std::fs::write(paths.settings(), settings("faux/faux-1", None).to_string()).unwrap();
+    assert_eq!(says("taken out").await, "faux-1", "back on the work model");
+    std::fs::write(paths.settings(), settings("faux/faux-2", None).to_string()).unwrap();
+    assert_eq!(says("the work model changed").await, "faux-2", "which it follows");
+    // A name NyPi does not know is said once, and chat stays where it is.
+    std::fs::write(paths.settings(), settings("faux/faux-2", Some("nobody/none")).to_string()).unwrap();
+    assert_eq!(says("an unknown one").await, "faux-2");
+    assert_eq!(says("and again").await, "faux-2");
+    let now = chrono::Utc::now().timestamp_millis();
+    let alerts = nypi_core::read_model::ReadCache::new().alerts(&paths.audit(), now + 1_000, now - 60_000);
+    let warned: Vec<String> = alerts.into_iter().map(|alert| alert.message).collect();
+    assert_eq!(warned, ["chat.model: unknown model nobody/none; staying on faux/faux-2"], "{warned:?}");
+    let turns = nypi_core::chat::read_turns(&paths);
+    assert_eq!(turns[0].model, "faux/faux-1", "the turn log names the model each turn ran on");
+}
+
+/// The work model chat and planning fall back to is the runtime's own: one started on a model
+/// the files do not name (a flag, a session taken up again) keeps all three planes on it until
+/// the files name another.
+#[tokio::test]
+async fn the_work_model_the_planes_fall_back_to_is_the_runtimes_own() {
+    let settings =
+        |work: &str| json!({ "sandbox": "off", "defaultModel": work, "principal": { "enforceDisposition": "off" } });
+    let (_home, _work, paths, chat, mut events, seen) = planes_of(settings("faux/faux-1"), Some("faux/faux-2"));
+    let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
+    chat.say("hello");
+    replied(&mut events).await;
+    chat.principal().wake(idle());
+    until("the first planning step", || DecisionJournal::new(&paths).load().len() == 1).await;
+    assert_eq!(*seen.chat.lock().unwrap(), ["faux-2"], "the flag's model, not the file's");
+    assert_eq!(*seen.principal.lock().unwrap(), ["faux-2"]);
+    // Once the files change the work model it is theirs to say, from the next turn and the next
+    // planning step: here to the model the runtime is on already, and then back.
+    for (step, (work, on)) in [("faux/faux-2", "faux-2"), ("faux/faux-1", "faux-1")].into_iter().enumerate() {
+        std::fs::write(paths.settings(), settings(work).to_string()).unwrap();
+        chat.say("again");
+        replied(&mut events).await;
+        chat.principal().wake(idle());
+        until("the next planning step", || DecisionJournal::new(&paths).load().len() == step + 2).await;
+        assert_eq!(seen.chat.lock().unwrap().last().map(String::as_str), Some(on));
+        assert_eq!(seen.principal.lock().unwrap().last().map(String::as_str), Some(on));
+    }
 }

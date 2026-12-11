@@ -875,8 +875,10 @@ impl Runner {
             work: activation.work.clone(),
         });
         let mut agent = self.agent.take().expect("the Principal's agent is back between activations");
-        if let Some(live) = self.parts.live.as_mut() {
-            live.follow(&mut agent.config, &self.parts.paths.auth());
+        if let Some(live) = self.parts.live.as_mut()
+            && let Some(warning) = live.follow(&mut agent.config, &self.parts.paths.auth())
+        {
+            self.parts.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
         }
         agent.config.system_prompt = self.system_prompt();
         agent.messages = std::mem::take(&mut activation.messages);

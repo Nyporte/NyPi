@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, ModelSetting, PrincipalSetting, ReviewStanding, SettingsView } from "@/api/types";
+import type { Action, GlobalReviewSetting, ModelSetting, PrincipalSetting, SettingsView } from "@/api/types";
 import { modelCardHref } from "@/lib/routes";
 import { Prompt, ModelSlot } from "./SettingsView";
 import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
@@ -44,6 +44,18 @@ describe("a model's card", () => {
     const html = card(work);
     expect(html).toContain('title="当前：未选择"');
     expect(html).toContain('<option value="" disabled="" selected="">选择模型</option>');
+  });
+  it("runs Chat on the Worker's model until it is given one of its own", () => {
+    // Decision D152: chat's model is a choice, never a switch, so its card is never the one that
+    // asks for a model, and the choice can be taken back.
+    const chat: ModelSetting = { slot: "chat", key: "chat.model", fallback: "work", appliesFrom: "turn" };
+    const unset = card(chat);
+    expect(unset).toContain('title="当前：与 Worker 相同"');
+    expect(unset).toContain('<option value="" selected="">与 Worker 相同</option>');
+    expect(unset).not.toContain("选择模型");
+    const own = card({ ...chat, model: view.catalog[0].reference });
+    expect(own).toContain('<option value="">与 Worker 相同</option>');
+    expect(own).not.toContain('title="当前：与 Worker 相同"');
   });
   it("is at an address of its own, and marked while the address names it", () => {
     expect(modelCardHref("chat")).toBe("/settings#model-chat");
@@ -126,25 +138,20 @@ describe("the Global Duty Review card", () => {
     expect(cadenceLine({ quietMinutes: 10, periodicMinutes: 120 })).toContain("每 2 小时复盘一次");
   });
 
-  it("says what comes of the switch for every standing", () => {
+  it("says what comes of the switch, on and off", () => {
     const now = Date.parse("2026-11-30T09:40:00Z");
-    const at = (standing: ReviewStanding, more: Partial<GlobalReviewSetting> = {}) => standingLine({ ...review, standing, ...more }, now);
-    expect(at("running")).toEqual({ text: "今日已复盘 3 次，上次 20 分钟前（已处理）。", tone: "plain" });
-    expect(at("running", { reviewsToday: 0, lastAt: undefined, lastOutcome: undefined }).text).toBe("今日尚未复盘。");
-    expect(at("running", { lastOutcome: "nothing" }).text).toContain("（无需处理）");
-    expect(at("running", { lastOutcome: "failed" }).text).toContain("（未能完成）");
-    expect(at("off")).toEqual({ text: "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。", tone: "plain" });
-    expect(at("noPrincipal").tone).toBe("warn");
-    expect(at("noPrincipal").text).toContain("尚未设置 Chat 模型");
-    // Decision D149: a review is the Principal's alone, so no line offers one without it, and none
-    // names the command by its older word.
-    expect(at("noPrincipal").text).toContain("无法手动发起");
-    for (const standing of golden.ReviewStanding) expect(at(standing).text).not.toMatch(/nypi dmn|手动复盘一次/);
+    const on = (more: Partial<GlobalReviewSetting> = {}) => standingLine({ ...review, enabled: true, ...more }, now);
+    expect(on()).toBe("今日已复盘 3 次，上次 20 分钟前（已处理）。");
+    expect(on({ reviewsToday: 0, lastAt: undefined, lastOutcome: undefined })).toBe("今日尚未复盘。");
+    expect(on({ lastOutcome: "nothing" })).toContain("（无需处理）");
+    expect(on({ lastOutcome: "failed" })).toContain("（未能完成）");
+    const off = standingLine({ ...review, enabled: false }, now);
+    expect(off).toBe("已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。");
+    // Decision D149: a review is the Principal's alone, and no line names the command by its
+    // older word. Decision D152: every home has a Principal, so no line says it is missing.
+    for (const line of [on(), off]) expect(line).not.toMatch(/nypi dmn|手动复盘一次|Chat 模型/);
     // However many there were today, it is said as a count and nothing more (decision D146).
-    expect(at("running", { reviewsToday: 144 })).toEqual({ text: "今日已复盘 144 次，上次 20 分钟前（已处理）。", tone: "plain" });
-    // Every standing the wire may carry has a line of its own, and there are only these three.
-    for (const standing of golden.ReviewStanding) expect(at(standing).text.length).toBeGreaterThan(0);
-    expect([...golden.ReviewStanding].sort()).toEqual(["noPrincipal", "off", "running"]);
+    expect(on({ reviewsToday: 144 })).toBe("今日已复盘 144 次，上次 20 分钟前（已处理）。");
   });
 
   it("saves the switch as one action the moment it is pressed", async () => {

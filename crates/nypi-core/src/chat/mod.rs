@@ -1,9 +1,9 @@
 //! The chat module (decision D84): the information and interaction plane of a conversation,
-//! and the only part of Lucia that speaks to the user. It runs on the fast model, reads
-//! everything (Lucia's stores, the work under way, NyPi's own state, files on the devices, and
-//! public web pages, quickly and never waiting on an approval, crate::introspect and
-//! crate::observe), and acts on nothing. The Principal (crate::principal) comes back with a
-//! stimulus, which chat tells the user in Lucia's one voice.
+//! and the only part of Lucia that speaks to the user. It runs on the model named for it, or on
+//! the work model while none is (decision D152), reads everything (Lucia's stores, the work under
+//! way, NyPi's own state, files on the devices, and public web pages, quickly and never waiting
+//! on an approval, crate::introspect and crate::observe), and acts on nothing. The Principal
+//! (crate::principal) comes back with a stimulus, which chat tells the user in Lucia's one voice.
 //!
 //! A user's message is answered in two stages (decision D114). The first answers at once: no
 //! tools, memories by words only, and the reply streams as it is written. It ends in one of
@@ -36,7 +36,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use nypi_agent::{Agent, AgentConfig, AgentEvent, ExecutionMode, Tool};
 use nypi_ai::auth::resolve_model_key;
 use nypi_ai::{Message, StreamFn, ThinkingLevel};
@@ -132,8 +131,6 @@ pub enum ModuleEvent {
 
 #[derive(Default)]
 pub struct ChatOptions {
-    /// `provider/id`; defaults to `settings.chat.model`.
-    pub model: Option<String>,
     /// Replaces the network stream function (tests).
     pub stream_fn: Option<StreamFn>,
     /// The Principal's stream function; the worker's without one (tests replace it).
@@ -154,7 +151,7 @@ enum ChatInput {
     Context(Box<Message>),
 }
 
-/// Front ends talk to Lucia through this when the chat module is on.
+/// Front ends talk to Lucia through this.
 #[derive(Clone)]
 pub struct ChatHandle {
     inputs: mpsc::UnboundedSender<ChatInput>,
@@ -263,22 +260,36 @@ impl ChatHandle {
     }
 }
 
+/// The model chat starts on in `runtime`'s conversation (decision D152): the one `chat.model`
+/// names, when NyPi knows it, else the one the work runs on.
+pub fn model_for(runtime: &Runtime) -> nypi_ai::Model {
+    let named = runtime.settings.chat.model.as_deref().and_then(|reference| runtime.registry.find(reference));
+    named.unwrap_or(runtime.model()).clone()
+}
+
 /// Split the runtime into its three planes (decision D84): the runtime becomes the worker, the
-/// Principal decides on the strongest model, and the chat module on the fast model talks.
-pub fn start(
-    runtime: Runtime,
-    options: ChatOptions,
-) -> anyhow::Result<(ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>)> {
+/// Principal decides, and the chat module talks. Every conversation is these three (decision
+/// D152): chat runs on the model `chat.model` names, and on the model the work runs on while
+/// the settings name none for it, or one NyPi does not know (its first turn says so).
+pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
     let reads_cache = options.reads.clone().unwrap_or_default();
-    let reference = options
-        .model
-        .or_else(|| runtime.settings.chat.model.clone())
-        .ok_or_else(|| anyhow!("No chat model: set chat.model in settings"))?;
-    let model = runtime.registry.find(&reference).cloned().ok_or_else(|| anyhow!("Unknown chat model: {reference}"))?;
+    let work = runtime.agent.config.model.clone();
+    let model = model_for(&runtime);
+    let chat_live = crate::live_settings::SlotLive::new(
+        crate::live_settings::SlotId::Chat,
+        runtime.live_settings(),
+        runtime.registry.clone(),
+        work.reference(),
+        model.reference(),
+    );
     let settings = runtime.settings.clone();
     let scripted_chat = options.stream_fn.is_some() || options.principal_stream_fn.is_some();
     let config = AgentConfig {
-        api_key: resolve_model_key(&model, &runtime.paths.auth()),
+        api_key: if model == work {
+            runtime.agent.config.api_key.clone()
+        } else {
+            resolve_model_key(&model, &runtime.paths.auth())
+        },
         model,
         thinking: ThinkingLevel::parse(&settings.chat.thinking).unwrap_or_default(),
         system_prompt: String::new(),
@@ -319,19 +330,13 @@ pub fn start(
         temperature: None,
         session_id: None,
     };
-    let principal_live = {
-        let alerts = runtime.inspector();
-        crate::principal::PrincipalLive {
-            settings: runtime.live_settings(),
-            models: runtime.registry.clone(),
-            work: runtime.model().reference(),
-            on: principal_config.model.reference(),
-            cursor: Default::default(),
-            warn: Arc::new(move |warning| {
-                alerts.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning))
-            }),
-        }
-    };
+    let principal_live = crate::live_settings::SlotLive::new(
+        crate::live_settings::SlotId::Principal,
+        runtime.live_settings(),
+        runtime.registry.clone(),
+        work.reference(),
+        principal_config.model.reference(),
+    );
     // The Principal's ACP agent, started by this computer's node; a runtime any of whose planes is
     // scripted never starts one, and runs the Principal on an agent only when given its connection.
     let scripted = scripted_chat
@@ -571,7 +576,7 @@ pub fn start(
         scrubber,
         board,
         live_settings,
-        live_cursor: Default::default(),
+        chat_live,
         models,
         lookup_tools,
         pending_lookup: None,
@@ -717,7 +722,7 @@ pub fn start(
             }
         }
     });
-    Ok((handle, events))
+    (handle, events)
 }
 
 /// What came in while a turn the user does not see yet runs: their words, and a move to another
@@ -824,7 +829,8 @@ struct Module {
     /// Where chat says what it is doing while a turn is in flight (decision D88).
     board: Option<Arc<crate::board_link::BoardLink>>,
     live_settings: Arc<crate::live_settings::LiveSettings>,
-    live_cursor: crate::live_settings::LiveCursor,
+    /// How chat follows the Conversation model (`chat.model`, else the work model; decision D152).
+    chat_live: crate::live_settings::SlotLive,
     models: nypi_ai::models::ModelRegistry,
     /// What a lookup reads with (decision D114): NyPi's own state, the stores, the devices, and
     /// the web, all read-only.

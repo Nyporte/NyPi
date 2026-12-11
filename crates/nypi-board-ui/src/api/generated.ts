@@ -182,8 +182,8 @@ export type BriefingView = {
 };
 
 export type ChatCard = {
-  /** A chat model is set, so the planes are in use. */
-  on: boolean,
+  /** Whether chat has a model to answer on (decision D152): a hub runs, or the settings name one for chat or for the work, which chat runs on without one of its own. False only in a home where no model was chosen yet, which the page leads to Settings. */
+  hasModel: boolean,
   /** The turn in flight, when there is one (decision D88). */
   live: PlaneLive | null,
 };
@@ -237,7 +237,6 @@ export type ChatTurn = {
 
 /** `/api/chat`: the conversation as chat's turns, oldest first. */
 export type ChatView = {
-  model: string | null,
   turns: Array<ChatTurn>,
   /** The turn in flight, when there is one (decision D89): a page opened mid-turn shows it at once. */
   live: PlaneLive | null,
@@ -301,10 +300,8 @@ export type EvidenceQuote = {
 
 /** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. The day's count is a count and no more: no limit stands beside it (decision D146). */
 export type GlobalReviewSetting = {
-  /** `globalReview.enabled`: on unless the user turned it off. */
+  /** `globalReview.enabled`: on unless the user turned it off. On, the hub's Principal reviews by the two clocks; off, a review comes only when the user asks for one. */
   enabled: boolean,
-  /** What comes of the switch as things are. */
-  standing: ReviewStanding,
   /** Minutes from work going quiet, and from one review to the next, while no task runs. */
   quietMinutes: number,
   /** Minutes from one review to the next while tasks keep running. */
@@ -350,12 +347,10 @@ export type HarnessBadge = {
   available: boolean,
 };
 
-/** Something that waits on the user. */
+/** Something that waits on the user. A task's own question or standstill is never one (decisions D146, D152): it is the Principal's to decide, or to ask as a `Decision`, and what the watchdog finds of a task comes as an `Alert`. */
 export type InboxItem = { key: string, } & (
   | { "kind": "approval", id: string, process: string, agent: string, tool: string, summary: string, reason: string, task: TaskRef | null, since: string, }
   | { "kind": "decision", turnId: string, headline: string, question: string | null, choices: Array<string>, since: string, }
-  | { "kind": "blocked", task: TaskRef, question: string, since: string, }
-  | { "kind": "stuck", task: TaskRef, state: TaskStanding, note: string, since: string, }
   | { "kind": "alert", record: string, level: string, message: string, since: string, }
   | { "kind": "join", id: string, asker: string, name: string, system: string, from: string, code: string, expires: string, }
 );
@@ -559,7 +554,6 @@ export type PortraitView = {
 };
 
 export type PrincipalCard = {
-  on: boolean,
   model: string,
   /** The activation running now. */
   active: ActivationCard | null,
@@ -677,9 +671,6 @@ export type ReviewPass = {
   /** The trace it belongs to, when one can be found. */
   traceId: string | null,
 };
-
-/** Whether reviews start by themselves as the settings are. */
-export type ReviewStanding = "off" | "running" | "noPrincipal";
 
 /** `/api/brain/review`: the Global Duty Review (decisions D145, D149) as its pass log tells it: whether it is on, today's reviews (a count, set against no limit: decision D146), and the passes, newest first. The log (`dmn/passes.jsonl`) holds the older engines' passes too. */
 export type ReviewView = {

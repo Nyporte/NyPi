@@ -112,12 +112,11 @@ async fn ask(review: &'static str, decisions: usize) -> Run {
     let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Three files.")));
     let (chat_model, principal_model) = (chat_model(), principal_model(review));
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options).unwrap();
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options);
     chat.say("How many files are in the folder?");
     loop {
         let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("open");
@@ -205,12 +204,11 @@ async fn what_the_user_says_to_chat_is_not_recorded_as_the_running_tasks() {
         }
     });
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options).unwrap();
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &worker), options);
     handle.set(chat.clone()).ok().unwrap();
     chat.pool().own().start("count the files", PulseSource::module("test"), None).unwrap();
     until("the worker's request", || !worker.requests().is_empty()).await;

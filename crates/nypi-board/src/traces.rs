@@ -1228,10 +1228,6 @@ mod tests {
     use super::super::fixture::*;
     use super::*;
 
-    fn settings() -> nypi_core::config::Settings {
-        nypi_core::config::Settings::default()
-    }
-
     fn query(text: &str) -> TraceQuery {
         TraceQuery::from_query(text)
     }
@@ -1345,7 +1341,7 @@ mod tests {
         // `?turn=` finds the trace a turn is in, and each turn carries its trace.
         let found = super::list(&ReadCache::new(), &home.paths, &query("turn=c-2"), &[]);
         assert_eq!(found.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["c-1"]);
-        let mut view = super::super::planes::chat_view(&home.paths, &settings(), 50);
+        let mut view = super::super::planes::chat_view(&home.paths, 50);
         attach(&ReadCache::new(), &home.paths, &mut view.turns);
         let ids: Vec<Option<&str>> = view.turns.iter().map(|turn| turn.trace_id.as_deref()).collect();
         assert_eq!(ids, [Some("c-1"), Some("c-1")]);
@@ -1423,7 +1419,7 @@ mod tests {
         );
         assert_eq!(span(&detail, "turn:c-4").parent_id.as_deref(), Some("delivery:c-4"));
         assert_eq!(detail.summary.turn_ids, ["c-3", "c-4"]);
-        let mut view = super::super::planes::chat_view(&home.paths, &settings(), 50);
+        let mut view = super::super::planes::chat_view(&home.paths, 50);
         attach(&ReadCache::new(), &home.paths, &mut view.turns);
         assert!(view.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-3")));
     }

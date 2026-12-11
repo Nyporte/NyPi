@@ -170,12 +170,11 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
         })
     });
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     chat.say("did the backup task work?");
     let mut replies = 0;
     while replies < 2 {
@@ -266,12 +265,11 @@ async fn economics_separates_first_reply_ttft_from_lookup_latency() {
         })
     });
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(FauxProvider::new(vec![]).stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     chat.say("how fast are replies?");
     let mut replies = 0;
     while replies < 2 {

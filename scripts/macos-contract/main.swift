@@ -81,11 +81,11 @@ for now in nows {
         }
         check(entry.key == item["key"] as? String, "inbox \(kind): the app keys it \(entry.key), the board \(item["key"] ?? "nothing")")
         switch (kind, entry.need) {
-        case ("approval", .approval), ("join", .join), ("blocked", .blocked): break
+        case ("approval", .approval), ("join", .join): break
         case ("decision", .decision(let turn)):
             // The turn that asked it, as the board names it: where a click on the item leads.
             check(turn == item["turnId"] as? String, "inbox decision: the app reads turn \(turn), the board \(item["turnId"] ?? "nothing")")
-        case ("approval", _), ("join", _), ("blocked", _), ("decision", _):
+        case ("approval", _), ("join", _), ("decision", _):
             failures.append("inbox \(kind) is not read as one: \(item)")
         default: break
         }
@@ -99,7 +99,7 @@ for now in nows {
 }
 
 // Every kind the app tells apart is in a home screen of the fixture, so none goes unchecked.
-for kind in ["approval", "join", "blocked", "decision"] {
+for kind in ["approval", "join", "decision"] {
     let held = nows.contains { now in (now["inbox"] as? [[String: Any]] ?? []).contains { $0["kind"] as? String == kind } }
     check(held, "no home screen of the fixture holds an inbox \(kind)")
 }

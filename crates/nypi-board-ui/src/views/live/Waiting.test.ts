@@ -19,7 +19,7 @@ type Of<K extends InboxItem["kind"]> = Extract<InboxItem, { kind: K }>;
 const draw = (element: ReactElement) => renderToStaticMarkup(createElement(StaticRouter, { location: "/" }, element));
 const NONE: ReadonlySet<string> = new Set();
 const inbox: InboxItem[] = golden.InboxItem;
-const tail = (items: InboxItem[], lit: string | null = null) => draw(createElement(WaitingTail, { items: tailNeeds(items, NONE), lit, onAnswer: () => {} }));
+const tail = (items: InboxItem[], lit: string | null = null) => draw(createElement(WaitingTail, { items: tailNeeds(items, NONE), lit }));
 const count = (html: string, piece: string) => html.split(piece).length - 1;
 /** The entities drawn, by what each says it is. */
 const entities = (html: string) => [...html.matchAll(/<article[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
@@ -28,16 +28,17 @@ describe("the conversation's tail", () => {
   it("draws every item of the inbox that is not a decision once, as an entity of Lucia's with its answer", () => {
     const html = tail(inbox);
     const drawn = tailNeeds(inbox, NONE);
-    // The fixture holds every kind the wire carries.
-    expect(new Set(inbox.map((item) => item.kind))).toEqual(new Set(["approval", "decision", "blocked", "stuck", "alert", "join"]));
+    // The fixture holds every kind the wire carries, and a task's own question or standstill is
+    // none of them (decision D152).
+    expect(new Set(inbox.map((item) => item.kind))).toEqual(new Set(["approval", "decision", "alert", "join"]));
     for (const item of drawn) expect(count(html, `id="${needAnchor(item)}"`)).toBe(1);
     // A decision is its turn's bubble: never a card here.
     for (const item of inbox) if (item.kind === "decision") expect(html).not.toContain(item.headline);
-    expect(entities(html)).toEqual(["警报，待你处理", "任务停滞，待你处理", "任务在问你，待你处理", "审批，待你处理", "设备加入，待你处理"]);
-    expect(count(html, ">Lucia<")).toBe(5);
-    expect(count(html, "待你处理</span>")).toBe(5);
+    expect(entities(html)).toEqual(["警报，待你处理", "审批，待你处理", "设备加入，待你处理"]);
+    expect(count(html, ">Lucia<")).toBe(3);
+    expect(count(html, "待你处理</span>")).toBe(3);
     // The answers are on the entities.
-    for (const control of [">允许<", ">拒绝<", ">作为我的电脑接纳<", ">仅执行任务<", ">忽略<", ">查看任务"]) expect(html).toContain(control);
+    for (const control of [">允许<", ">拒绝<", ">作为我的电脑接纳<", ">仅执行任务<", ">忽略<"]) expect(html).toContain(control);
     // The board's Content-Security-Policy: every colour is a class.
     expect(html).not.toContain("style=");
     expect(html).toContain("bg-spark-fill");

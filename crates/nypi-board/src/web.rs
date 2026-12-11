@@ -496,10 +496,9 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             // As many as the page follows, whatever was asked: the conversation may be years long.
             let limit = param(&query, "limit").and_then(|n| n.parse().ok()).unwrap_or(planes::CHAT_TURNS);
             let limit = limit.clamp(1, planes::CHAT_TURNS);
-            let view = read_through(&board, move |reads, paths, settings| {
-                Ok(planes::chat_view_shared(reads, paths, settings, limit))
-            })
-            .await;
+            // No setting has a say in it (decision D152): it reads while `settings.json` does not.
+            let view =
+                off_thread(&board, move |board| planes::chat_view_shared(&board.reads, &board.paths, limit)).await;
             answer(&board, view.map(|view| ChatView { live: board.hub.plane(Plane::Chat), ..view }))
         }
         (&Method::GET, "/api/vault") => match param(&query, "path") {
@@ -655,7 +654,7 @@ async fn off_thread<T: Send + 'static>(
 
 /// Read what the settings have a say in, through the board's read model. Settings that are there
 /// and cannot be read are the answer's failure (decision D135): a view made from the defaults
-/// would say chat is off, or show a Settings page whose Save undoes the user's own.
+/// would name models nobody chose, or show a Settings page whose Save undoes the user's own.
 async fn read_through<T: Send + 'static>(
     board: &Arc<Board>,
     read: impl FnOnce(&nypi_core::read_model::ReadCache, &Paths, &nypi_core::config::Settings) -> Result<T, ReadError>
@@ -1428,7 +1427,7 @@ async fn planes_event(
     let chat_live = board.hub.plane(Plane::Chat);
     let read = off_thread(board, move |board| {
         let (paths, settings) = (&board.paths, board.settings_kept().0);
-        let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, &settings, CHAT_FOLLOWED));
+        let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, CHAT_FOLLOWED));
         let detail = activation.and_then(|id| planes::activation_detail(&board.reads, paths, &id)).map(|detail| {
             let mut principal = planes::principal_card(&board.reads, paths, &settings, chrono::Utc::now());
             principal.live = live.clone();

@@ -479,27 +479,6 @@ export const golden = {
       "turnId": "c-12"
     },
     {
-      "key": "blocked:t2@2026-11-30T09:01:00Z",
-      "kind": "blocked",
-      "question": "Which date?",
-      "since": "2026-11-30T09:01:00Z",
-      "task": {
-        "goal": "Book the venue",
-        "id": "t2"
-      }
-    },
-    {
-      "key": "stuck:t3@2026-11-30T09:02:00Z",
-      "kind": "stuck",
-      "note": "No word from the model for ten minutes.",
-      "since": "2026-11-30T09:02:00Z",
-      "state": "stalled",
-      "task": {
-        "goal": "Index the vault",
-        "id": "t3"
-      }
-    },
-    {
       "key": "alert:s1:3",
       "kind": "alert",
       "level": "warning",
@@ -529,8 +508,8 @@ export const golden = {
         "inbox": [],
         "planes": {
           "chat": {
-            "live": null,
-            "on": false
+            "hasModel": false,
+            "live": null
           },
           "principal": {
             "active": null,
@@ -538,7 +517,6 @@ export const golden = {
             "decisionsToday": 0,
             "live": null,
             "model": "",
-            "on": false,
             "queued": [],
             "suspended": []
           }
@@ -601,7 +579,6 @@ export const golden = {
     {
       "chat": {
         "live": null,
-        "model": "provider/model-a",
         "turns": [
           {
             "at": "2026-11-30T09:00:00Z",
@@ -705,7 +682,6 @@ export const golden = {
         "decisionsToday": 0,
         "live": null,
         "model": "provider/model-b",
-        "on": true,
         "queued": [],
         "suspended": []
       }
@@ -1057,27 +1033,6 @@ export const golden = {
           "turnId": "c-12"
         },
         {
-          "key": "blocked:t2@2026-11-30T09:01:00Z",
-          "kind": "blocked",
-          "question": "Which date?",
-          "since": "2026-11-30T09:01:00Z",
-          "task": {
-            "goal": "Book the venue",
-            "id": "t2"
-          }
-        },
-        {
-          "key": "stuck:t3@2026-11-30T09:02:00Z",
-          "kind": "stuck",
-          "note": "",
-          "since": "2026-11-30T09:02:00Z",
-          "state": "interrupted",
-          "task": {
-            "goal": "Index the vault",
-            "id": "t3"
-          }
-        },
-        {
           "key": "alert:s1:3",
           "kind": "alert",
           "level": "warning",
@@ -1099,8 +1054,8 @@ export const golden = {
       ],
       "planes": {
         "chat": {
-          "live": null,
-          "on": true
+          "hasModel": true,
+          "live": null
         },
         "principal": {
           "active": {
@@ -1135,7 +1090,6 @@ export const golden = {
             "tools": []
           },
           "model": "provider/model-b",
-          "on": true,
           "queued": [],
           "suspended": []
         }
@@ -1211,11 +1165,6 @@ export const golden = {
     "note",
     "failed"
   ] satisfies wire.ReviewOutcome[],
-  ReviewStanding: [
-    "off",
-    "running",
-    "noPrincipal"
-  ] satisfies wire.ReviewStanding[],
   ReviewWhy: [
     "quiet",
     "periodic",
@@ -1297,8 +1246,7 @@ export const golden = {
         "lastOutcome": "note",
         "periodicMinutes": 60,
         "quietMinutes": 10,
-        "reviewsToday": 3,
-        "standing": "running"
+        "reviewsToday": 3
       },
       "levels": [
         "off",
@@ -1377,8 +1325,7 @@ export const golden = {
         "enabled": false,
         "periodicMinutes": 60,
         "quietMinutes": 10,
-        "reviewsToday": 0,
-        "standing": "off"
+        "reviewsToday": 0
       },
       "levels": [],
       "models": [],

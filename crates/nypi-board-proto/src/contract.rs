@@ -46,7 +46,7 @@ wire_types! {
     // What the page and NyPi.app send.
     Action,
     // What the fixture also holds on its own.
-    InboxItem, Step, StoryStep, Tone, OriginKind, ReviewStanding, TraceSummary, ChatTurn, TurnAttachment,
+    InboxItem, Step, StoryStep, Tone, OriginKind, TraceSummary, ChatTurn, TurnAttachment,
     ActivationStep, SpanPayload, PlaneLive, ToolLive,
     // The facts the page has words for (decision D148): every tag of each is in the fixture.
     Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,

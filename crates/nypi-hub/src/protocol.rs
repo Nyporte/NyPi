@@ -315,8 +315,8 @@ pub(crate) enum RuntimeCommand {
 }
 
 impl RuntimeCommand {
-    /// Whether it leaves the runtime on another conversation, which a chat module in front must
-    /// not go on remembering as the same one.
+    /// Whether it leaves the runtime on another conversation, which chat must not go on
+    /// remembering as the same one.
     pub(crate) fn changes_conversation(&self) -> bool {
         matches!(
             self,

@@ -308,12 +308,11 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     });
     let runtime = runtime(home.path(), work.path(), &worker_model);
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     chat.say("Please write the price list for the shop.");
     let mut replies = 0;
     let mut reviewed = false;
@@ -342,7 +341,6 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
 
     // Chat: the owner's turn with its signal, linked to the activation; the stimulus turn.
     let view: ChatView = serde_json::from_str(&fetch("/api/chat").await).unwrap();
-    assert_eq!(view.model.as_deref(), Some("faux/faux-1"));
     let owners = view.turns.iter().find(|turn| turn.origin == TurnOrigin::UserSay).unwrap();
     // Handed up by the reply's marker (decision D114): no tool, nothing of the marker shown.
     assert!(owners.tool_calls.is_empty() && owners.reply_text == "On it.", "{owners:?}");
@@ -365,7 +363,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     // from the conversation: by the turn that signalled it, and by the turn it had chat tell.
     let now: Now = serde_json::from_str(&fetch("/api/now").await).unwrap();
     let principal = &now.planes.principal;
-    assert!(principal.on && principal.active.is_none(), "{principal:?}");
+    assert!(principal.active.is_none(), "{principal:?}");
     assert_eq!(principal.decisions_today, 2);
     let reviewed = told.stimulus.as_ref().unwrap().activation.clone();
     let detail: ActivationDetail = serde_json::from_str(&fetch(&format!("/api/activation/{signalled}")).await).unwrap();
@@ -419,7 +417,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     assert!(task.verified_refs.is_empty() && !task.unchecked_change);
 
     // Now: the planes, and the task under its goal.
-    assert!(now.planes.chat.on, "{:?}", now.planes.chat);
+    assert!(now.planes.chat.has_model, "{:?}", now.planes.chat);
     let group: &GoalGroup = now.campaigns.iter().find(|group| group.goal.is_some()).unwrap();
     let card = group.goal.as_ref().unwrap();
     assert_eq!((card.id.as_str(), card.plan.as_deref()), (goal.as_str(), Some("10-projects/shop/plan.md")));
@@ -1716,18 +1714,19 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
     let client = start_board(home.path()).await;
     let hello: Value = client.json("/api/hello").await;
     let csrf = hello["csrf"].as_str().unwrap().to_string();
-    assert!(client.json::<Now>("/api/now").await.planes.chat.on);
+    assert!(client.json::<Now>("/api/now").await.planes.chat.has_model);
 
     let broken = r#"{ "envFiles": [], "chat": { "model": "faux/faux-1" "#;
     std::fs::write(paths.settings(), broken).unwrap();
-    for path in ["/api/settings", "/api/chat", "/api/brain/summary", "/api/brain/self"] {
+    for path in ["/api/settings", "/api/brain/summary", "/api/brain/self"] {
         let response = client.get(path).send().await.unwrap();
         assert_eq!(response.status(), 500, "{path}");
         let body: Value = response.json().await.unwrap();
         let why = body["error"].as_str().unwrap();
         assert!(why.contains("settings.json") && !why.contains(home.path().to_str().unwrap()), "{path}: {why}");
     }
-    for path in ["/api/vault", "/api/brain/memories", "/api/brain/portrait", "/api/schedules"] {
+    // The conversation among them: no setting has a say in what was said (decision D152).
+    for path in ["/api/chat", "/api/vault", "/api/brain/memories", "/api/brain/portrait", "/api/schedules"] {
         assert_eq!(client.get(path).send().await.unwrap().status(), 200, "{path}");
     }
     let saved = client.act(&csrf, json!({ "action": "setModel", "key": "chat.model", "model": "faux/faux-1" })).await;
@@ -1744,7 +1743,7 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
     assert_eq!(saved["ok"], true, "{saved}");
 
     let now: Now = client.json("/api/now").await;
-    assert!(now.planes.chat.on, "chat is not shown as off: {:?}", now.planes.chat);
+    assert!(now.planes.chat.has_model, "the home is not shown as having no model: {:?}", now.planes.chat);
     let alert = now.inbox.iter().find(|item| matches!(item, InboxItem::Alert { .. })).expect("the inbox says so");
     let again: Now = client.json("/api/now").await;
     assert!(again.inbox.contains(alert), "one alert, the same at every look");
@@ -1754,7 +1753,6 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
         let piece = tokio::time::timeout(Duration::from_secs(5), live.next()).await.expect("the stream goes on");
         text.push_str(&String::from_utf8_lossy(&piece.unwrap().unwrap()));
     }
-    assert!(text.contains("faux/faux-1"), "{text}");
     let cleared = client.act(&csrf, json!({ "action": "acknowledge", "key": alert.key() })).await;
     assert_eq!(cleared["ok"], true);
     drop(live);
@@ -1762,7 +1760,7 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
 
     std::fs::write(paths.settings(), r#"{ "envFiles": [] }"#).unwrap();
     assert_eq!(client.get("/api/settings").send().await.unwrap().status(), 200, "mended");
-    client.now_until("chat off, as the file now says", |now| !now.planes.chat.on).await;
+    client.now_until("no model, as the file now says", |now| !now.planes.chat.has_model).await;
 }
 
 /// Decision D135: a note that may not be read is a 400 and one that is not there a 404.
@@ -1833,15 +1831,16 @@ async fn the_limits_asked_for_are_clamped() {
     assert_eq!(limit("limit=999999999"), traces::TRACES_SHOWN);
 }
 
-/// Decision D146: the inbox is the one list of what waits on the user. With chat in front a
-/// task's own question is never in it raw: what waits is the decision the Principal asked in the
-/// conversation, from its turn until the user says anything after it or dismisses it, scrubbed
-/// like every answer. Where no chat is in front, a blocked task waits there as before.
+/// Decisions D146, D152: the inbox is the one list of what waits on the user. A task's own
+/// question is never in it raw, whatever the settings name: what waits is the decision the
+/// Principal asked in the conversation, from its turn until the user says anything after it or
+/// dismisses it, scrubbed like every answer. The task that waits is in the tree of work.
 #[tokio::test]
-async fn the_inbox_holds_the_decision_asked_in_chat_and_a_tasks_raw_question_only_without_chat() {
+async fn the_inbox_holds_the_decision_asked_in_chat_and_never_a_tasks_raw_question() {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
-    std::fs::write(paths.settings(), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
+    // Only the work's model is named: chat and the Principal run on it (decision D152).
+    std::fs::write(paths.settings(), r#"{ "defaultModel": "faux/faux-1" }"#).unwrap();
     let at = |minutes: i64| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
     // A worker ended blocked on what it took for the user's call.
     let raw = "Blocked: the main checkout has 52 uncommitted changes, so the user must decide";
@@ -1869,9 +1868,11 @@ async fn the_inbox_holds_the_decision_asked_in_chat_and_a_tasks_raw_question_onl
     let csrf = hello["csrf"].as_str().unwrap().to_string();
 
     let now: Now = client.json("/api/now").await;
-    assert!(now.planes.chat.on);
+    assert!(now.planes.chat.has_model);
     let keys = |now: &Now| -> Vec<String> { now.inbox.iter().map(InboxItem::key).collect() };
     assert_eq!(keys(&now), ["decision:c-2"], "the decision asked in chat, and not the task's own note");
+    let waits: Vec<_> = now.graph.iter().map(|node| (node.id.as_str(), node.state)).collect();
+    assert_eq!(waits, [("t-raw", nypi_board_proto::TaskStanding::Blocked)], "the task is where work is shown");
     let InboxItem::Decision { turn_id, headline, question, choices, since } = &now.inbox[0] else { unreachable!() };
     assert_eq!((turn_id.as_str(), question.as_deref()), ("c-2", Some("Merge it now?")));
     assert_eq!(choices, &["Merge", "Not now"]);
@@ -1912,16 +1913,15 @@ async fn the_inbox_holds_the_decision_asked_in_chat_and_a_tasks_raw_question_onl
     }
     client.now_until("the question past the conversation's turns", |now| now.inbox.is_empty()).await;
 
-    // No chat in front (the single worker): the task's question is what waits, as before, and a
-    // decision of the Principal's is not (nobody is there to hear an answer to it).
-    append_line(&paths.chat_turns(), &asked("c-6", 1, "Asked before chat was turned off"));
+    // A home that names no model at all says so (the page then leads to Settings), and still no
+    // task is put before the user: what was asked in the conversation is what waits.
+    append_line(&paths.chat_turns(), &asked("c-6", 1, "Asked before the settings were emptied"));
     client.now_until("the last question", |now| keys(now) == ["decision:c-6"]).await;
     std::fs::write(paths.settings(), "{}").unwrap();
-    let now = client.now_until("the blocked task", |now| !now.inbox.is_empty()).await;
-    assert!(!now.planes.chat.on);
-    let [InboxItem::Blocked { task, question, .. }] = now.inbox.as_slice() else { panic!("{:?}", now.inbox) };
-    // The worker's own words, without the status word they began with: the item's kind says it.
-    assert_eq!((task.id.as_str(), Some(question.as_str())), ("t-raw", raw.strip_prefix("Blocked: ")));
+    let now = client.now_until("no model named", |now| !now.planes.chat.has_model).await;
+    assert_eq!(keys(&now), ["decision:c-6"]);
+    let wire = client.get("/api/now").send().await.unwrap().text().await.unwrap();
+    assert!(!wire.contains("52 uncommitted"), "{wire}");
 }
 
 /// Decision D135: what was acknowledged is written whole and owner-only, and of many taken out at

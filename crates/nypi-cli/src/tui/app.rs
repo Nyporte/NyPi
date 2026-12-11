@@ -28,9 +28,9 @@ const TOOLS_KEPT: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speaker {
-    /// The chat module, or the single agent when chat is off.
+    /// Chat: Lucia as she speaks to the user.
     Lucia,
-    /// The worker, when chat is on.
+    /// A worker, at its task.
     Task,
 }
 
@@ -96,7 +96,8 @@ impl TaskView {
 
 pub struct App {
     pub agent_name: String,
-    pub chat_model: Option<String>,
+    /// The models at work, as the status line names them.
+    pub models: String,
     pub worker_model: String,
     /// Where this interface is, as the hub took it (decision D79): what is asked here is done there.
     pub focus: Option<String>,
@@ -128,7 +129,7 @@ impl App {
     pub fn new(hello: &Hello, show_thinking: bool) -> Self {
         let mut app = App {
             agent_name: hello.agent().to_string(),
-            chat_model: hello.chat.clone(),
+            models: hello.models(),
             worker_model: hello.model().to_string(),
             focus: crate::client::focus_label(hello),
             show_thinking,
@@ -147,7 +148,7 @@ impl App {
             open_worker: None,
         };
         app.show_lanes();
-        if hello.own_run() {
+        if app.conversation.own_run() {
             let name = hello.tasks.iter().find(|task| !task.beside && task.state == "running");
             app.task = Some(TaskView::new(None, name.map_or("", |task| &task.goal)));
         }
@@ -176,10 +177,6 @@ impl App {
     pub fn describe(&self) -> String {
         let tasks: Vec<String> = self.tasks().map(TaskView::describe).collect();
         if tasks.is_empty() { "No task is running.".into() } else { tasks.join("\n") }
-    }
-
-    pub fn chat_mode(&self) -> bool {
-        self.chat_model.is_some()
     }
 
     /// Something runs, or is still to be said.
@@ -294,8 +291,8 @@ impl App {
             // Another interface's words are shown as they arrive; one's own are on screen already.
             self.user(text);
         }
-        if let Some(text) = nypi_hub::records::said(record) {
-            self.act(format!("said: {}", one_line(&text, 60)));
+        if let FromHub::UserSaid { text } = &record.body {
+            self.act(format!("said: {}", one_line(text, 60)));
         }
         match &record.body {
             FromHub::TaskReviewed(reviewed) => {
@@ -310,12 +307,6 @@ impl App {
                 if let Some(answer) = settled.answer() {
                     self.notice(Level::Success, answer.trim().to_string());
                 }
-            }
-            FromHub::Event(RunEvent::Agent(AgentEvent::AgentStart)) if !record.is_chat() => {
-                if self.task.is_none() {
-                    self.task = Some(TaskView::new(None, self.conversation.last_said()));
-                }
-                self.on_event(record);
             }
             FromHub::TaskStarted { task, .. } => {
                 self.task = Some(TaskView::new(None, task));
@@ -366,16 +357,14 @@ impl App {
             FromHub::Response(response) if !response.success => {
                 self.notice(Level::Warn, response.error.clone().unwrap_or_else(|| "refused".into()));
             }
-            FromHub::Response(response) => match response.disposition() {
-                Some(Disposition::Handled) => {
+            FromHub::Response(response) => {
+                if let Some(Disposition::Handled) = response.disposition() {
                     let output = response.output().unwrap_or_default();
                     if !output.trim().is_empty() {
                         self.notice(Level::Info, output.to_string());
                     }
                 }
-                Some(Disposition::Queued) => self.notice(Level::Info, "Steering: injected after the current step"),
-                _ => {}
-            },
+            }
             FromHub::MemoryHint(hint) => {
                 let memories: Vec<String> = hint.memories.iter().map(|m| one_line(&m.text, 70)).collect();
                 // A hint belongs under the input: it changes as the user types.
@@ -419,7 +408,7 @@ impl App {
                     | AgentEvent::ToolExecutionEnd { .. },
             }) if from_chat => {}
             Some(RuntimeEvent::Agent { event }) => {
-                let speaker = if self.chat_mode() && !from_chat { Speaker::Task } else { Speaker::Lucia };
+                let speaker = if from_chat { Speaker::Lucia } else { Speaker::Task };
                 self.tool_activity(&event);
                 self.agent_event(&event, speaker);
             }
@@ -473,7 +462,7 @@ impl App {
             "continuing" => Level::Info,
             _ => Level::Warn,
         };
-        // Behind chat the worker's words were shown as the task's; without it they are the reply.
+        // The worker's words were shown as the task's, as they came.
         let mut label = kind.to_string();
         if let Some(first) = label.get_mut(..1) {
             first.make_ascii_uppercase();
@@ -531,18 +520,21 @@ impl App {
         }
     }
 
+    /// The reply the speaker is writing: chat's and the worker's are open side by side.
+    fn open_slot(&mut self, speaker: Speaker) -> &mut Option<usize> {
+        match speaker {
+            Speaker::Lucia => &mut self.open_chat,
+            Speaker::Task => &mut self.open_worker,
+        }
+    }
+
     fn open_reply(&mut self, speaker: Speaker) -> usize {
-        let slot = if speaker == Speaker::Lucia && self.chat_mode() { self.open_chat } else { self.open_worker };
-        if let Some(index) = slot {
+        if let Some(index) = *self.open_slot(speaker) {
             return index;
         }
         self.entries.push(Entry::Reply { speaker, text: String::new(), thinking: String::new() });
         let index = self.entries.len() - 1;
-        if speaker == Speaker::Lucia && self.chat_mode() {
-            self.open_chat = Some(index);
-        } else {
-            self.open_worker = Some(index);
-        }
+        *self.open_slot(speaker) = Some(index);
         index
     }
 
@@ -554,11 +546,7 @@ impl App {
     }
 
     fn close_reply(&mut self, speaker: Speaker) {
-        if speaker == Speaker::Lucia && self.chat_mode() {
-            self.open_chat = None;
-        } else {
-            self.open_worker = None;
-        }
+        *self.open_slot(speaker) = None;
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -587,8 +575,8 @@ mod tests {
         }
     }
 
-    fn app(chat: Option<&str>) -> App {
-        App::new(&Hello { chat: chat.map(str::to_string), ..Hello::default() }, false)
+    fn app() -> App {
+        App::new(&Hello::default(), false)
     }
 
     fn delta(text: &str, module: Option<&str>) -> Value {
@@ -603,7 +591,7 @@ mod tests {
     /// A join request is shown with how to answer it, and its end is said (decision D132).
     #[test]
     fn join_requests_are_shown_and_their_end_said() {
-        let mut app = app(Some("fast"));
+        let mut app = app();
         app.take(&json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini",
                           "code": "123456", "text": "mini asks to join" }));
         assert!(
@@ -618,7 +606,7 @@ mod tests {
 
     #[test]
     fn chat_and_worker_stream_into_separate_entries() {
-        let mut app = app(Some("fast"));
+        let mut app = app();
         app.sent("count the files");
         app.take(&json!({ "type": "user_said", "text": "count the files" }));
         app.take(&delta("On ", Some("chat")));
@@ -656,7 +644,7 @@ mod tests {
     /// set aside for the user's message leaves no half-written bubble (decision D101).
     #[test]
     fn a_streamed_background_reply_shows_once_and_a_cancelled_one_goes() {
-        let mut app = app(Some("fast"));
+        let mut app = app();
         app.take(&delta("The backup ", Some("chat")));
         app.take(&delta("ran.", Some("chat")));
         app.take(&end(Some("chat")));
@@ -673,21 +661,28 @@ mod tests {
         assert!(matches!(app.entries.last(), Some(Entry::Reply { text, .. }) if text == "Yes?"));
     }
 
+    /// What another interface said is shown as it arrives, and a conversation joined while its
+    /// own run is under way shows that run from the first record on.
     #[test]
-    fn without_chat_the_worker_speaks_as_lucia_and_others_words_are_shown() {
-        let mut app = app(None);
-        let from_the_phone = Message::user_text("from the phone");
-        app.take(&json!({ "type": "message_end", "message": from_the_phone }));
-        app.take(&json!({ "type": "agent_start" }));
-        app.take(&delta("Hello", None));
+    fn others_words_are_shown_and_a_run_under_way_is_on_the_panel_at_once() {
+        let mut app = app();
+        app.take(&json!({ "type": "user_said", "text": "from the phone" }));
+        app.take(&delta("Hello", Some("chat")));
         assert_eq!(app.entries[0], Entry::User("from the phone".into()));
         assert!(matches!(&app.entries[1], Entry::Reply { speaker: Speaker::Lucia, text, .. } if text == "Hello"));
-        assert_eq!(app.task.as_ref().unwrap().task, "from the phone", "a task is named for what started it");
+        assert!(app.task.is_none() && !app.busy(), "chat answering somebody else is no task here");
+
+        let mut joined = App::new(&Hello { busy: true, ..Hello::default() }, false);
+        assert!(joined.task.is_some() && joined.busy());
+        joined.take(&delta("Counting", Some("worker")));
+        assert!(matches!(&joined.entries[0], Entry::Reply { speaker: Speaker::Task, text, .. } if text == "Counting"));
+        joined.take(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "counted" } }));
+        assert!(joined.task.is_none() && !joined.busy());
     }
 
     #[test]
     fn questions_wait_in_order_and_go_when_anybody_answers() {
-        let mut app = app(None);
+        let mut app = app();
         for id in ["approval-1", "approval-2"] {
             app.take(&json!({ "type": "approval_request", "id": id, "tool": "bash", "summary": "git push", "reason": "remote" }));
         }
@@ -709,7 +704,7 @@ mod tests {
     /// and only the question's own close takes it away.
     #[test]
     fn a_run_settling_leaves_a_question_another_task_asked() {
-        let mut app = app(None);
+        let mut app = app();
         app.take(&json!({ "type": "approval_request", "id": "beside-1", "tool": "bash", "summary": "git push", "reason": "remote" }));
         app.take(&json!({ "type": "agent_settled", "status": { "kind": "done", "text": "main run done" } }));
         assert_eq!(
@@ -725,7 +720,7 @@ mod tests {
     /// reviews it.
     #[test]
     fn a_report_under_review_is_awaited_and_a_beside_answer_is_shown() {
-        let mut app = app(Some("fast"));
+        let mut app = app();
         app.take(&json!({ "type": "task_started", "task": "count the files", "lane": "t-1" }));
         app.take(&json!({ "type": "agent_settled", "lane": "t-1", "review": "pending", "key": "t-1", "task": "t-1",
                          "status": { "kind": "done", "text": "counted" }, "answer": "42 files" }));

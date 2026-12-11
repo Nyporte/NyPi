@@ -1,15 +1,15 @@
 //! What an interface knows of the conversation (decision D128), worked out once from the hub's
 //! typed records for the line-based terminal (`client.rs`) and the full-screen UI (`tui/`) alike:
-//! what this interface asked and what works in the pool (an `ExchangeTracker`, decision D136), the
-//! conversation's own run, the questions and join requests waiting here, whose words a record carries (one's own are on screen already, a prompt nobody typed is
-//! announced by a note), and what a typed line asks of the hub. Each interface draws what it
-//! likes of a record; what the record means is decided here, so the two cannot drift apart.
+//! what this interface asked and what works, the conversation's own run and the pool's tasks (an
+//! `ExchangeTracker`, decisions D136, D152), the questions and join requests waiting here, whose
+//! words a record carries (one's own are on screen already), and what a typed line asks of the
+//! hub. Each interface draws what it likes of a record; what the record means is decided here, so
+//! the two cannot drift apart.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nypi_agent::AgentEvent;
-use nypi_hub::records::{HubRecord, RunEvent, said};
+use nypi_hub::records::HubRecord;
 use nypi_hub_proto::{ApprovalAsked, ExchangeTracker, FromHub, Hello, JoinAsked, LaneSummary};
 use serde_json::{Value, json};
 
@@ -29,27 +29,6 @@ pub struct Observed {
     pub took: Option<Duration>,
     /// A join request waiting here was answered or went: who asked.
     pub join_gone: Option<String>,
-}
-
-/// What the thread is doing, as a typed line is read against it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Busy {
-    Idle,
-    /// A run is under way: a command waits for it to end, plain text steers it.
-    Working,
-    /// The worker runs behind the chat module: a command waits for the task by itself in the
-    /// thread, and a message goes to chat, but `/followup` is still for after the task.
-    BehindChat,
-}
-
-impl Busy {
-    pub fn of(working: bool, chat: bool) -> Busy {
-        match (working, chat) {
-            (false, _) => Busy::Idle,
-            (true, false) => Busy::Working,
-            (true, true) => Busy::BehindChat,
-        }
-    }
 }
 
 /// How a typed line answers a question that waits.
@@ -73,11 +52,9 @@ pub enum Typed {
 /// The conversation as one interface follows it.
 #[derive(Debug)]
 pub struct Conversation {
-    chat: bool,
-    /// The conversation's own run is under way (not a task of the pool).
-    busy: bool,
+    /// When the conversation's own run began, while it is under way.
     started: Option<Instant>,
-    /// What was asked here and is not over, and the pool's tasks.
+    /// What was asked here and is not over, and what works: the own run, and the pool's tasks.
     exchanges: ExchangeTracker<()>,
     /// Questions waiting, oldest first.
     asked: VecDeque<ApprovalAsked>,
@@ -86,33 +63,26 @@ pub struct Conversation {
     mine: VecDeque<(String, String)>,
     /// Join requests waiting, oldest first (decision D93).
     joins: VecDeque<JoinAsked>,
-    /// Prompts that are nobody's words, announced by a note.
-    sourced: Vec<String>,
-    /// The last thing somebody said: the name of a task that starts without one.
-    last_said: String,
 }
 
 impl Conversation {
     /// The conversation as the greeting found it.
     pub fn new(hello: &Hello) -> Conversation {
-        let mut exchanges = ExchangeTracker::new(false);
+        let mut exchanges = ExchangeTracker::new();
         exchanges.greeted(hello);
-        let busy = hello.own_run();
         Conversation {
-            chat: hello.chat.is_some(),
-            busy,
-            started: busy.then(Instant::now),
+            started: exchanges.own_run().then(Instant::now),
             exchanges,
             asked: VecDeque::new(),
             mine: VecDeque::new(),
             joins: VecDeque::new(),
-            sourced: Vec::new(),
-            last_said: String::new(),
         }
     }
 
-    pub fn chat(&self) -> bool {
-        self.chat
+    /// The conversation's own run is under way (a task its last process left, taken up again):
+    /// it is drawn as it goes, and `/followup` is for after it.
+    pub fn own_run(&self) -> bool {
+        self.exchanges.own_run()
     }
 
     /// Something sent from here has not been answered.
@@ -133,20 +103,12 @@ impl Conversation {
     /// The prompt may be shown: what is typed next is not in the way of a reply, or of a run
     /// drawn as it goes. A task of the pool is neither, and may work for hours.
     pub fn ready(&self) -> bool {
-        !self.busy && !self.replying()
+        !self.own_run() && !self.replying()
     }
 
     /// Nothing runs and nothing is still to be said: there is nothing to stop.
     pub fn idle(&self) -> bool {
         self.ready() && !self.following() && !self.exchanges.lanes_work() && !self.exchanges.reviewing()
-    }
-
-    pub fn busy(&self) -> Busy {
-        Busy::of(self.busy, self.chat)
-    }
-
-    pub fn last_said(&self) -> &str {
-        &self.last_said
     }
 
     /// The ids of the questions waiting, oldest first.
@@ -210,29 +172,15 @@ impl Conversation {
         if record.lane.is_some() {
             return observed;
         }
-        if let Some(text) = said(record) {
-            // One's own words are on screen already; a prompt nobody typed was announced. Words
-            // of one's own sent before these and never echoed (refused, or lost) are let go
-            // with them, so one that never comes back cannot hold up every later echo.
-            let trimmed = text.trim();
-            if let Some(index) = self.sourced.iter().position(|known| known.trim() == trimmed) {
-                self.sourced.remove(index);
-            } else if let Some(index) = self.mine.iter().position(|(_, mine)| mine == trimmed) {
-                self.mine.drain(..=index);
-            } else {
-                observed.said = Some(text.clone());
-            }
-            self.last_said = text;
-        }
         match &record.body {
-            FromHub::Event(RunEvent::Agent(AgentEvent::AgentStart)) if !record.is_chat() => {
-                self.busy = true;
-                self.started.get_or_insert_with(Instant::now);
-            }
-            FromHub::TaskStarted { .. } => {
-                self.busy = true;
-                self.started = Some(Instant::now());
-            }
+            // One's own words are on screen already. Words of one's own sent before these and
+            // never echoed (refused, or lost) are let go with them, so one that never comes back
+            // cannot hold up every later echo.
+            FromHub::UserSaid { text } => match self.mine.iter().position(|(_, mine)| mine == text.trim()) {
+                Some(index) => drop(self.mine.drain(..=index)),
+                None => observed.said = Some(text.clone()),
+            },
+            FromHub::TaskStarted { .. } => self.started = Some(Instant::now()),
             // A prompt the hub refused never comes back as somebody's words.
             FromHub::Response(response) if !response.success && response.command == "prompt" => {
                 if let Some(id) = response.id.as_ref().and_then(Value::as_str) {
@@ -254,11 +202,7 @@ impl Conversation {
             FromHub::ApprovalResolved { id, approved } if self.answered(id) => observed.elsewhere = Some(*approved),
             // The questions still waiting stay: a task beside this run may have asked them, and
             // each goes by its own `approval_resolved`.
-            FromHub::AgentSettled(_) => {
-                self.busy = false;
-                observed.took = self.started.take().map(|at| at.elapsed());
-            }
-            FromHub::SourcedPrompt(sourced) => self.sourced.push(sourced.text.clone()),
+            FromHub::AgentSettled(_) => observed.took = self.started.take().map(|at| at.elapsed()),
             _ => {}
         }
         observed
@@ -276,15 +220,15 @@ impl Conversation {
         {
             let rest: Vec<&str> = words.collect();
             let line = [verb, oldest.code.as_str()].into_iter().chain(rest).collect::<Vec<_>>().join(" ");
-            return typed(&line, &self.waiting(), self.busy(), answering);
+            return typed(&line, &self.waiting(), self.own_run(), answering);
         }
-        typed(line, &self.waiting(), self.busy(), answering)
+        typed(line, &self.waiting(), self.own_run(), answering)
     }
 }
 
 /// Turn a typed line into a command. `waiting` holds the ids of unanswered approvals, oldest
-/// first.
-pub fn typed(line: &str, waiting: &[String], busy: Busy, answering: Answering) -> Typed {
+/// first; `own_run` says the conversation's own run is under way.
+pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering) -> Typed {
     let (word, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(word, rest)| (word, rest.trim()));
     let lower = line.trim().to_lowercase();
     // While a question waits, a bare yes or no is its answer and not a message; in the editor,
@@ -306,12 +250,10 @@ pub fn typed(line: &str, waiting: &[String], busy: Busy, answering: Answering) -
     match word {
         "/detach" | "/quit" | "/exit" => Typed::Leave,
         "/abort" | "/stop" => Typed::Command(json!({ "id": new_id(), "type": "abort" })),
-        // For after the run; while idle it is simply the next message.
-        "/followup" if !rest.is_empty() => match busy {
-            Busy::Working | Busy::BehindChat => {
-                Typed::Command(json!({ "id": new_id(), "type": "follow_up", "message": rest }))
-            }
-            Busy::Idle => Typed::Command(message(&new_id(), rest)),
+        // For after the conversation's own run; otherwise it is simply the next message.
+        "/followup" if !rest.is_empty() => match own_run {
+            true => Typed::Command(json!({ "id": new_id(), "type": "follow_up", "message": rest })),
+            false => Typed::Command(message(&new_id(), rest)),
         },
         "/approve" | "/yes" | "/y" | "/deny" | "/no" | "/n" => {
             let approved = matches!(word, "/approve" | "/yes" | "/y");
@@ -333,10 +275,8 @@ pub fn typed(line: &str, waiting: &[String], busy: Busy, answering: Answering) -
         }
         // A join request's answer acts at once in the hub, whatever runs (decision D93), and what
         // works is said at once too.
-        "/admit" | "/refuse" | "/task" => Typed::Command(message(&new_id(), line)),
-        _ if word.starts_with(['/', '!']) && busy == Busy::Working => {
-            Typed::Local("Commands wait until the run ends; /abort stops it, plain text steers it.".into())
-        }
+        // Anything else is said to the hub: chat answers a message whatever runs, and a command
+        // waits there for what runs to end by itself.
         _ => Typed::Command(message(&new_id(), line)),
     }
 }
@@ -349,8 +289,8 @@ mod tests {
         serde_json::from_value(line).unwrap()
     }
 
-    fn conversation(chat: bool) -> Conversation {
-        Conversation::new(&Hello { chat: chat.then(|| "fast".to_string()), ..Default::default() })
+    fn conversation() -> Conversation {
+        Conversation::new(&Hello::default())
     }
 
     fn say(conversation: &mut Conversation, id: &str, text: &str) {
@@ -367,16 +307,15 @@ mod tests {
     fn typed_lines_become_messages_answers_or_stay_local() {
         let waiting = vec!["approval-1".to_string(), "approval-2".to_string()];
         let bare = Answering::Bare;
-        assert_eq!(typed("/detach", &[], Busy::Idle, bare), Typed::Leave);
-        let Typed::Command(said) = typed("book the room for ten", &[], Busy::Working, bare) else { panic!() };
-        assert_eq!((said["type"].clone(), said["message"].clone()), (json!("prompt"), json!("book the room for ten")));
-        assert_eq!(said["streamingBehavior"], "steer", "a message to a working Lucia steers her");
-        let Typed::Command(stop) = typed("/abort", &waiting, Busy::Working, Answering::Any) else { panic!() };
+        assert_eq!(typed("/detach", &[], false, bare), Typed::Leave);
+        let Typed::Command(said) = typed("book the room for ten", &[], true, bare) else { panic!() };
+        assert_eq!(said, message(said["id"].as_str().unwrap(), "book the room for ten"), "chat's, whatever runs");
+        let Typed::Command(stop) = typed("/abort", &waiting, true, Answering::Any) else { panic!() };
         assert_eq!(stop["type"], "abort", "a command is a command even while a question waits");
 
-        let Typed::Command(yes) = typed("/approve", &waiting, Busy::Working, bare) else { panic!() };
+        let Typed::Command(yes) = typed("/approve", &waiting, true, bare) else { panic!() };
         assert_eq!((yes["id"].clone(), yes["approved"].clone()), (json!("approval-1"), json!(true)), "the oldest one");
-        let Typed::Command(no) = typed("/deny approval-2 use a branch", &waiting, Busy::Working, Answering::Any) else {
+        let Typed::Command(no) = typed("/deny approval-2 use a branch", &waiting, true, Answering::Any) else {
             panic!()
         };
         assert_eq!(
@@ -384,30 +323,36 @@ mod tests {
             (json!("approval-2"), json!(false), json!("use a branch")),
             "a named question answered from the editor"
         );
-        assert_eq!(typed("/approve", &[], Busy::Working, bare), Typed::Local("No approval is waiting.".into()));
+        assert_eq!(typed("/approve", &[], true, bare), Typed::Local("No approval is waiting.".into()));
 
         // While a question waits, a bare yes or no answers it; in the editor any words do.
-        let Typed::Command(yes) = typed("y", &waiting, Busy::Working, bare) else { panic!() };
+        let Typed::Command(yes) = typed("y", &waiting, true, bare) else { panic!() };
         assert_eq!((yes["type"].clone(), yes["approved"].clone()), (json!("approval_response"), json!(true)));
-        let Typed::Command(steer) = typed("yes please do", &waiting, Busy::Working, bare) else { panic!() };
-        assert_eq!(steer["type"], "prompt", "more than a bare yes is a message");
-        let Typed::Command(why) = typed("use a branch", &waiting, Busy::Working, Answering::Any) else { panic!() };
+        let Typed::Command(more) = typed("yes please do", &waiting, true, bare) else { panic!() };
+        assert_eq!(more["type"], "prompt", "more than a bare yes is a message");
+        let Typed::Command(why) = typed("use a branch", &waiting, true, Answering::Any) else { panic!() };
         assert_eq!((why["approved"].clone(), why["reason"].clone()), (json!(false), json!("use a branch")));
-        let Typed::Command(word) = typed("y", &[], Busy::Idle, bare) else { panic!() };
+        let Typed::Command(word) = typed("y", &[], false, bare) else { panic!() };
         assert_eq!(word["message"], "y");
 
-        let Typed::Command(after) = typed("/followup then run the tests", &[], Busy::Working, bare) else { panic!() };
+        // `/followup` is for after the conversation's own run; with none it is the next message.
+        let Typed::Command(after) = typed("/followup then run the tests", &[], true, bare) else { panic!() };
         assert_eq!(
             (after["type"].clone(), after["message"].clone()),
             (json!("follow_up"), json!("then run the tests"))
         );
-        assert!(matches!(typed("/model", &[], Busy::BehindChat, bare), Typed::Command(_)), "it waits in the thread");
-        assert!(matches!(typed("!ls", &[], Busy::Working, bare), Typed::Local(_)), "not steered into the model");
+        let Typed::Command(next) = typed("/followup then run the tests", &[], false, bare) else { panic!() };
+        assert_eq!((next["type"].clone(), next["message"].clone()), (json!("prompt"), json!("then run the tests")));
+        // A command is the hub's to take, whatever runs: it waits there by itself.
+        for line in ["/model", "!ls"] {
+            let Typed::Command(command) = typed(line, &[], true, bare) else { panic!("{line}") };
+            assert_eq!((command["type"].clone(), command["message"].clone()), (json!("prompt"), json!(line)));
+        }
         // A join answer is the hub's at once, whatever runs.
-        let Typed::Command(admit) = typed("/admit 123456", &[], Busy::Working, bare) else { panic!() };
+        let Typed::Command(admit) = typed("/admit 123456", &[], true, bare) else { panic!() };
         assert_eq!(admit["message"], "/admit 123456");
         assert!(
-            matches!(typed("/refuse 123456", &waiting, Busy::Working, Answering::Any), Typed::Command(c) if c["type"] == "prompt")
+            matches!(typed("/refuse 123456", &waiting, true, Answering::Any), Typed::Command(c) if c["type"] == "prompt")
         );
     }
 
@@ -415,7 +360,7 @@ mod tests {
     /// answered elsewhere is said to be.
     #[test]
     fn the_conversation_follows_its_records_once() {
-        let mut conversation = conversation(true);
+        let mut conversation = conversation();
         say(&mut conversation, "c-1", "count the files");
         assert!(conversation.replying());
         taken(&mut conversation, "c-1", "a");
@@ -459,17 +404,31 @@ mod tests {
 
         // A task of the pool moves nothing of the conversation's own run.
         conversation.observe(&record(json!({ "type": "agent_start", "module": "worker", "lane": "t-9" })));
-        assert_eq!(conversation.busy(), Busy::Idle);
-        conversation.observe(&record(json!({ "type": "sourced_prompt", "origin": "timer", "text": "check" })));
-        let echoed = record(json!({ "type": "message_end", "message": nypi_ai::Message::user_text("check") }));
-        assert_eq!(conversation.observe(&echoed).said, None, "announced, not shown again");
+        assert!(!conversation.own_run());
+    }
+
+    /// The conversation's own run (a task its last process left, taken up again) is known from
+    /// its start to its end: the prompt waits for it, `/followup` is for after it, and how long it
+    /// took is told with its end.
+    #[test]
+    fn the_conversations_own_run_holds_the_prompt_until_it_ends() {
+        let mut conversation = conversation();
+        assert!(conversation.ready() && conversation.idle());
+        conversation.observe(&record(json!({ "type": "task_started", "task": "count the files" })));
+        assert!(conversation.own_run() && !conversation.ready() && !conversation.idle());
+        let Typed::Command(after) = conversation.typed("/followup then the folders", Answering::Bare) else { panic!() };
+        assert_eq!(after["type"], "follow_up");
+        let ended = conversation.observe(&record(json!({ "type": "agent_settled", "task": "t-0" })));
+        assert!(ended.took.is_some() && !conversation.own_run() && conversation.idle());
+        let Typed::Command(next) = conversation.typed("/followup then the folders", Answering::Bare) else { panic!() };
+        assert_eq!(next["type"], "prompt");
     }
 
     /// Words the hub trimmed still match their echo, and one that never comes back (refused, or
     /// lost) holds up no later echo (decision D132).
     #[test]
     fn an_echo_that_never_comes_back_stalls_nothing() {
-        let mut conversation = conversation(false);
+        let mut conversation = conversation();
         say(&mut conversation, "c-0", "  padded words \n");
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "padded words" }))).said, None);
 
@@ -497,15 +456,16 @@ mod tests {
     /// A first reply whose lookup follows keeps chat answering; the lookup's reply ends it.
     #[test]
     fn chat_is_still_replying_while_its_lookup_runs() {
-        let mut conversation = conversation(true);
+        let mut conversation = conversation();
         say(&mut conversation, "c-1", "is anything running?");
-        // A hub of before decision D136 names no trace: what comes is taken in order.
-        conversation.observe(&record(json!({ "type": "response", "id": "c-1", "command": "prompt", "success": true,
-                                             "data": { "disposition": "started" } })));
-        let first = json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "lookup": true });
+        taken(&mut conversation, "c-1", "a");
+        let first = json!({ "type": "chat_settled", "reply": "Let me look.", "working": true, "lookup": true,
+                            "trace_id": "a" });
         conversation.observe(&record(first));
         assert!(conversation.replying() && !conversation.idle());
-        conversation.observe(&record(json!({ "type": "chat_settled", "reply": "Nothing.", "working": false })));
+        conversation.observe(&record(
+            json!({ "type": "chat_settled", "reply": "Nothing.", "working": false, "trace_id": "a" }),
+        ));
         assert!(!conversation.replying() && conversation.idle());
 
         // A prompt the hub refused leaves chat with nothing to answer.
@@ -520,7 +480,7 @@ mod tests {
     /// A join request waits here until it is answered, wherever that happens.
     #[test]
     fn join_requests_wait_until_resolved() {
-        let mut conversation = conversation(true);
+        let mut conversation = conversation();
         let asked = json!({ "type": "join_request", "id": "j-1", "kind": "machine", "name": "mini", "code": "123456" });
         conversation.observe(&record(asked.clone()));
         conversation.observe(&record(asked));
@@ -541,14 +501,14 @@ mod tests {
     }
 
     /// What others started neither withholds the prompt nor ends what was asked here, yet there is
-    /// something to stop; and a conversation joined while the worker alone runs knows that run.
+    /// something to stop; and a conversation joined while its own run is under way knows that run.
     #[test]
     fn what_others_started_is_seen_and_kept_apart() {
         let lanes = vec![LaneSummary { id: "t-0".into(), task: "nightly".into(), trace_id: Some("s".into()) }];
-        let hello = Hello { chat: Some("fast".into()), busy: true, lanes, ..Default::default() };
+        let hello = Hello { busy: true, lanes, ..Default::default() };
         let mut conversation = Conversation::new(&hello);
         assert!(conversation.ready() && !conversation.idle());
-        assert_eq!(conversation.busy(), Busy::Idle, "a message goes to chat, and /followup is one");
+        assert!(!conversation.own_run(), "a task of the pool works: a message goes to chat, and /followup is one");
         say(&mut conversation, "c-1", "hello");
         taken(&mut conversation, "c-1", "a");
         let ended = json!({ "type": "agent_settled", "lane": "t-0", "task": "t-0", "trace_id": "s" });
@@ -558,7 +518,7 @@ mod tests {
             .observe(&record(json!({ "type": "chat_settled", "reply": "Hi.", "working": false, "trace_id": "a" })));
         assert!(conversation.idle());
 
-        let alone = Conversation::new(&Hello { busy: true, ..Default::default() });
-        assert_eq!((alone.busy(), alone.ready()), (Busy::Working, false));
+        let joined = Conversation::new(&Hello { busy: true, ..Default::default() });
+        assert_eq!((joined.own_run(), joined.ready()), (true, false));
     }
 }

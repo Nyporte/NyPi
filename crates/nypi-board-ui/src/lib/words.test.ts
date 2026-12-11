@@ -28,7 +28,6 @@ import {
   everyWords,
   sameAs,
   stepWords,
-  stuckWords,
   triggerWords,
   waitsOn,
 } from "./words";
@@ -126,12 +125,6 @@ describe("the words for the wire's tags", () => {
     expect(APPLIES_FROM.turn).toBe("下一轮对话起生效");
     expect(APPLIES_FROM.takeover).toBe("内置循环下次接手时生效");
     expect(new Set(golden.AppliesFrom.map((from) => APPLIES_FROM[from])).size).toBe(golden.AppliesFrom.length);
-  });
-
-  it("says why a stuck task is stuck when its note is empty", () => {
-    expect(stuckWords("interrupted")).toBe("运行它的进程在任务完成前就结束了。");
-    expect(stuckWords("stalled")).toBe("任务已有一段时间没有进展。");
-    for (const state of golden.TaskStanding) expect(stuckWords(state)).toMatch(/\S/);
   });
 });
 

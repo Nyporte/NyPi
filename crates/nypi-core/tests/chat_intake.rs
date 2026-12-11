@@ -126,12 +126,11 @@ fn chat_with(
     principal: &FauxProvider,
 ) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(model.stream_fn()),
         principal_stream_fn: Some(principal.stream_fn()),
         reads: None,
     };
-    chat::start(runtime, options).unwrap()
+    chat::start(runtime, options)
 }
 
 /// A Principal that starts a task for the owner's signal, and on a review has chat tell the

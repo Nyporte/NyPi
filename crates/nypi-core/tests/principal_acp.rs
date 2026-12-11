@@ -364,12 +364,11 @@ impl Planes {
         with(&runtime);
         let inspector = runtime.inspector();
         let options = ChatOptions {
-            model: Some("faux/faux-1".into()),
             stream_fn: Some(FauxProvider::answering(|_| Some(FauxResponse::text("Told."))).stream_fn()),
             principal_stream_fn: Some(native.stream_fn()),
             reads: None,
         };
-        let (chat, events) = chat::start(runtime, options).unwrap();
+        let (chat, events) = chat::start(runtime, options);
         Planes { home, _work: work, chat, inspector, _events: events }
     }
 

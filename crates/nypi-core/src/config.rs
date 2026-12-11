@@ -102,7 +102,7 @@ pub struct Settings {
     pub notify: NotifySettings,
     /// External programs exposed as tools, keyed by tool name.
     pub command_tools: std::collections::BTreeMap<String, crate::tools::command::CommandToolConfig>,
-    /// A fast chat module in front of the worker agent.
+    /// The chat module, which every conversation has in front (decisions D84, D152).
     pub chat: ChatSettings,
     /// The executive of the conversation (decision D84): its model and how many activations wait.
     pub principal: PrincipalSettings,
@@ -298,7 +298,8 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatSettings {
-    /// Model of the chat module as `provider/id`. Unset: one agent does everything.
+    /// Model of the chat module as `provider/id`, for a fast one of its own. Unset: chat runs on
+    /// the model the work runs on (decision D152).
     pub model: Option<String>,
     pub thinking: String,
     /// Chat messages kept; older ones are dropped at a user-turn boundary.

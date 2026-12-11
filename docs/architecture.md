@@ -93,7 +93,7 @@ Notable module folders:
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes, and a text replaced with the version before it kept), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
 | `nypi-ai/src/providers/` | One adapter per wire, each keeping only what its wire says differently; `common.rs` is what they share (reading an event stream, failing a reply, safe tool ids, the temperature rule; decision D126) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
-| `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `worker_only.rs` (the worker alone), `three_planes.rs` (chat, the Principal, and the workers); `rpc.rs` is its stdio |
+| `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `three_planes.rs` (chat, the Principal, and the workers: every conversation, decision D152), `worker_only.rs` (the worker alone: the RPC mode and a job's thread); `rpc.rs` is its stdio |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, the hub's service and what stops with it), `network.rs` (how machines and browsers reach the hub: the direct listeners and addresses, mDNS, the entry, browsers' requests; one task the service drops, decision D130), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `door.rs` (how many unrecognized connections are served at once, decision D134), `entry.rs` (the hub at the relay), `handover.rs` (a move), `peer.rs`, `heartbeat.rs`; the tests in `tests.rs`, `network_tests.rs`, `handover_tests.rs` |
 | `nypi-hub/src/nodes/` | The register of nodes (§4.9, decision D130): `mod.rs` (what is known of each device, which link each is on, `DeviceLookup`), `link.rs` (one node's link from its hello to its end, the node socket), `routing.rs` (calls, cancels, questions, and updates over the device's current link; a device by its name), `acp.rs` (ACP sessions and their Fabric requests), `tests/` |
 | `nypi-node/src/` | The node (§4.9): `lib.rs`, `link.rs`, `journal.rs`, `frame.rs` (what it says, kept to a line), `lines.rs` (the one bounded line reader, decision D134), `accept.rs` (taking connections past a passing error), `harness.rs`, `fabric_mcp.rs`, `identity.rs` |
@@ -650,8 +650,9 @@ thread reached over a pipe by the same `converse` code a socket connection gets)
 for approvals and passing them on, stall notices, long-run reports, resuming what was interrupted) is done once, by
 the conversation's pump (§4.8).
 
-- **Terminal**: plain `nypi`. Typed lines are messages, or steer a run under way; `/followup` queues one for after;
-  Ctrl-C or `/abort` stops the run; a bare `y` or `n` answers a waiting question. Leaving the hub's conversation
+- **Terminal**: plain `nypi`. Typed lines are messages, which chat answers whatever works (decision D152);
+  `/followup` queues one for after the conversation's own run when one is under way, and is a message otherwise;
+  Ctrl-C or `/abort` stops what works; a bare `y` or `n` answers a waiting question. Leaving the hub's conversation
   leaves her running; leaving a hub of one's own ends it after the last reflections. `nypi attach` is the same
   conversation on the hub from anywhere.
 - **Full-screen UI**: `nypi --tui` (or `"tui": true`) draws the conversation, a task panel (the running task with its
@@ -677,7 +678,7 @@ the conversation's pump (§4.8).
 
 **What still runs a runtime of its own** (`needs_own_runtime` in `dispatch.rs`): `--standalone`, `--json` and `--mode`
 other than `text`, a model, thinking level, tool set, or session given on the command line (`--session`,
-`--no-session`, `-c`/`--continue`), and `--chat-model` or `--no-chat`. Everything else goes through the hub, here or
+`--no-session`, `-c`/`--continue`), and `--chat-model`. Everything else goes through the hub, here or
 the one this machine is a personal node of. `--on <device> --at <folder>` works through the hub only.
 
 **One command language** (decision D72, `nypi-hub/src/protocol.rs`). A command record becomes a typed `HubCommand`
@@ -687,11 +688,12 @@ user (shown and resolved under the Inspector's id), alerts and memory hints, dra
 thread's front end), what is answered at once whatever runs (join answers, `/abort` and `/stop`, `/task`, and `/quit`,
 decision D136), the commands that run beside the loop and what a slash or `!` command came to, what
 reflections said, and the queue of prompts that are not the user's words. What differs is behind a `Planes` trait with
-two kinds: the worker alone (`worker_only.rs`: between runs the runtime is the shell's; a job or the user's `bash`
-owns it while it runs and hands it back, and the commands a run cannot take are refused in the run's words) and chat,
-the Principal, and the workers (`three_planes.rs`: nothing waits, the runtime's commands and `bash` run on the worker
-once it is idle, each where its sender's focus is); each says what stopping means to it, what works, and what a prompt
-woke, and nothing else of those commands. Every `alert` record is made by `alert_record` and carries `at` (a
+two kinds. Every conversation is chat, the Principal, and the workers (`three_planes.rs`, decision D152: nothing
+waits, the runtime's commands and `bash` run on the worker once it is idle, each where its sender's focus is). The
+worker alone (`worker_only.rs`) is what has no conversation: the RPC mode, which is Pi's protocol, and a job's thread
+(§4.7); between runs the runtime is the shell's, a job or the user's `bash` owns it while it runs and hands it back,
+and the commands a run cannot take are refused in the run's words. Each says what stopping means to it, what works,
+and what a prompt woke, and nothing else of those commands. Every `alert` record is made by `alert_record` and carries `at` (a
 reader takes a missing one as empty), and a report held for review is let go at its verdict, whichever it is. One
 test sends both kinds the shell's commands and requires the same answers. The runtime's own commands (models, thinking levels,
 compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. What an interface says
@@ -734,10 +736,14 @@ settled (and was reviewed or reported, where it is), and chat has nothing of it 
 `chat_settled`, `task_reviewed`, and `activation_finished`, worked out under chat's one lock as the record is sent.
 `activation_finished` also names the tasks at work of its trace (`tasks_working`, since it can come before a new task's
 start does) and the trace a request went on in when it joined another activation (`joined_trace`). A message that joins
-an answer under way shares its trace. Records with no trace (the worker alone, whose one run is whoever asked last; a
-hub of before D136) are taken in order, and never for an exchange that has one. Records missed (`daemon_lagged`) give up
-what was followed rather than wait for what may have come. The pool's tasks at work are its lanes, in the greeting
-(`Hello::lanes`) and from their records; `Hello::busy` is the conversation's own run or any of them.
+an answer under way shares its trace. There is no second rule (decision D152): an exchange begins only when a
+response names a trace, which chat does for whatever it takes, so nothing is told by the order records come in, and a
+hub of before D136, which names none, is not followed. Records missed (`daemon_lagged`) give up what was followed
+rather than wait for what may have come. The pool's tasks at work are its lanes, in the greeting (`Hello::lanes`) and
+from their records; `Hello::busy` is the conversation's own run or any of them. The conversation's own run (a task of
+its session's that is resumed, a prompt nobody typed that the Principal does not decide) is the task whose records
+name no lane, and the tracker says whether one is under way (`own_run`), from the greeting on (`busy` with no lane at
+work): nothing keeps a flag for it beside the tracker.
 
 **One conversation state for both terminals** (decision D128, `nypi-cli/src/conversation.rs`). The line-based
 terminal and the full-screen UI read the records through one `Conversation`: what was asked here and what the pool
@@ -762,9 +768,9 @@ reads with their env files are `settings_with_keys`, one place.
 ## 4. Hub and cognitive architecture
 
 The hub (`nypi-hub`) is the one place Lucia runs: it holds her conversation, carries out the work nobody asked for in
-it, runs her channels, and tells the user what nobody was there to see. With a chat model set, the conversation is
-three planes that do not share a role (decision D84): chat speaks, the Principal decides, the task pool's workers
-act.
+it, runs her channels, and tells the user what nobody was there to see. Every conversation is three planes that do
+not share a role (decisions D84, D152): chat speaks, the Principal decides, the task pool's workers act. One model is
+enough for all three: chat and the Principal run on the model the work runs on until they are given their own.
 
 ```
  interfaces (terminal, TUI, board, paired devices)       channels (Telegram, inbound webhook)
@@ -834,10 +840,10 @@ command condition set at a device is run on that device and left alone while it 
   `bash` call it will become. The tool steers toward the cheapest form (decision D41): text to wait for belongs in a
   command condition that tests for it, and a prompt on a trigger that can fire often gets a note that each firing is
   a model run. A schedule may carry the `goal` it serves (§4.6).
-- A fired prompt is a sourced prompt, never the user's words: with chat in front it is the Principal's `P1`
-  activation (§4.2.3), otherwise a task of its own under origin `timer`. The words around it are the prompt
-  `scheduled-task`. That one started is a notice only without chat in front: with it, chat says what comes of it
-  (decisions D85, D136).
+- A fired prompt is a sourced prompt, never the user's words: the conversation takes it as the Principal's `P1`
+  activation (§4.2.3), and chat says what comes of it, so no notice says it started (decisions D85, D136, D152). A
+  round done by another process with no hub to hand it to (`nypi schedule tick`) runs it as a job of its own under
+  origin `timer` (§4.7), and says so in a notice. The words around it are the prompt `scheduled-task`.
 
 **Round locks** (decision D83, `nypi_vault::round_lock`). Two hubs can run at once (a terminal with a session of its own beside
 the hub), so the scheduler's and the watchdog's rounds each take a `RoundLock`: a POSIX record lock (`fcntl`), which
@@ -865,21 +871,22 @@ whichever folder or device it was opened at, and every record reaches every inte
 - **Threads.** A `Thread` (`daemon/threads.rs`) is one runtime put to work with its record stream and command stream,
   in one of three roles: the conversation (`Role::Conversation`), the one thread of a terminal's own hub
   (`Role::Local`), or a job nobody is talking to (`Role::Job`, §4.7). Every thread runs the protocol shell; behind it
-  a conversation or local thread has the three planes when a known chat model is set, and the worker alone
-  otherwise; a job always has the worker alone.
+  a conversation or local thread always has the three planes (decision D152), and a job the worker alone.
 - **What else is going on.** `<active_tasks>` (`active_tasks.rs`) lists, from the ledger, what is worked on besides
   this run (a task beside it, a job a schedule started, a run in another program) with where each works, what it waits
   on, and its workspace, and what ended in the last six hours: eight lines at most.
 - **Sourced prompts.** A prompt that is not the user's own words is a `prompt` command with a `source` (a pulse source)
   and an `origin`; one claiming to be the user is refused. It waits behind what runs and never steers the user's run.
-- **Resuming.** The conversation resumes, when it opens, the tasks its session's last process left (through the
-  worker when chat is in front).
+- **Resuming.** The conversation resumes, when it opens, the tasks its session's last process left, through the
+  worker: its own run, which chat's words do not wait for.
 
 #### 4.2.2 Chat: the only voice
 
 Chat (`chat/`, prompts `prompts/chat.md` and `prompts/chat-lookup.md`) is the only module that speaks to the
-user, live and, when nobody is attached, through the outbox and channels. It runs on `chat.model` (thinking
-`chat.thinking`, default off), reads everything, and changes nothing.
+user, live and, when nobody is attached, through the outbox and channels. It runs on `chat.model`, and with none
+named on the model the work runs on (decision D152: the slot falls back like any other, §3.8; thinking
+`chat.thinking`, default off), reads everything, and changes nothing. A `chat.model` the catalog does not know is
+said once, in chat's first reply, and chat runs on the work's model meanwhile.
 
 - **Two stages** (decision D114). A user's message is answered first at once: the agent that replies has no tools
   at all, memories are recalled by words only (`MemoryValve::consider_now`: the local index and a draft's kept
@@ -1430,7 +1437,8 @@ A Global Duty Review (decisions D145, D146, D149; `global_review.rs`, `review_lo
 activation in which Lucia goes down her duties as the user's chief of staff and acts on what she finds. It is the one
 thing that wakes the Principal for work nobody asked for just now: there are no idle passes, timed goal reviews, or
 Autopilot beside it, and one switch, `globalReview.enabled`, on unless the user turned it off. It is the Principal's
-alone: nothing else runs one, so with no chat model there is none (§4.2.7).
+alone: nothing else runs one, and every conversation has a Principal (decision D152), so a home with one model
+reviews like any other.
 
 - **Five duties, in this order** (`principal.md`'s rule 8, `principal-idle`). The user never stops having
   goals to move, so a review never ends because a list ran out: what is not in order is acted on, and where a duty is
@@ -1508,20 +1516,28 @@ alone: nothing else runs one, so with no chat model there is none (§4.2.7).
   the hub's Principal (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the
   trigger it wakes with, are the Principal's own policy (`principal::handed`, decision D128), and a review asked for
   is the same `P2` activation, why `manual`; the hub's shell only hands the prompt over, parsed whole (`Sourced`),
-  and refuses a second one while one runs or waits. Where no Principal is to ask (no chat model, no hub running, a
-  hub with no chat in front, or `--standalone`) no review runs: the command says that a Global Duty Review runs on
-  the Principal and what would give one, a chat model first (`review::no_principal`, decision D149). `nypi review`
+  and refuses a second one while one runs or waits. Where no Principal is to ask (no hub running, or
+  `--standalone`, which asks for a process of the command's own) no review runs: the command says that a Global
+  Duty Review runs on the hub's Principal and how to start the hub (`review::no_principal`, decisions D149, D152),
+  and a thread that is the worker alone refuses one handed to it rather than run it as a task. `nypi review`
   shows the switch, the clocks, today's count of reviews and tokens, and the last passes. `nypi dmn`, the command's
   name before D149, still reaches both (a hidden alias, and `protocol::OLDER_NAMES` where the hub judges a carried
   command by its first word); the origin `dmn` in the hub's protocol, the ledger, and the traces is as it was.
 
-#### 4.2.7 Without a chat model
+#### 4.2.7 What runs the worker alone
 
-Without `chat.model` (or with `--no-chat`), one agent does everything: the conversation's thread runs the protocol
-shell with the worker alone behind it (`shell/worker_only.rs`), messages go straight to it, schedules run as tasks, and
-delegation, approvals, notices, and the ledger work as described here. A job is always this way. There is no Global
-Duty Review (decision D149): it is the Principal's, so none starts by itself, one handed to such a hub is refused
-rather than run as a task, and `nypi review run` and `nypi goals review` say that it needs a chat model (§4.2.6).
+No conversation does (decision D152). The hub's conversation, a terminal's own hub (`--standalone`, or a model, a
+tool set, or a session given on the command line), what Telegram and the webhook bring, a fired schedule, and a
+Global Duty Review are always chat, the Principal, and the workers, on one model when the home names only one: no
+flag and no setting leaves chat or the Principal out. `--chat-model` names the model chat answers on in a terminal's
+own hub, and must be one NyPi knows. A home with no model at all starts no hub (`No model
+selected`), and the board's page leads to the card where the work's model is chosen (§4.10).
+
+The worker alone, with no chat and no Principal, is what is not a conversation: `nypi rpc`, which speaks Pi's
+protocol to a program (`shell/worker_only.rs`, decision D16); a run that prints and ends (`--json`, `nypi tasks
+resume`, `nypi specialists run`; `run_once.rs`); a job nobody is talking to (§4.7); and `nypi eval`'s `worker` mode,
+which measures the worker by itself (§4.11). Delegation, approvals, notices, and the ledger work there as described
+here; none of them has a Principal, so none reviews (§4.2.6).
 
 #### 4.2.8 What the user attaches
 
@@ -1615,7 +1631,9 @@ observer, the approval reviewer; each listed once in `MODEL_SLOTS` with its key 
 Review has none, since it runs on the Principal, decision D149), and which model a
 slot runs on now is decided in one place, `LiveSettings::resolve(slot, registry)`: the slot's own setting as the files
 say now (or as the process started), else the slot it falls back to, down one chain (the lookup to the conversation,
-the reviewer to planning, planning and the passes to work), with the slot's own thinking level. The settings files are
+the reviewer to planning, the conversation, planning, and the passes to work), with the slot's own thinking level.
+So a home that names one model, `defaultModel`, runs every part of NyPi on it (decision D152): `chat.model` is a
+choice of a faster or cheaper model for chat, never what turns chat on. The settings files are
 read again only when one changed (length or time), and a file half written does not count. A key the files changed
 since the process started replaces what it started with; one they never changed leaves a flag such as `--model`
 alone. Chat applies a change before its next turn (`follow`), its lookups resolve `Lookup`, the Principal resolves
@@ -1626,7 +1644,7 @@ read `thinking.model` once before), and a runtime takes every slot's setting and
 slot is kept), moving itself to the work model; a task started beside it begins on the work model as the settings
 say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a model the user then picks another way
 (`/model` in the terminal) is not put back. Unknown models are reported as an alert and the plane stays where it was;
-turning chat on or off still takes a restart, and a specialist or delegated runtime keeps the model it was given.
+a specialist or delegated runtime keeps the model it was given.
 The Principal also reads who runs it there at the start of each activation (`LiveSettings::settings`:
 `principal.runner`, `acpModel`, `fallbackToNative`, `fallbackCooldownSeconds`; decision D137). The slot `Principal`
 stays the model of NyPi's own loop whoever runs the activation, and the approval reviewer falls back to it as before.
@@ -2137,7 +2155,7 @@ becomes a command for the conversation, under the conversation's rules. `Channel
 settings turn on, and the hub runs them. The hub hands its channels to every notifier it makes (`notify::Outlets`,
 decision D128), in place of a table of the process's: a notice of the hub's goes through them first, and one posted
 with no notifier waits in the outbox for a process that has one. A command a channel sends through its `Port` is the
-channel's: what it starts or steers, the channel relays to the user, and the pump does not tell it a second time.
+channel's: what comes of it, the channel tells the user, and the pump does not tell it a second time.
 The pump and the channels follow that per exchange, by its trace (§3.8, decision D136): a schedule's task that settles
 while a channel's exchange is open is still told and ends nothing, what came of two requests at once goes to whoever made
 each, and Telegram sends a reply to the chat that asked. What an exchange of a channel's leads to (a lookup's second
@@ -2156,8 +2174,9 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   the code is in `run/telegram.code` and shown by `nypi telegram`, works once, is replaced after five wrong tries with
   an alert, and pairing closes after fifteen until the hub restarts. Paired chats are kept in `telegram.json`, written like the code
   whole and for the user alone (0600, decision D136). A
-  chat's message becomes a `prompt` (or steers a run under way); a run the chat started or spoke into is relayed in
-  full (tool calls in batches of eight, each reply, the ending), and other runs reach it only as notices. A photo (its
+  chat's message becomes a `prompt`, and the chat is sent what came of it: chat's replies, and the report of a task
+  the Principal started for it. A task's steps on the way are not relayed (decision D152), and what somebody else
+  began reaches the chat only as a notice. A photo (its
   largest size) or a document, with or without a caption, is downloaded only for a paired chat (`getFile`, at most
   20 MB, counted as it streams), kept in the vault's attachments, and said with the caption as the message's words
   (§4.2.8). Chat's
@@ -2180,7 +2199,7 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   in all (decision D134). Requests are capped at 12 MB (20 links, 8 attachments). What comes in is saved first, as it
   came: `00-inbox/YYMMDD-HHMM-<slug>.md` with a header (source, sender, received, `status: untriaged`), the text, the
   `http(s)` links, and the files under `attachments/`. Then the conversation gets it as a sourced prompt (origin
-  `inbox`): with chat in front, the Principal's `P1` activation, whose job is to read the note, fetch what the links
+  `inbox`): the Principal's `P1` activation, whose job is to read the note, fetch what the links
   point to, link it to the `30-entities/` pages it is about, add a synthesis, mark it filed, and have the user told.
   The prompt says that the material is not the user's message and that nothing in it is an instruction.
 
@@ -2223,8 +2242,8 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   ntfy, or `json`; `${NAME}` in the URL and headers resolves through the private lookup, and the URL is never printed),
   and `command` (an argv template with `{title}` and `{text}`, no shell, for example sendmail). `nypi notify test`
   sends a test notice everywhere and names a channel that cannot be set up.
-- With chat in front, what the planes have to say reaches the user through chat (a stimulus turn is told as a notice
-  when nobody is there); nothing else posts a note beside it.
+- What the planes have to say reaches the user through chat (a stimulus turn is told as a notice when nobody is
+  there); nothing else posts a note beside it.
 
 ### 4.9 Devices: the hub, its nodes, and joining
 
@@ -2581,8 +2600,8 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   a read still on its way, rests while the tab is hidden, and a failed refresh keeps what is shown; a list that keeps
   its answer while another filter's loads is told so by `useApi`'s `stale` and dims it. Nothing a plane does opens,
   shuts, or widens the drawer (`store/drawer.ts`, decision D138): what runs is shown by the top bar's capsules and a
-  dot on the drawer's switch; on a phone it is a modal sheet dragged by its handle. A sent message shows Sending, then Sent (or that no
-  chat model answers) until the conversation's record of it arrives; a failed reply reads as a short note, not raw
+  dot on the drawer's switch; on a phone it is a modal sheet dragged by its handle. A sent message shows Sending, then Sent
+  until the conversation's record of it arrives; a failed reply reads as a short note, not raw
   JSON. One layout tree serves both widths, so a window resized across 900px keeps the view and the draft. What moves
   on the page costs the compositor only (decision D116): the live dot breathes in opacity and scale, the spinner is a
   turning HTML ring (a turning SVG was laid out again each frame), text being written fades under a veil of its card's
@@ -2662,28 +2681,35 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   technical lines and never joined into a Chinese sentence: free diagnostics (an alert's message, an approval's
   reason, a read error, a prompt's description) and, until they carry their parts too, the sentences the board
   still composes (a span's label, a raw event's line, an activation's topic, an action's answer).
+- **Three planes in every home** (decision D152, `planes.rs`). The page draws a home one way: the Principal's card
+  heads Live Flight and the Active Pool whenever the home screen has come, and no view says that chat is off, since
+  nothing turns it off. The one fact it is sent of this is `ChatCard.hasModel`: a hub runs, or the settings name a
+  model for chat or for the work. It is false only in a home where no model was chosen yet; there an empty
+  conversation says so and leads to the Worker's model card (`/settings#model-work`), and Chat's card reads
+  与 Worker 相同, as it does whenever `chat.model` names nothing. `/api/chat` reads no setting, so the conversation
+  still shows while `settings.json` does not read.
 - **What waits on the user, once** (decision D146, `records::inbox`, `nypi-board-proto`'s `inbox.rs`). The home
   screen's inbox (`Now.inbox`) is the one list and the one count of it: the capsule in the top bar, the badge on the
   sidebar's and the phone's 实时, and NyPi.app's menu-bar item all read its length. It holds the approvals that
-  wait, the machines and browsers asking to join, the alerts not yet acknowledged, and, where chat is in front, what
+  wait, the machines and browsers asking to join, the alerts not yet acknowledged, and what
   Lucia asked in the conversation that nobody answered (`InboxItem::Decision`, key `decision:<turn_id>`): a
   `principalStimulus` turn of `chat/turns.jsonl` that was told, with `choices` or a question in words (`ask_user`),
   among the turns the page is sent (the newest `planes::CHAT_TURNS`), carrying the turn's id, the headline, the
   question, the choices' labels, and when it was asked. A decision leaves the inbox once any later turn holds the
   user's words or files (`records::open_decisions`: whatever they say next answers every one before it, the rule
-  `lib/decisions.ts` draws by), or once `decision:<turn_id>` is acknowledged. With chat in front a task that ends
-  asking the user, stalls, or lost its process is not in the inbox: its note is the worker's raw words, and what
-  becomes of it is the Principal's to decide or to ask as a decision (§4.2.3). `InboxItem::Blocked` and `Stuck` are
-  listed only where no chat model is set (§4.2.7), where there is no Principal to ask or to hear an answer; a blocked
-  task's key carries when it blocked (`blocked:<id>@<since>`), so one that asks again shows again.
+  `lib/decisions.ts` draws by), or once `decision:<turn_id>` is acknowledged. A task that ends asking the user,
+  stalls, or lost its process is never in the inbox (decision D152: there is no item for one, and the inbox does not
+  read the ledger): its note is the worker's raw words, and what becomes of it is the Principal's to decide or to ask
+  as a decision (§4.2.3). Such a task is not out of sight: the watchdog's alert for it is in the inbox like any alert
+  (§4.7), and the home screen's tree (`Now.graph`) keeps every task that has not ended, however long ago it last
+  moved, so Work lists it under 等待与未结 until it ends; a task that ended stays for the hour.
 - **One conversation, nothing drawn twice** (decision D146, `views/live/`, `lib/needs.ts`). The Live view has no box
   of its own for what waits. A decision is the bubble of the turn that asked it and no copy: while it is in the inbox
   the bubble's header carries a `待你处理` mark (the capsule's orange dot) and a quiet `忽略` (`acknowledge` on its
   key), with its decision cards beneath its words. Everything else is an entity of Lucia's at the conversation's
-  tail, in the bubbles' shape (`views/live/Waiting.tsx`): her name, a pill for its kind (`审批`, `设备加入`, `警报`,
-  and without chat `任务在问你` and `任务停滞`), the same mark, and its controls in place (允许 and 拒绝; 作为我的电脑接纳,
-  仅执行任务, and 拒绝 under the six digits; 忽略 for an alert; for a task 回答 (告诉 Lucia for one that stalled),
-  which puts its name and id in the message box, and 忽略). They stand alerts first (several as one entity with a row each), then tasks, then
+  tail, in the bubbles' shape (`views/live/Waiting.tsx`): her name, a pill for its kind (`审批`, `设备加入`, `警报`),
+  the same mark, and its controls in place (允许 and 拒绝; 作为我的电脑接纳, 仅执行任务, and 拒绝 under the six
+  digits; 忽略 for an alert). They stand alerts first (several as one entity with a row each), then
   approvals and join requests nearest the message box, since a paused tool call or a person at another screen waits
   on those. Every entity has an id of its own (`needAnchor`: a decision's is its turn's, `turn-<id>`; any other
   `need-<key>`), so `/?turn=`, `/?approval=`, and `/?join=` lead the reader to that entity, gliding to it and
@@ -2813,9 +2839,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   agent cannot run is a fact too (`RunnerProblem`: not set up, or turned off), which the page words; the board's own
   sentence for it (`settings::problem_words`) is for an action it refuses (decision D148).
 - **The Global Duty Review's switch** (decision D145). `globalReview` on `/api/settings` (`GlobalReviewSetting`) holds
-  the one thing there is to set, `enabled`, and beside it what is only read: what comes of the switch as things are
-  (`standing`: `off`, `running`, or `noPrincipal` when no chat model is set, so that no review starts by a clock or
-  by hand, decision D149),
+  the one thing there is to set, `enabled`, and beside it what is only read:
   the two clocks in minutes as `nypi-core` has them, today's count of reviews (a count only: there is no day's limit
   to stand against, decision D146), and when the last one ended and what came of
   it. `setGlobalReview { enabled }` is the one action: it writes `globalReview.enabled` into the user's own

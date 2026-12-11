@@ -52,13 +52,12 @@ struct InboxEntry {
     enum Need {
         case approval(id: String, tool: String, summary: String, reason: String, task: String?)
         case join(id: String, code: String, name: String, asker: String, from: String)
-        case blocked(task: String, goal: String, question: String)
         /// Something Lucia asked in the conversation that nobody answered yet (decision D146),
         /// named by the turn that asked it. The app counts it and posts no banner of its own:
         /// that turn is one of Lucia's own replies, which has its banner already
         /// (`ChatTurnEntry.proactive`).
         case decision(turn: String)
-        /// A kind the app posts no banner for (`stuck`, `alert`), or one it does not know yet.
+        /// A kind the app posts no banner for (`alert`), or one it does not know yet.
         case other(kind: String)
     }
 
@@ -78,10 +77,6 @@ struct InboxEntry {
             guard let id = item["id"] as? String, let code = item["code"] as? String, let name = item["name"] as? String,
                   let asker = item["asker"] as? String, let from = item["from"] as? String else { return nil }
             need = .join(id: id, code: code, name: name, asker: asker, from: from)
-        case "blocked":
-            guard let task = item["task"] as? [String: Any], let id = task["id"] as? String,
-                  let goal = task["goal"] as? String, let question = item["question"] as? String else { return nil }
-            need = .blocked(task: id, goal: goal, question: question)
         case "decision":
             guard let turn = item["turnId"] as? String else { return nil }
             need = .decision(turn: turn)

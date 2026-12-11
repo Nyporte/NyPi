@@ -276,7 +276,8 @@ pub struct Hello {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
-    /// The chat module's model, when chat is in front.
+    /// The model the conversation's chat module runs on (decision D152). None on a job's thread,
+    /// which is no conversation.
     #[serde(default)]
     pub chat: Option<String>,
     /// The folder the conversation (or, once focused, this connection) works in.
@@ -320,10 +321,12 @@ impl Hello {
         self.model.as_deref().unwrap_or("?")
     }
 
-    /// Whether the conversation's own run is under way: the worker's alone, which has no pool
-    /// beside it, so a hub that works and names no lane.
-    pub fn own_run(&self) -> bool {
-        self.busy && self.lanes.is_empty()
+    /// The models at work, in a few words: chat's is named beside the worker's when it is another.
+    pub fn models(&self) -> String {
+        match self.chat.as_deref().filter(|chat| *chat != self.model()) {
+            Some(chat) => format!("chat {chat}, worker {}", self.model()),
+            None => self.model().to_string(),
+        }
     }
 }
 

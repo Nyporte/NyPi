@@ -6,10 +6,11 @@
 //! answers, what reflections said, and the queue of prompts that are not the user's words. The
 //! slash commands that act at once whatever runs (`/abort`, `/stop`, `/task`, `/quit`, a join
 //! answer) are answered here (decision D136); the rest run on the runtime, and their outcome comes
-//! back here (`Shell::command_ran`), off the loop or on it. What does depend on it sits behind `Planes`: the worker
-//! alone (`worker_only`, the RPC mode of decision D16, a job, a conversation without a chat
-//! model), or chat, the Principal, and the task pool's workers (`three_planes`, decision D84).
-//! A command or a record is handled here once, so the two can no longer drift apart.
+//! back here (`Shell::command_ran`), off the loop or on it. What does depend on it sits behind
+//! `Planes`: chat, the Principal, and the task pool's workers (`three_planes`, decision D84),
+//! which is every conversation (decision D152), or the worker alone (`worker_only`: the RPC mode
+//! of decision D16, and a job nobody is talking to). A command or a record is handled here once,
+//! so the two can no longer drift apart.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -396,7 +397,7 @@ impl Shell {
             HubCommand::Sourced(Ok(sourced)) if handed::asks_review(sourced.origin.as_deref()) => self.records.error(
                 &id,
                 "prompt",
-                "no Principal is here to review: this conversation has no chat model in front (chat.model)",
+                "no Principal is here to review: this thread is the worker alone, not a conversation",
             ),
             // Not the user's words: it waits its turn and never steers their run.
             HubCommand::Sourced(Ok(sourced)) if planes.working() => {
@@ -664,7 +665,6 @@ mod tests {
     }
 
     fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
-        std::fs::write(home.join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
         Runtime::new(RuntimeOptions {
             cwd: work.to_path_buf(),
             paths: Some(Paths { home: home.to_path_buf() }),
@@ -884,7 +884,6 @@ mod tests {
         for three in [false, true] {
             let (home, work, elsewhere) =
                 (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            std::fs::write(home.path().join("settings.json"), r#"{ "chat": { "model": "faux/faux-1" } }"#).unwrap();
             let skill = home.path().join("skills").join("where");
             std::fs::create_dir_all(&skill).unwrap();
             std::fs::write(skill.join("SKILL.md"), "---\nname: where\ndescription: says where\n---\nRun pwd.\n")

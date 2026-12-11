@@ -1,9 +1,9 @@
 // What waits on the user, as the conversation draws it (decision D146). The board's inbox
 // (`Now.inbox`) is the one list of it; here it is only placed: a decision Lucia asked for is the
 // bubble of its own turn, marked while it waits, and everything else (an approval, a machine asking
-// to join, an alert, and a task's own question where no chat is in front) is an entity of Lucia's at
-// the conversation's tail. Nothing is drawn twice, and nothing here decides what waits: only which
-// of it the page already knows is settled, before the board's next snapshot says so.
+// to join, an alert) is an entity of Lucia's at the conversation's tail. Nothing is drawn twice,
+// and nothing here decides what waits: only which of it the page already knows is settled, before
+// the board's next snapshot says so.
 import type { InboxItem } from "@/api/types";
 import type { Decision } from "./decisions";
 
@@ -62,7 +62,7 @@ export function waitingDecisions(inbox: readonly InboxItem[], settled: ReadonlyS
 /** Where each kind stands at the tail, top to bottom: what can wait for a glance first, and what
  * somebody is waiting on (a paused tool call, a person at another screen) nearest the box the user
  * talks in. */
-const TAIL_ORDER: Record<TailNeed["kind"], number> = { alert: 0, stuck: 1, blocked: 2, approval: 3, join: 4 };
+const TAIL_ORDER: Record<TailNeed["kind"], number> = { alert: 0, approval: 1, join: 2 };
 
 /** The entities of the conversation's tail, in the order they are drawn; items of a kind keep the
  * inbox's order. */

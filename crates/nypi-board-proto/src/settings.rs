@@ -29,10 +29,9 @@ pub struct SettingsView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalReviewSetting {
-    /// `globalReview.enabled`: on unless the user turned it off.
+    /// `globalReview.enabled`: on unless the user turned it off. On, the hub's Principal reviews
+    /// by the two clocks; off, a review comes only when the user asks for one.
     pub enabled: bool,
-    /// What comes of the switch as things are.
-    pub standing: ReviewStanding,
     /// Minutes from work going quiet, and from one review to the next, while no task runs.
     pub quiet_minutes: u32,
     /// Minutes from one review to the next while tasks keep running.
@@ -47,20 +46,6 @@ pub struct GlobalReviewSetting {
     #[cfg_attr(test, ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<ReviewOutcome>,
-}
-
-/// Whether reviews start by themselves as the settings are.
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ReviewStanding {
-    /// Turned off: a review comes only when the user asks for one.
-    #[default]
-    Off,
-    /// On, and the clocks run.
-    Running,
-    /// On, with no chat model set: the Principal reviews, and there is none without chat in front.
-    NoPrincipal,
 }
 
 /// Who runs the Principal (decision D137): a coding agent over ACP, or NyPi's own loop on the

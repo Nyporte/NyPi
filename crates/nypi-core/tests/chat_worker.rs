@@ -62,12 +62,11 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
     // Every thread's pulses: the task works on a thread of its own beside the conversation's.
     let mut pulses = runtime.pulses().root().subscribe("test", &[]);
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
 
     chat.say("How many files are there?");
     let (mut reply, mut settled) = (None, None);
@@ -154,12 +153,11 @@ async fn a_failing_chat_model_hands_the_message_to_the_principal() {
     ]);
     let runtime = runtime(home.path(), work.path(), &worker_model);
     let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
         stream_fn: Some(chat_model.stream_fn()),
         principal_stream_fn: Some(principal_model.stream_fn()),
         reads: None,
     };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let (chat, mut events) = chat::start(runtime, options);
     chat.say("Rename the report.");
     let mut failed = false;
     loop {
@@ -206,12 +204,8 @@ async fn context_added_to_chat_reaches_its_next_request() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let chat_model = FauxProvider::new(vec![FauxResponse::text("It printed hello.")]);
     let runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
-    let options = ChatOptions {
-        model: Some("faux/faux-1".into()),
-        stream_fn: Some(chat_model.stream_fn()),
-        ..Default::default()
-    };
-    let (chat, mut events) = chat::start(runtime, options).unwrap();
+    let options = ChatOptions { stream_fn: Some(chat_model.stream_fn()), ..Default::default() };
+    let (chat, mut events) = chat::start(runtime, options);
 
     // What a user's `!echo hello` adds, as the TUI and terminal chat mode hand it over.
     chat.add_context(Message::user_text("Ran `echo hello`\n```\nhello\n```"));

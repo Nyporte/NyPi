@@ -19,8 +19,10 @@ pub struct Planes {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatCard {
-    /// A chat model is set, so the planes are in use.
-    pub on: bool,
+    /// Whether chat has a model to answer on (decision D152): a hub runs, or the settings name one
+    /// for chat or for the work, which chat runs on without one of its own. False only in a home
+    /// where no model was chosen yet, which the page leads to Settings.
+    pub has_model: bool,
     /// The turn in flight, when there is one (decision D88).
     pub live: Option<PlaneLive>,
 }
@@ -223,7 +225,6 @@ pub const TAIL_CHARS: usize = 600;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrincipalCard {
-    pub on: bool,
     pub model: String,
     /// The activation running now.
     pub active: Option<ActivationCard>,
@@ -381,7 +382,6 @@ pub enum GoalTerm {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatView {
-    pub model: Option<String>,
     pub turns: Vec<ChatTurn>,
     /// The turn in flight, when there is one (decision D89): a page opened mid-turn shows it at once.
     pub live: Option<PlaneLive>,
