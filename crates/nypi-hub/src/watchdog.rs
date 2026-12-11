@@ -2,9 +2,11 @@
 //! marked and alerted, a task a dead process left is handed to the hub to be taken up again
 //! (an order, jobs.rs), one that cannot be resumed is failed with an alert, and a task waiting
 //! on a schedule is closed when the schedule fires or handed to the user when it is cancelled.
-//! The watchdog is a module of the hub; the supervisor runs it while no daemon does. An
-//! exclusive lock on `~/.nypi/run/watchdog.lock` lets one process act per round, so findings
-//! are not reported twice when more than one hub is running. What it finds goes through the
+//! The watchdog is a module of the hub; the supervisor runs it while no hub does, and then leaves
+//! an interrupted task to the hub that comes back, which alone takes work up (decision D153). A
+//! hub may start at any moment beside the supervisor's round (the daemon, or a terminal holding
+//! the hub), so an exclusive lock on `~/.nypi/run/watchdog.lock` lets one process act per round
+//! and a finding is not reported twice. What it finds goes through the
 //! outbox (decision D57), so it is never only printed, and names a task by its title
 //! (`TaskRecord::title`), never by the text it was handed. Whoever runs the rounds keeps an
 //! `AwakeClock` and looks at it before each, so a laptop that slept is not taken for a task that
@@ -28,16 +30,15 @@ use crate::scheduler::Round;
 /// not stop every other process from checking.
 pub const ROUND_LIMIT: Duration = Duration::from_secs(120);
 
-/// Check the ledger every `interval_seconds` in the background. Alerts go through the
-/// Inspector, so the front end named by `shown_in` shows them (the Telegram bridge pushes them
-/// to its chats), and through the outbox to the notifier's channels. Each round also sends
-/// again what no channel took before.
+/// Check the ledger every `interval_seconds` in the background, as the hub's module. Alerts go
+/// through the Inspector, so the interfaces show them, and through the outbox to the notifier's
+/// channels; interrupted tasks are handed to `jobs`. Each round also sends again what no channel
+/// took before.
 pub fn spawn(
     paths: Paths,
     settings: WatchdogSettings,
     inspector: Arc<Inspector>,
     notifier: Option<Notifier>,
-    shown_in: Option<&'static str>,
     jobs: Jobs,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !settings.enabled {
@@ -50,11 +51,11 @@ pub fn spawn(
         loop {
             interval.tick().await;
             awake.observe(chrono::Utc::now(), std::time::Instant::now());
-            let round =
-                tokio::time::timeout(ROUND_LIMIT, run_once(&paths, &settings, &awake)).await.unwrap_or_default();
+            let round = run_once(&paths, &settings, &awake, Resumes::Here);
+            let round = tokio::time::timeout(ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
-                let notice = Notice { source: "watchdog", level, text: &message, task: None, shown_in };
+                let notice = Notice { source: "watchdog", level, text: &message, task: None, shown_in: None };
                 notify::post(&paths, notifier.as_ref(), notice).await;
             }
             for order in round.orders {
@@ -65,9 +66,18 @@ pub fn spawn(
     }))
 }
 
+/// Who takes up a task a dead process left (decision D153).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resumes {
+    /// The hub doing the round: it is handed over as an order.
+    Here,
+    /// The hub, once it is back: the supervisor's round leaves it as it is, untold.
+    Hub,
+}
+
 /// One round: act on every finding. Empty when another process holds the lock this round.
-/// `awake` is the caller's clock, looked at just before (a one-off round's has seen no sleep).
-pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeClock) -> Round {
+/// `awake` is the caller's clock, looked at just before.
+pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeClock, resumes: Resumes) -> Round {
     let lock_path = paths.home.join("run").join("watchdog.lock");
     let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
         return Round::default();
@@ -88,6 +98,9 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeC
         };
         let Some(finding) = finding else { continue };
         if matches!(finding, Finding::Resume) {
+            if resumes == Resumes::Hub {
+                continue;
+            }
             orders.push(Order::Resume(Box::new(task.clone())));
         }
         match act(&ledger, task, finding) {
@@ -272,13 +285,16 @@ mod tests {
         assert_eq!(ledger.get(&joined).unwrap().wake, [first.0.clone(), second.0.clone()]);
 
         let settings = WatchdogSettings::default();
-        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;
         assert_eq!(reports.len(), 2, "{reports:?}");
         for task in [&joined, &raced] {
             assert!(reports.iter().any(|(_, m)| m.contains(&task.0) && m.starts_with("Blocked:")), "{reports:?}");
             assert_eq!(ledger.get(task).unwrap().state, TaskState::BlockedOnUser);
         }
-        assert!(run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(), "said once");
+        assert!(
+            run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
+            "said once"
+        );
     }
 
     #[tokio::test]
@@ -290,7 +306,7 @@ mod tests {
         let lost = add(&ledger, i32::MAX as u32 - 3, 10, None);
         let settings = WatchdogSettings::default();
 
-        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert!(reports.iter().any(|(_, m)| m.contains(&hung.0) && m.contains("stalled")));
         assert!(
@@ -301,7 +317,7 @@ mod tests {
         assert_eq!(ledger.get(&hung).unwrap().state, TaskState::Stalled);
         assert_eq!(ledger.get(&lost).unwrap().state, TaskState::Failed);
         assert!(
-            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
+            run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
             "each finding is reported once"
         );
 
@@ -315,12 +331,30 @@ mod tests {
         let manual = WatchdogSettings { resume: false, ..settings.clone() };
         let held = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/watchdog.lock")).unwrap();
         assert!(
-            run_once(&paths, &manual, &AwakeClock::default()).await.reports.is_empty(),
+            run_once(&paths, &manual, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
             "another round holds the lock"
         );
         drop(held);
-        let reports = run_once(&paths, &manual, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &manual, &AwakeClock::default(), Resumes::Here).await.reports;
         assert!(reports.iter().any(|(_, m)| m.contains(&waiting.0)), "{reports:?}");
+    }
+
+    /// Decision D153: an interrupted task is the hub's to take up. The supervisor's round, while
+    /// no hub runs, leaves it as it is and says nothing; the hub's round hands it over.
+    #[tokio::test]
+    async fn only_the_hub_takes_up_an_interrupted_task() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let session = home.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let left = add(&ledger, i32::MAX as u32 - 5, 10, Some(session));
+        let settings = WatchdogSettings::default();
+        let round = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Hub).await;
+        assert!(round.reports.is_empty() && round.orders.is_empty(), "{:?}", round.reports);
+        assert_eq!(ledger.get(&left).unwrap().dispatches, 0, "not counted as a resume");
+        let round = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await;
+        assert!(matches!(round.orders.as_slice(), [Order::Resume(task)] if task.id == left), "{:?}", round.orders);
     }
 
     /// Decision D143: an alert names a task by its title, never by the coding agent's preamble
@@ -344,7 +378,8 @@ mod tests {
         let long: String = "长".repeat(200);
         ledger.append(&LedgerEvent::Titled { task: wide.clone(), at: ledger::now(), title: long }).unwrap();
 
-        let reports = run_once(&paths, &WatchdogSettings::default(), &AwakeClock::default()).await.reports;
+        let reports =
+            run_once(&paths, &WatchdogSettings::default(), &AwakeClock::default(), Resumes::Here).await.reports;
         assert_eq!(reports.len(), 4, "{reports:?}");
         let said = |task: &TaskId| reports.iter().find(|(_, m)| m.contains(&task.0)).unwrap().1.clone();
         for task in [&hung, &lost] {
@@ -373,16 +408,19 @@ mod tests {
         let mut awake = AwakeClock::default();
         awake.observe(wall - chrono::Duration::seconds(605), mono);
         awake.observe(wall, mono + Duration::from_secs(5));
-        assert!(run_once(&paths, &settings, &awake).await.reports.is_empty(), "it woke: the task has its grace");
+        assert!(
+            run_once(&paths, &settings, &awake, Resumes::Here).await.reports.is_empty(),
+            "it woke: the task has its grace"
+        );
         assert_eq!(ledger.get(&live).unwrap().state, TaskState::Running);
 
         let lost = add(&ledger, i32::MAX as u32 - 3, 10, None);
-        let reports = run_once(&paths, &settings, &awake).await.reports;
+        let reports = run_once(&paths, &settings, &awake, Resumes::Here).await.reports;
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].1.contains(&lost.0) && reports[0].1.contains("not saved"), "{reports:?}");
 
         // Awake all along: ten minutes of silence is a stall.
-        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;
         assert!(reports.iter().any(|(_, m)| m.contains(&live.0) && m.contains("has stalled")), "{reports:?}");
     }
 
@@ -413,7 +451,7 @@ mod tests {
         let (cancelled, cancelled_schedule) = wait("Continuing: back after the review");
         let settings = WatchdogSettings::default();
         assert!(
-            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
+            run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
             "every schedule is pending: the scheduler owns it"
         );
 
@@ -421,7 +459,7 @@ mod tests {
         store.record_fired(&Firing { schedule, observed: None, at: chrono::Utc::now() }).unwrap();
         let gone = ScheduleEvent::Cancelled { id: cancelled_schedule.clone(), at: ledger::now(), by: "user".into() };
         store.append(&gone).unwrap();
-        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;
         assert_eq!(
             reports.len(),
             1,
@@ -435,7 +473,7 @@ mod tests {
         assert!(done.note.contains(&fired_schedule), "{}", done.note);
         assert_eq!(ledger.get(&cancelled).unwrap().state, TaskState::BlockedOnUser);
         assert!(
-            run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(),
+            run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
             "each finding is reported once"
         );
     }
@@ -456,10 +494,13 @@ mod tests {
         };
         ledger.append(&waiting).unwrap();
         let settings = WatchdogSettings::default();
-        let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
+        let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].1.starts_with("Blocked:") && reports[0].1.contains(&task.0), "{reports:?}");
         assert_eq!(ledger.get(&task).unwrap().state, TaskState::BlockedOnUser);
-        assert!(run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(), "said once");
+        assert!(
+            run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports.is_empty(),
+            "said once"
+        );
     }
 }

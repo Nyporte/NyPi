@@ -406,39 +406,6 @@ async fn no_count_of_the_days_reviews_or_tokens_holds_one_back() {
     assert_eq!(asked(&principal_model), 2);
 }
 
-/// One Principal of a home reviews by the clocks (decision D145). A terminal's own session beside
-/// the hub has a Principal too: while another process holds the home's reviews it starts none,
-/// however long it is quiet, though one asked for by hand still runs there; and once that process
-/// is gone it takes them over as a start, ten quiet minutes from when it saw so.
-#[tokio::test(start_paused = true)]
-async fn one_principal_of_a_home_reviews_by_the_clocks() {
-    let nobody = FauxProvider::new(vec![]);
-    let (_home, _work, paths, runtime) = started(json!({ "sandbox": "off" }), &nobody);
-    // The hub's process, as this one sees it: the round lock of the home's reviews is taken.
-    let hubs = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run").join("review.lock")).unwrap();
-    let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
-    let (chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
-
-    pass(PERIODIC * 3).await;
-    assert!(principal_model.requests().is_empty() && reviews(&paths).is_empty(), "the reviews are the hub's");
-
-    chat.principal().wake(Trigger::Idle { why: Why::Manual.word().into(), digest: String::new() });
-    until("the review asked for", || reviews(&paths).len() == 1).await;
-    assert_eq!(reviews(&paths), [(Why::Manual, Outcome::Nothing)]);
-    pass(PERIODIC * 2).await;
-    assert_eq!(asked(&principal_model), 1, "and the clocks stay the hub's after it");
-
-    // The hub's process ends: seen at the next look, and it is a start, not a review at once.
-    drop(hubs);
-    pass(QUIET - SECOND).await;
-    assert_eq!(asked(&principal_model), 1, "taking the reviews over is a start");
-    pass(LOOK_EVERY + SECOND * 2).await;
-    until("the review after taking them over", || reviews(&paths).len() == 2).await;
-    assert_eq!(reviews(&paths)[1], (Why::Quiet, Outcome::Nothing));
-    // They are this Principal's from now on.
-    assert!(nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run").join("review.lock")).is_none());
-}
-
 /// A hub on its way to another machine (decision D95) starts no review of its own from the moment
 /// the move begins: what runs is given time to end, and the hub that takes over reviews by its
 /// own clocks.

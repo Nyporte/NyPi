@@ -365,23 +365,20 @@ It lists each channel and whether the test notice went out, and names channels t
 
 | Command | What it does |
 |---|---|
-| `nypi` | interactive session: with the hub running, this folder's conversation with it; otherwise a new session in this process, which works the same way |
-| `nypi -c` | continue the most recent session in this directory |
-| `nypi --session FILE` | open a specific session |
-| `nypi -p "task"` | run one task and print the final answer; stdin is appended when piped. With the hub running, the task goes to this folder's conversation with it |
-| `nypi --standalone` | a session of its own in this process, even when the hub is running |
-| `nypi --json -p "task"` | print every event as a JSON line |
-| `nypi -m provider/id -t high` | choose model and thinking level |
-| `nypi --models 'gateway/gpt-*,claude-sonnet-4-6:high'` | models to cycle through (replaces `enabledModels`); a new session starts on one of them |
-| `nypi --tools read,grep,find,ls` | restrict tools (for example read-only) |
-| `nypi --no-session` | do not persist |
+| `nypi` | talk with Lucia: the hub's conversation, working in this folder. With no hub running, this terminal holds the hub until you leave (see How a conversation runs) |
+| `nypi -c` | the same: the hub's conversation is the one that goes on |
+| `nypi --session FILE` | with no hub running, hold the hub on this session file instead of the hub's conversation |
+| `nypi -p "task"` | give one message and print what comes of it; stdin is appended when piped |
+| `nypi --json -p "task"` | run one prompt in this process, the worker alone, and print every event as a JSON line |
+| `nypi -m provider/id -t high` | with no hub running, the model and thinking level of the hub this terminal holds |
+| `nypi --models 'gateway/gpt-*,claude-sonnet-4-6:high'` | models to cycle through (replaces `enabledModels`), for the hub this terminal holds |
+| `nypi --tools read,grep,find,ls` | restrict tools (for example read-only), for the hub this terminal holds |
+| `nypi --no-session` | with no hub running, a hub this terminal holds that keeps no session |
 | `nypi sessions` | list sessions for this directory |
 | `nypi tasks` | list open tasks from the task ledger (`--all` includes finished ones; see below) |
 | `nypi send "task"` | give the always-on hub a message and print the result; `--no-wait` returns at once (see Always on) |
 | `nypi attach` | talk with the hub: watch, steer, approve, stop; leaving does not stop her |
-| `nypi watchdog` | check the ledger once now (stalled, interrupted, and hopeless tasks) |
-| `nypi telegram` | show how to pair a chat with the hub's Telegram channel; without a hub, start one here in the foreground with the channel on |
-| `nypi --chat-model gateway/gemini-3-flash` | a session of its own in which chat answers on that model (see How a conversation runs) |
+| `nypi --chat-model gateway/gemini-3-flash` | with no hub running, the hub this terminal holds, with chat answering on that model |
 | `nypi --tui` | full-screen UI with a live task panel (see below); `--no-tui` forces line mode |
 | `nypi rpc` (or `--mode rpc`) | let another program drive the agent over stdin/stdout (see below) |
 
@@ -608,9 +605,9 @@ Telegram is a channel of the hub: a paired chat talks to the same Lucia as `nypi
    `TELEGRAM_BOT_TOKEN=123456789:AA...` in `~/.env` still works when `botTokenSecret` is not set; when it is set and
    nothing is stored under it, Telegram stays off and the hub's log says why.
 3. Start (or restart) the hub: `nypi hub up` again; or `nypi hub run` in the foreground.
-4. Ask for the pairing code on the machine NyPi runs on, and send it to your bot as `/pair <code>`:
+4. Ask for the pairing code on the machine the hub runs on, and send it to your bot as `/pair <code>`:
    ```bash
-   nypi telegram
+   nypi status
    ```
 
 Only paired chats are served. A chat that is not paired is told nothing about the agent and is recorded in the audit
@@ -627,10 +624,8 @@ In the chat, send tasks as normal messages. A message while Lucia is working goe
   number when several wait. The first answer counts, from the chat or from a terminal;
 - a task started elsewhere is not shown step by step; its result arrives as a notice when nobody was watching it.
 
-`"channels": { "telegram": { "enabled": false } }` in settings turns the channel off.
-
-Without a hub, `nypi telegram` starts one in the foreground, in the directory it was run in, with the channel on;
-Ctrl-C stops it.
+`"channels": { "telegram": { "enabled": false } }` in settings turns the channel off. The channel is the always-on
+hub's: a hub a terminal holds runs no channel.
 
 ## Tasks
 
@@ -971,16 +966,14 @@ build passes", "every weekday at 8 summarize my inbox") and she sets a schedule.
 | `nypi schedule add --when-command "cargo test -q" --notify "Tests pass"` | when a command succeeds (`--changes`: when its output changes) |
 | `nypi schedule add --when-file ~/inbox/report.pdf --prompt "Read the new report and summarize it"` | when a file changes |
 | `nypi schedule cancel s-e3e5ad687fe6` | cancel one |
-| `nypi schedule tick` | fire whatever is due now |
 
 A notice shows in the open terminal and goes to your notification channels. A prompt goes to the Principal, which
 starts what it calls for in the folder it was set from, and chat tells you what came of it (as a notice when nobody
-is there). With no hub running, `nypi schedule tick` runs it as a task of its own and its result reaches you as a
-notice. A time the
-clock skips when it is set forward is the first minute after the gap. Schedules are checked while the hub runs or a terminal is open; anything missed fires
-once when one starts again. A task a terminal was running for a schedule is cut off when you close that terminal,
-and is taken up again as interrupted; with the hub that does not happen. To check with neither, run
-`nypi schedule tick` from launchd or cron: it carries out what fired and returns when it is done. Conditions fire once unless added with `--repeat`.
+is there). A time the clock skips when it is set forward is the first minute after the gap. Schedules are the hub's:
+they are checked every 30 seconds while it runs, the always-on one or a terminal holding it, and anything missed
+fires once, late, when one runs again. A task a terminal's hub was running for a schedule is cut off when you close
+that terminal, and is taken up again as interrupted; with the always-on hub (`nypi hub up`) that does not happen.
+Conditions fire once unless added with `--repeat`.
 
 A notice costs nothing; a task is a full model run each time it fires. To be told when something appears in a file,
 test for it with a command (`--when-command "grep -q FAILED build.log" --notify "The build failed"`): it fires once,
@@ -1046,8 +1039,7 @@ set: the two clocks, one review at a time, and the switch are all that pace them
 how many reviews the day has had and what they cost, as a record.
 
 The reviews are the Principal's alone, and the hub's Principal runs them: they need the hub running and nothing
-else, on one model or several. Where a terminal has a session of its own beside the hub, the hub reviews and that
-session does not. You can also ask for one:
+else, on one model or several. A home has one hub, so one Principal reviews. You can also ask for one:
 
 | Command | What it does |
 |---|---|
@@ -1057,8 +1049,7 @@ session does not. You can also ask for one:
 
 Both hand the review to the hub's Principal, and what it has to tell you comes through chat; a second one asked for
 while one is under way is refused. They work with the switch off too. With no hub running the command tells you that
-a Global Duty Review runs on the hub's Principal and to start the hub (`nypi hub up`); with `--standalone`, to ask
-without it.
+a Global Duty Review runs on the hub's Principal and to start the hub (`nypi hub up`).
 `nypi dmn`, the command's older name, still works wherever `nypi review` does.
 
 A review also keeps her vault in order. As it starts, the workspace of a task that has been settled for a week is
@@ -1188,18 +1179,18 @@ longest.
 
 ### Watchdog
 
-While NyPi runs (the hub, or a terminal with a session of its own), it checks the ledger every minute:
+While the hub runs (the always-on one, or a terminal holding it), it checks the ledger every minute:
 - a running task whose process has written nothing for 5 minutes is marked `stalled`, and you get an alert;
 - a task that ended with `Continuing:` and then nothing happened is reported to you as blocked;
 - a task whose process died is taken up again after 2 minutes (unless you reopened its session first), inside the
-  hub or the open terminal, and its result reaches you as a notice;
+  hub, and its result reaches you as a notice;
 - a task that cannot be resumed (restart limit, no saved session, dead for over a day) is marked failed.
 
 A task that is `waiting` on a schedule is left alone while the schedule is pending, closed when it fires (the work
 goes on as the scheduled task), and handed to you as blocked if the schedule is cancelled first.
 
-Alerts appear in the front end, in your Telegram chat when one is paired, and in the notification channels. Only
-one NyPi process acts at a time. Settings, with their defaults:
+Alerts appear in the front end, in your Telegram chat when one is paired, and in the notification channels. While
+no hub runs, the supervisor still checks and alerts, and leaves the taking up to the hub. Settings, with their defaults:
 
 ```json
 { "watchdog": { "enabled": true, "intervalSeconds": 60, "stallSeconds": 300, "resume": true,
@@ -1221,7 +1212,9 @@ supervisor then starts the hub and keeps it running. Run `nypi hub up` again aft
 `loginctl enable-linger <user>` keeps it running while you are logged out.
 Keys must be in an env file (`~/.env` or `envFiles`), since a service does not see your shell's environment.
 
-With the hub running, every terminal is an interface of the same Lucia, in the same conversation.
+Every terminal is an interface of the same Lucia, in the same conversation: your home has one hub. With none
+running, the first terminal that opens a conversation holds the hub until you leave it, and the others, `nypi send`,
+and the hub's commands reach it there.
 
 **One conversation.** There is one conversation with her, whichever folder, device, or channel you reach her from.
 What differs is where you are: a terminal tells the hub the folder it was opened in, and what you ask there is
@@ -1244,11 +1237,12 @@ nypi -p "run the tests and fix what fails"
 ```
 
 gives her one task, to be done in this folder, and prints the answer when it settles. Nobody can answer an approval
-from `nypi -p`, so you are told as a notice when one waits.
+from `nypi -p`, so you are told as a notice when one waits. With no hub running, `nypi -p` holds the hub just for
+that answer, and fires no schedule meanwhile.
 
 A folder's own `AGENTS.md` is read when work is done there. A folder's own `.nypi/settings.json` (its command
-tools, MCP servers, approval rules) is not: the conversation runs with your settings. For a session that loads
-all of a folder's configuration, use `nypi --standalone` there.
+tools, MCP servers, approval rules) is not: the conversation runs with your settings and those of the folder the
+hub was started in.
 
 **From anywhere.** Without a folder, you are at the hub's own folder (your home directory unless `hub.cwd`
 says otherwise), for work that belongs to no project:
@@ -1273,16 +1267,17 @@ ask about any of it.
 prompt calls for, in the folder (and on the device) the schedule was set in; `nypi review run` and
 `nypi goals review` are reviews, which it alone runs.
 
-Conversations the hub held per folder before this version are still in `~/.nypi/sessions/`; open one with
-`nypi --standalone -c` in its folder. The hub does not continue them.
+Conversations the hub held per folder before this version are still in `~/.nypi/sessions/`; with no hub running,
+`nypi --session <file>` holds the hub on one of them. The hub does not continue them.
 
-**What still gets a session of its own**, even with the hub running: `--standalone`; a model, thinking level, or
-tool set given on the command line; `--session` and `--no-session`; `--json`, `--mode`, and `nypi rpc`; and a chat
-model of its own (`--chat-model`). `nypi` says so when that is why. Such a session runs the
-same hub inside its own process, chat, the Principal, and the workers as always, so the terminal, `-p`, and the
-full-screen UI behave as they do with the hub; it ends when you leave. `--json` and `nypi rpc` are not conversations:
-they run the worker by itself and print its events. One Principal of your home starts the Global Duty Review, the
-hub's when it runs: a session of its own beside it starts none.
+**A terminal that holds the hub.** With no hub running, `nypi` (and `-p`, and the full-screen UI) holds the hub in
+its own process until you leave: the same conversation, chat, the Principal, and the workers, schedules fired and
+tasks watched, and reached by every other terminal as the always-on hub is. It runs no channel (Telegram, the
+webhook), takes no other machine, and serves no board; those are the always-on hub's, which the supervisor starts
+again once you leave. A model, thinking level, or tool set given on the command line, `--session`, `--no-session`,
+and `--chat-model` choose that hub's runtime; with a hub running, they are refused, and the hub's models are the
+settings' (`nypi models`, the board's Settings). `--json`, `--mode json`, and `nypi rpc` are not conversations:
+they run the worker by itself in their own process and print its events.
 
 What the hub does when nobody is attached:
 - a finished task's status line, and an approval she is waiting for, reach you as notices (see Status lines and
@@ -1311,8 +1306,8 @@ so. `"board": { "enabled": false }` leaves the board to you.
 foreground, for trying it or for another service manager. The agent's own tools cannot talk to the hub: a message on its socket
 counts as yours.
 
-The supervisor also does the rounds that must not depend on the hub: it checks tasks, fires schedules, and sends
-again any notice that has not reached you. It starts no review: that is the Principal's.
+While the hub is down, the supervisor keeps you told: it checks tasks and alerts you, and sends again any notice
+that has not reached you. It fires no schedule, takes up no task, and starts no review: those wait for the hub.
 
 ```bash
 nypi status
@@ -1320,8 +1315,8 @@ nypi status
 
 It says what this machine is (hub or node), whether the supervisor and the hub run, how many machines are linked,
 and how many notices have not reached you. `nypi hub down` stops the hub and removes the service, keeping all data;
-`nypi hub up` starts it again. Its log is `~/.nypi/logs/supervisor.log`. `nypi watchdog` and `nypi schedule tick`
-still do one round each, for cron.
+`nypi hub up` starts it again. Its log is `~/.nypi/logs/supervisor.log`. While the hub runs Telegram, it also shows
+the code that pairs a chat.
 
 Limits today: nothing runs while the Mac sleeps or you are logged out; recall while you type works in the
 full-screen UI only, since the line-based terminal does not report what you are typing; and a terminal cannot
@@ -1388,14 +1383,16 @@ reading them.
 **The hub's commands from a node.** On a personal node, `nypi tasks`, `goals`, `memory`, `portrait`, `schedule`,
 `specialists`, `reflections`, `review`, `notices`, `trace`, `eval --list`, `devices`, and `secrets`
 act on the hub's stores: they run on the hub and print here, with the hub's exit code. `nypi secrets set shop/key`
-asks for the value here, unseen, and the hub stores it; it is never printed or logged. What would start a run (`goals review`, `specialists run`, `schedule tick`, `review run`, `tasks resume`,
+asks for the value here, unseen, and the hub stores it; it is never printed or logged. What would start a run (`goals review`, `specialists run`, `review run`, `tasks resume`,
 a benchmark run) runs on the hub only; `status`, `node`, `relay`, `hub here`, `models`, `trust`, and `eval` are about
 the machine they run on. A run's flags (`--no-session`, `--all`, `--model`, a prompt, …) are refused on these
-commands, wherever they are written on the line. On an exec-only machine the hub's commands are refused.
+commands, wherever they are written on the line. On an exec-only machine the hub's commands are refused. On the
+hub's own machine they go to the running hub too, with the folder you typed them in, so the hub that runs is the one
+that changes its stores; with no hub running they run in the terminal.
 
 **Talking from a node.** On a personal node, plain `nypi` (and `send`, `attach`) talks to the hub's conversation, and
-what you ask from a folder there is done in that folder on that machine. On an exec-only node it says so;
-`nypi --standalone` runs a session of that machine's own.
+what you ask from a folder there is done in that folder on that machine. On an exec-only node it says so: a node
+holds no hub of its own.
 
 **From the hub**, `nypi --on laptop --at /Users/you/site "run the tests"` joins the conversation as if you were at that
 folder on the laptop. It is the same conversation as everywhere else, so a task can also use a node without you being

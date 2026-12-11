@@ -857,8 +857,6 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         standing,
         unmet_said: Default::default(),
         review_on: parts.live_settings.settings().global_review.enabled,
-        review_turn: None,
-        review_waited: false,
         review,
         parts,
         agent: Some(agent),

@@ -1,14 +1,14 @@
-//! Interfaces (decisions D64, D66, and D67 part 2): what a terminal is. Each holds a link to one
-//! thread of the hub and speaks the RPC protocol over it; none holds a runtime or drives a run.
-//! The link goes to the hub's socket when the hub runs here, to the hub this machine is a
-//! personal node of, and otherwise to a hub this process runs for itself (`daemon::Local`), so
-//! there is one way of talking to Lucia and it behaves the same in all three. `send` gives one
-//! message and, unless told not to wait, prints the result when the run settles: `nypi -p` in a
-//! folder, `nypi send` to the home thread. `attach` is a conversation: plain `nypi` in a folder,
-//! `nypi attach` to the home thread. Lines typed go to Lucia (chat answers them, whatever works:
-//! decision D152) and everything she does is shown; leaving a hub's thread leaves her running,
-//! leaving one's own ends it. The full-screen UI (tui/) is the third interface on the same link.
-//! Both conversations read the hub's typed records through one `Conversation` (decision D128).
+//! Interfaces (decisions D64, D66, and D67 part 2): what a terminal is. Each holds a link to the
+//! hub's conversation and speaks the RPC protocol over it; none holds a runtime or drives a run.
+//! The link goes to the hub's socket, whichever process holds it, or to the hub this machine is a
+//! personal node of; where no hub runs, the terminal holds the hub itself while it is open
+//! (`daemon::Hosted`, decision D153), so there is one way of talking to Lucia. `send` gives one
+//! message and, unless told not to wait, prints the result when the run settles: `nypi -p`, and
+//! `nypi send`. `attach` is a conversation: plain `nypi`, and `nypi attach`. Lines typed go to
+//! Lucia (chat answers them, whatever works: decision D152) and everything she does is shown;
+//! leaving leaves her running, unless this terminal held the hub, which then ends. The
+//! full-screen UI (tui/) is the third interface on the same link. Both conversations read the
+//! hub's typed records through one `Conversation` (decision D128).
 
 use std::io::BufRead;
 
@@ -23,7 +23,7 @@ use nypi_node::lines::read_line;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-pub use nypi_hub::link::{Left, Link, ask_review, hub_running, message, new_id, thread_session, to_daemon};
+pub use nypi_hub::link::{Left, Link, ask_review, hub_session, message, new_id, to_daemon};
 pub use nypi_hub::records::{settled_note, show};
 
 use crate::conversation::{Answering, Conversation, Typed};
@@ -53,7 +53,7 @@ pub fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 }
 
 /// Where the hub took this interface to be, in a few words: the folder's name, and the device
-/// when it is another. None for a session of the terminal's own, which has one place.
+/// when it is another.
 pub fn focus_label(hello: &Hello) -> Option<String> {
     let focus = hello.focus.as_ref()?;
     let cwd = &focus.cwd;
@@ -66,11 +66,6 @@ pub fn focus_label(hello: &Hello) -> Option<String> {
 
 fn greeting(hello: &Hello) -> String {
     let models = hello.models();
-    if hello.local {
-        // A session of this terminal's own: nothing was under way before it.
-        let thinking = hello.thinking.as_deref().unwrap_or("off");
-        return format!("{} · {models} · thinking {thinking}", hello.agent());
-    }
     let cwd = hello.cwd.as_deref().unwrap_or("?");
     let place = match &hello.device {
         Some(device) => format!("{cwd} on {device}"),
@@ -125,29 +120,27 @@ pub async fn send(mut link: Link, text: &str, wait: bool) -> anyhow::Result<i32>
 }
 
 async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i32> {
-    let local = link.is_local();
+    // A hub this process holds ends when it leaves: it waits for the result whatever it was told.
+    let hosts = link.hosts();
     let mut answer = Answer::new(&link.hello);
     let id = new_id();
     answer.exchange.sent(id.clone(), ());
     link.send(message(&id, text)).await?;
     while let Some(record) = link.next().await? {
-        for said in answer.take(&record, wait || local) {
+        for said in answer.take(&record, wait || hosts) {
             match said {
                 Said::Result(text) => println!("{text}"),
                 Said::Note(text) => eprintln!("{text}"),
             }
         }
-        if matches!(record.body, FromHub::ApprovalRequest(_)) && !local {
-            eprintln!("[nobody can answer from here; answer it in a terminal attached to this folder, or on Telegram]");
+        if matches!(record.body, FromHub::ApprovalRequest(_)) {
+            eprintln!("[nobody can answer from here; answer it with nypi attach, on the board, or on Telegram]");
         }
         if let Some(code) = answer.code {
             return Ok(code);
         }
     }
-    match local {
-        true => eprintln!("The run stopped before it settled."),
-        false => eprintln!("The hub closed the connection before the run ended. Check: nypi status"),
-    }
+    eprintln!("The hub closed the connection before the run ended. Check: nypi status");
     Ok(1)
 }
 
@@ -309,8 +302,11 @@ fn draw_worker(renderer: &mut Renderer, record: &HubRecord) {
 fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str, String)> {
     let hello = &link.hello;
     let mut lines = Vec::new();
-    let help = match link.is_local() {
-        true => "Type to talk, /help for commands. She answers whatever works, and Ctrl-C stops what runs.",
+    let help = match link.hosts() {
+        true => {
+            "Type to talk: she answers whatever works, and Ctrl-C stops what runs. /approve and /deny answer an \
+             approval, /help lists the rest."
+        }
         false => {
             "Type to talk: she answers whatever works, and Ctrl-C stops what runs. /approve and /deny answer an \
              approval, /detach leaves her running, /help lists the rest."
@@ -324,9 +320,9 @@ fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str,
         let text = format!("Long runs, stalls, and pending approvals are also sent to: {}.", channels.join(", "));
         lines.push(("2", text));
     }
-    if link.is_local() && !crate::supervisor::alive(paths, chrono::Utc::now()) {
-        let hint = "Tasks and schedules are only watched while NyPi is open. To keep watching after you close it: \
-                    nypi hub up";
+    if link.hosts() {
+        let hint = "No hub was running, so this terminal holds it: schedules fire and tasks are watched only while \
+                    it is open. To keep them going after you close it: nypi hub up";
         lines.push(("2", hint.to_string()));
     }
     for notice in crate::notify::missed(paths, front_end) {
@@ -343,7 +339,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
         println!("{}", renderer.paint(color, &line));
     }
     // Chat's replies are drawn as she writes them, a task as compact lines and its report.
-    let local = link.is_local();
+    let hosts = link.hosts();
     let mut conversation = Conversation::new(&link.hello);
     let mut input = spawn_stdin_reader();
     let prompt = |renderer: &Renderer| {
@@ -361,8 +357,8 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
         tokio::select! {
             record = link.next() => {
                 let Some(record) = record? else {
-                    let gone = match local {
-                        true => "This conversation stopped unexpectedly.",
+                    let gone = match hosts {
+                        true => "The hub this terminal held stopped unexpectedly.",
                         false => "The hub closed the connection. Check: nypi status",
                     };
                     renderer.note("31", gone);
@@ -564,50 +560,47 @@ fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversat
     }
 }
 
-/// One of the hub's commands from this personal machine (decision D96): carried to the hub on a
-/// talk link, run there, its text printed here and its exit code the hub's. `input` is the value
-/// of a `secrets set`, read here unseen by the caller and sent over the link.
-pub async fn hub_command_here(paths: &Paths, argv: Vec<String>, input: Option<String>) -> anyhow::Result<i32> {
-    let (text, code) = admin(paths, &nypi_mesh::reach::Reach::local(), argv, input).await?;
-    print!("{text}");
-    Ok(code)
+/// This machine's hub socket, when a hub holds it (decision D153).
+pub async fn hub_socket(paths: &Paths) -> Option<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(paths.hub_socket()).await.ok()
 }
 
-/// One of the hub's commands typed on the hub that needs its daemon (`update --node`, `--all`):
-/// asked of the daemon on its socket, its text printed here (decision D98).
-pub async fn hub_command_on_hub(paths: &Paths, argv: Vec<String>) -> anyhow::Result<i32> {
-    use tokio::io::AsyncWriteExt;
-    let stream = tokio::net::UnixStream::connect(paths.hub_socket())
-        .await
-        .map_err(|_| anyhow::anyhow!("the hub is not running (nypi hub up starts it)"))?;
-    let (read, mut write) = stream.into_split();
-    let line = format!("{}\n", json!({ "type": "admin", "argv": argv }));
-    write.write_all(line.as_bytes()).await?;
-    let mut read = tokio::io::BufReader::new(read);
-    while let Some(line) = read_line(&mut read, MAX_RECORD).await? {
-        if let Some((output, code)) = admin_result(&line) {
-            print!("{output}");
-            return Ok(code);
-        }
-    }
-    anyhow::bail!("the hub closed the link without an answer")
-}
-
-/// Run `argv` on the hub over a talk link: its text and exit code.
+/// Run `argv` on the hub over a talk link from this personal machine (decision D96): its text and
+/// exit code. `input` is the value of a `secrets set`, read here unseen by the caller.
 pub async fn admin(
     paths: &Paths,
     reach: &nypi_mesh::reach::Reach,
     argv: Vec<String>,
     input: Option<String>,
 ) -> anyhow::Result<(String, i32)> {
-    use tokio::io::AsyncWriteExt;
     let settings = nypi_hub::mesh::read(paths);
-    let mut linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, reach).await?;
-    let line = format!("{}\n", json!({ "type": "admin", "argv": argv, "input": input }));
-    linked.write.write_all(line.as_bytes()).await?;
-    linked.write.flush().await?;
+    let linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, reach).await?;
+    carry(linked.read, linked.write, json!({ "type": "admin", "argv": argv, "input": input })).await
+}
+
+/// Run `argv` on the hub of this machine over its socket (decision D153), as typed in `cwd`.
+pub async fn admin_over(
+    socket: tokio::net::UnixStream,
+    argv: Vec<String>,
+    input: Option<String>,
+    cwd: Option<&std::path::Path>,
+) -> anyhow::Result<(String, i32)> {
+    let (read, write) = socket.into_split();
+    let line = json!({ "type": "admin", "argv": argv, "input": input, "cwd": cwd });
+    carry(tokio::io::BufReader::new(read), write, line).await
+}
+
+/// Say `line` and read until the hub's answer: its text and exit code.
+async fn carry(
+    mut read: impl tokio::io::AsyncBufRead + Unpin,
+    mut write: impl tokio::io::AsyncWrite + Unpin,
+    line: serde_json::Value,
+) -> anyhow::Result<(String, i32)> {
+    use tokio::io::AsyncWriteExt;
+    write.write_all(format!("{line}\n").as_bytes()).await?;
+    write.flush().await?;
     loop {
-        let Some(line) = read_line(&mut linked.read, MAX_RECORD).await? else {
+        let Some(line) = read_line(&mut read, MAX_RECORD).await? else {
             anyhow::bail!("the hub closed the link without an answer");
         };
         if let Some(result) = admin_result(&line) {
@@ -628,7 +621,6 @@ fn admin_result(line: &str) -> Option<(String, i32)> {
 mod tests {
     use super::*;
     use nypi_ai::providers::faux::{FauxProvider, FauxResponse};
-    use nypi_ai::{Message, text_of};
 
     #[test]
     fn the_greeting_says_where_and_what() {
@@ -792,21 +784,38 @@ mod tests {
         wait.await.unwrap_or_else(|_| panic!("no {kind} record"))
     }
 
+    /// Decision D153: with no hub running, the terminal holds the home's hub while it is open, on
+    /// the hub's socket, and talks to it as to the daemon; leaving ends it, and takes away what
+    /// says a hub is here.
     #[tokio::test]
-    async fn without_a_daemon_the_same_interface_talks_to_a_hub_of_its_own() {
+    async fn without_a_hub_the_terminal_holds_it_and_talks_to_it_like_any_interface() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
         let worker = vec![
             FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
             FauxResponse::text("Pushed.\n\nDone: pushed."),
         ];
         let faux = planes(&["On it.\n[[PRINCIPAL]]"], "Push it.", worker);
         let runtime = faux_runtime(home.path(), work.path(), &faux);
-        let mut link = Link::local(runtime, true).await.unwrap();
-        assert!(link.is_local());
-        assert_eq!((link.hello.local, link.hello.busy), (true, false));
+        let mut link = Link::hosted(runtime, true, crate::admin::for_hub()).await.unwrap();
+        assert!(link.hosts());
         // The three planes on the one model a home names (decision D152): it is named once.
         assert_eq!(link.hello.chat.as_deref(), Some("faux/faux-1"));
-        assert_eq!(greeting(&link.hello), "Lucia · faux/faux-1 · thinking off");
+        assert!(greeting(&link.hello).starts_with("Lucia · faux/faux-1 · you are at "), "{}", greeting(&link.hello));
+        // It is the home's one hub: another interface reaches it, and no second one can start.
+        let other = Link::hub(&paths, Some(work.path()), false).await.unwrap().expect("the hub's socket answers");
+        drop(other);
+        let second = faux_runtime(home.path(), work.path(), &faux);
+        assert!(Link::hosted(second, true, nypi_hub::protocol::Admin::default()).await.is_err());
+        // The hub's commands typed on its machine are carried to it, and work in the folder they
+        // were typed in (decision D153).
+        let socket = hub_socket(&paths).await.expect("the hub's socket answers");
+        let argv = ["schedule", "add", "--every", "60", "--prompt", "look at it"].map(String::from).to_vec();
+        let (said, code) = admin_over(socket, argv, None, Some(work.path())).await.unwrap();
+        assert_eq!(code, 0, "{said}");
+        let set = nypi_core::schedule::ScheduleStore::new(paths.schedules()).active();
+        let folders: Vec<_> = set.iter().map(|schedule| std::fs::canonicalize(&schedule.cwd).unwrap()).collect();
+        assert_eq!(folders, [std::fs::canonicalize(work.path()).unwrap()], "{said}");
 
         // The protocol is the daemon's: chat answers a message and hands the work on, the task's
         // question is put to this interface, and the answer is told to everyone showing it.
@@ -820,26 +829,10 @@ mod tests {
         assert_eq!((resolved["id"].clone(), resolved["approved"].clone()), (asked["id"].clone(), json!(true)));
         assert_eq!(next_of(&mut link, "agent_settled").await["status"]["text"], "pushed.");
 
-        // Leaving ends a conversation of one's own.
-        let Left::Ended { reflections, session } = link.leave().await else { panic!("the hub was this process's own") };
+        // Leaving ends the hub this terminal held.
+        let Left::Ended { reflections, session } = link.leave().await else { panic!("the hub was this process's") };
         assert!(reflections.is_empty() && session.is_none(), "nothing to reflect on, and no session file was kept");
-    }
-
-    #[tokio::test]
-    async fn a_question_nobody_can_answer_is_denied_at_once_and_the_run_goes_on() {
-        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let worker = vec![
-            FauxResponse::tool_call("t1", "bash", json!({ "command": "echo would git push" })),
-            FauxResponse::text("I could not push.\n\nDone: left it unpushed, as nobody was there to approve it."),
-        ];
-        let faux = planes(&["On it.\n[[PRINCIPAL]]"], "Push it.", worker);
-        // `nypi -p` with no daemon: nobody is at the run, nobody can attach, and Telegram is not there.
-        let mut link = Link::local(faux_runtime(home.path(), work.path(), &faux), false).await.unwrap();
-        let code = send_over(&mut link, "push it", true).await.unwrap();
-        assert_eq!(code, 0, "the task went on to its end, and that is the answer");
-        let requests: Vec<_> = faux.requests().into_iter().filter(|request| plane(request) == 2).collect();
-        let Some(Message::ToolResult(result)) = requests[1].messages.last() else { panic!("no tool result") };
-        assert!(result.is_error);
-        assert!(text_of(&result.content).contains("no one can answer"), "{}", text_of(&result.content));
+        assert!(Link::hub(&paths, None, false).await.unwrap().is_none(), "no hub is left here");
+        assert!(!paths.hub_status().exists(), "nor its heartbeat");
     }
 }

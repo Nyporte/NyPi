@@ -52,9 +52,8 @@ pub(super) struct Hub {
     pub(super) approvers: AtomicUsize,
     /// Attached interfaces that can answer an approval (a terminal can; `nypi -p` cannot).
     pub(super) answering: AtomicUsize,
-    /// Nobody can attach to this thread later: it lives inside a terminal's own process, or it
-    /// is one job.
-    pub(super) local: bool,
+    /// One job's thread (jobs.rs): no interface attaches to it, so nobody can answer its questions.
+    pub(super) job: bool,
     /// Someone has the board's live stream open, as the process's board link last heard
     /// (decision D104); set for the hub's conversation only.
     pub(super) board_viewed: std::sync::OnceLock<Arc<AtomicBool>>,
@@ -64,36 +63,12 @@ pub(super) struct Hub {
 pub(super) struct Waiting {
     pub(super) asked: ApprovalAsked,
     pub(super) since: Instant,
-    /// The owner was told beyond the interfaces attached: a notice, or the question in Telegram.
+    /// The owner was told beyond the interfaces attached: a notice, or a nudge on the channels.
     pub(super) escalated: bool,
-    /// The question as it stands with another process's Telegram channel. Dropping it withdraws it.
-    pub(super) asking: Option<AbortOnDrop>,
-}
-
-/// A task that is stopped when this is dropped, unless it was let go first.
-pub(super) struct AbortOnDrop(Option<tokio::task::AbortHandle>);
-
-impl AbortOnDrop {
-    pub(super) fn new(task: tokio::task::JoinHandle<()>) -> AbortOnDrop {
-        AbortOnDrop(Some(task.abort_handle()))
-    }
-
-    /// Let the task go on: the task itself took its entry away and is finishing.
-    pub(super) fn let_go(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-        }
-    }
 }
 
 impl Hub {
-    pub(super) fn new(about: Hello, inspector: Arc<Inspector>, local: bool) -> Arc<Self> {
+    pub(super) fn new(about: Hello, inspector: Arc<Inspector>, job: bool) -> Arc<Self> {
         Arc::new(Hub {
             lines: broadcast::channel(BACKLOG).0,
             clients: AtomicUsize::new(0),
@@ -106,7 +81,7 @@ impl Hub {
             relayed: Mutex::new(HashSet::new()),
             approvers: AtomicUsize::new(0),
             answering: AtomicUsize::new(0),
-            local,
+            job,
             board_viewed: std::sync::OnceLock::new(),
         })
     }
@@ -221,9 +196,7 @@ pub(super) struct Teller {
     /// The notification channels, and the channels the hub runs (decision D128).
     pub(super) notifier: Notifier,
     pub(super) notify: nypi_core::config::NotifySettings,
-    /// The folder's name, for a question put to Telegram.
-    pub(super) place: String,
-    /// The thread's own input: an answer that came back from Telegram goes in here.
+    /// The thread's own input: a question denied for want of anyone to answer is answered here.
     pub(super) commands: mpsc::WeakUnboundedSender<String>,
 }
 
@@ -231,7 +204,7 @@ impl Teller {
     #[cfg(test)]
     pub(super) fn new(paths: Paths, notifier: Notifier) -> Self {
         let commands = mpsc::unbounded_channel().0.downgrade();
-        Teller { paths, notifier, notify: Default::default(), place: String::new(), commands }
+        Teller { paths, notifier, notify: Default::default(), commands }
     }
 
     /// Outbox first, then the channels: for what nobody is there to see.
@@ -247,48 +220,15 @@ impl Teller {
 
     /// Answer a question in the thread, as an interface would.
     fn answer(&self, id: &str, approved: bool, reason: Option<String>) {
-        answer_in(&self.commands, id, approved, reason);
-    }
-
-    /// Put an approval question to the Telegram channel of another process (the daemon's, when
-    /// this hub is a terminal's own), and pass the answer on as if an interface had given it.
-    pub(super) fn ask_elsewhere(&self, hub: &Arc<Hub>, asked: &ApprovalAsked) -> AbortOnDrop {
-        let request = BridgeRequest::Approval {
-            origin: format!("terminal · {}", self.place),
-            tool: asked.tool.clone(),
-            summary: asked.summary.clone(),
-            reason: asked.reason.clone(),
-        };
-        let id = asked.id.clone();
-        let (socket, hub, commands) = (self.paths.bridge_socket(), hub.clone(), self.commands.clone());
-        AbortOnDrop::new(tokio::spawn(async move {
-            let decision = bridge::ask(&socket, &request).await;
-            // Taken out first, and let go rather than dropped: dropping it would stop this task.
-            let Some(waiting) = hub.approvals.lock().unwrap().remove(&id) else { return };
-            if let Some(asking) = waiting.asking {
-                asking.let_go();
-            }
-            let (approved, reason, note) = match decision {
-                Some(decision) if decision.approved => (true, None, "Approved from Telegram."),
-                Some(decision) => (false, decision.reason, "Denied from Telegram."),
-                None => (false, Some(NOBODY_ANSWERS.to_string()), "Telegram went away before answering; denied."),
-            };
-            answer_in(&commands, &id, approved, reason);
-            hub.broadcast(crate::shell::records::alert_record(&Alert::new(AlertLevel::Notice, note)));
-        }))
+        let answer = json!({ "type": "approval_response", "id": id, "approved": approved, "reason": reason });
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.send(answer.to_string());
+        }
     }
 }
 
-/// Answer a question in a thread's input, as an interface would.
-fn answer_in(commands: &mpsc::WeakUnboundedSender<String>, id: &str, approved: bool, reason: Option<String>) {
-    let answer = json!({ "type": "approval_response", "id": id, "approved": approved, "reason": reason });
-    if let Some(commands) = commands.upgrade() {
-        let _ = commands.send(answer.to_string());
-    }
-}
-
-pub(super) const NOBODY_ANSWERS: &str = "approval is required, but no one can answer: nobody is at this run and Telegram is not \
-                              connected";
+pub(super) const NOBODY_ANSWERS: &str =
+    "approval is required, but no one can answer: this is a job of the hub's, which no interface attaches to";
 
 /// A run under way, as the pump follows it.
 pub(super) struct Run {
@@ -461,27 +401,20 @@ async fn tell_result(hub: &Hub, teller: &Teller, settled: &Settled, relayed: boo
 }
 
 /// A question put to the user: shown by an interface that can answer, put to the owner by a
-/// channel, asked of another process's Telegram, or denied at once when nobody can ever answer.
+/// channel, or denied at once in a job's thread, where nobody can ever answer.
 async fn approval_asked(hub: &Arc<Hub>, teller: &Teller, asked: &ApprovalAsked) {
     log(&format!("approval needed for {}", asked.tool));
     // An interface that can answer shows it; a channel with the owner on it asks them. The
     // board showing it (`listened`) can answer too, so it is not denied for want of one.
     let nobody =
         hub.answering.load(Ordering::SeqCst) == 0 && hub.approvers.load(Ordering::SeqCst) == 0 && !asked.listened;
-    let waiting = Waiting { asked: asked.clone(), since: Instant::now(), escalated: nobody, asking: None };
+    if nobody && hub.job {
+        teller.answer(&asked.id, false, Some(NOBODY_ANSWERS.to_string()));
+        return;
+    }
+    let waiting = Waiting { asked: asked.clone(), since: Instant::now(), escalated: nobody };
     hub.approvals.lock().unwrap().insert(asked.id.clone(), waiting);
-    if nobody && hub.local {
-        // Nobody can attach to a terminal's own hub: Telegram is asked, or it is denied.
-        if bridge::available(&teller.paths.bridge_socket()).await {
-            let asking = teller.ask_elsewhere(hub, asked);
-            if let Some(waiting) = hub.approvals.lock().unwrap().get_mut(&asked.id) {
-                waiting.asking = Some(asking);
-            }
-        } else {
-            hub.approvals.lock().unwrap().remove(&asked.id);
-            teller.answer(&asked.id, false, Some(NOBODY_ANSWERS.to_string()));
-        }
-    } else if nobody {
+    if nobody {
         let text = format!(
             "Lucia needs your approval to run {}: {}. Answer with: nypi attach",
             if asked.tool.is_empty() { "a tool" } else { &asked.tool },
@@ -517,24 +450,13 @@ pub(super) async fn watch(hub: &Arc<Hub>, teller: &Teller, run: Option<&mut Run>
         })
     };
     let Some(asked) = due else { return };
-    if hub.local && bridge::available(&teller.paths.bridge_socket()).await {
-        let asking = teller.ask_elsewhere(hub, &asked);
-        if let Some(waiting) = hub.approvals.lock().unwrap().get_mut(&asked.id) {
-            waiting.asking = Some(asking);
-        }
-        hub.broadcast(crate::shell::records::alert_record(&Alert::new(
-            AlertLevel::Notice,
-            "Also asked in Telegram; answer here or there.",
-        )));
-    } else {
-        teller
-            .nudge(&format!(
-                "Blocked: waiting for your approval in the terminal.\n{}: {}",
-                if asked.tool.is_empty() { "a tool" } else { &asked.tool },
-                asked.summary
-            ))
-            .await;
-    }
+    teller
+        .nudge(&format!(
+            "Blocked: waiting for your approval in the terminal.\n{}: {}",
+            if asked.tool.is_empty() { "a tool" } else { &asked.tool },
+            asked.summary
+        ))
+        .await;
 }
 
 #[cfg(test)]

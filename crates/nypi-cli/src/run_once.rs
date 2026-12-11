@@ -1,17 +1,18 @@
 //! One job in a runtime of this process, run to its end and printed as it goes: what the
 //! commands a person or cron runs by name use (`nypi tasks resume`, `nypi specialists run`) and
-//! what `--json` prints from. A person's own message never comes this way: it goes to a thread of the hub through an interface
-//! (client.rs). Nor does work the hub finds to do by itself: that is a job of the hub (jobs.rs).
+//! what `--json` prints from. None is a conversation: the worker alone, which writes none of the
+//! planes' files (decisions D152, D153). A person's own message never comes this way: it goes to
+//! the hub's conversation through an interface (client.rs). Nor does work the hub finds to do by
+//! itself: that is a job of the hub (jobs.rs).
 
-use nypi_core::inspector::Approval;
 use nypi_core::runtime::{Job, Runtime, RuntimeEvent};
 use tokio::sync::mpsc;
 
-use crate::{bridge, notify, render};
+use crate::{notify, render};
 
-/// Run one job and print the final answer (or every event with `--json`). Approval requests go
-/// to the user through the daemon's Telegram channel and are denied without one; long runs and
-/// stalls are reported to the notification channels.
+/// Run one job and print the final answer (or every event with `--json`). Nobody can answer an
+/// approval here, so one is denied at once (the Inspector's rule where no approver listens); long
+/// runs and stalls are reported to the notification channels.
 pub(crate) async fn print_mode(runtime: &mut Runtime, job: Job, json: bool) -> anyhow::Result<i32> {
     print_run(runtime, job, json).await.map(|(code, _)| code)
 }
@@ -71,33 +72,6 @@ pub(crate) async fn print_run(
                     }
                 }
             }
-        }
-    });
-    // Nobody can answer here, but a running Telegram bridge can ask the user.
-    let mut approvals = runtime.enable_approvals();
-    let socket = runtime.paths.bridge_socket();
-    let origin = format!("print mode · {}", notify::place(&runtime.cwd));
-    tokio::spawn(async move {
-        while let Some(approval) = approvals.recv().await {
-            let Approval::Asked(request) = approval else { continue };
-            eprintln!("[approval] {}: {} (asking through the Telegram bridge)", request.tool, request.summary);
-            let (socket, origin) = (socket.clone(), origin.clone());
-            tokio::spawn(async move {
-                let listened = request.listened;
-                if let Some(unanswered) = bridge::forward(socket, origin, request).await {
-                    // The board shows it and can answer: the Inspector waits for that, or times out.
-                    if listened {
-                        eprintln!("[approval] waiting for an answer on the board");
-                        return;
-                    }
-                    eprintln!("[approval] denied: the Telegram bridge is not running");
-                    unanswered.deny(Some(
-                        "approval is required, but no one can answer: this is print mode and the Telegram bridge \
-                         is not running"
-                            .into(),
-                    ));
-                }
-            });
         }
     });
     // A caller that named its channel (a specialist run) keeps it.

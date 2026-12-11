@@ -103,12 +103,14 @@ pub(crate) enum HubCommand {
     Typing(String),
     GetState,
     Runtime(RuntimeCommand),
-    /// One of the hub's own commands from a personal machine (decision D96), on a talk link of
-    /// its own: `daemon/remote.rs` runs it before anything reaches the conversation, and a loop
-    /// that gets one refuses it.
+    /// One of the hub's own commands (decision D96), on a connection of its own: from a personal
+    /// machine's talk link (`daemon/remote.rs`) or this machine's socket (decision D153), run
+    /// before anything reaches the conversation; a loop that gets one refuses it. `cwd` is the
+    /// folder it was typed in, read only from this machine's socket.
     Admin {
         argv: Vec<String>,
         input: Option<Hidden>,
+        cwd: Option<std::path::PathBuf>,
     },
     Unknown,
 }
@@ -165,13 +167,10 @@ pub const NOT_CARRIED: &[(&str, &str)] = &[
     ("sessions", ""),
     ("status", ""),
     ("supervisor", ""),
-    ("telegram", ""),
     ("trust", ""),
-    ("watchdog", ""),
     ("goals", "review"),
     ("memory", "model"),
     ("review", "run"),
-    ("schedule", "tick"),
     ("specialists", "run"),
     ("tasks", "resume"),
     ("update", "keygen"),
@@ -221,10 +220,12 @@ pub fn admin_allowed(argv: &[String], input: bool) -> Result<(), String> {
 }
 
 /// What the hub gives a command it runs: the register of its nodes, for `update --node` and
-/// `update --all` (decision D98).
+/// `update --all` (decision D98), and the folder a command typed on this machine was typed in
+/// (decision D153), which a personal machine's never names.
 #[derive(Clone, Default)]
 pub struct AdminContext {
     pub nodes: Option<std::sync::Arc<crate::nodes::Nodes>>,
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 /// How the hub runs an admin command: the program registers it at start (it holds the
@@ -510,6 +511,7 @@ pub(crate) fn parse(command: &Value) -> HubCommand {
                 .map(|words| words.iter().filter_map(|word| word.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
             input: text(command, "input").map(Hidden),
+            cwd: text(command, "cwd").map(Into::into),
         },
         _ => match runtime_command(kind, command) {
             Some(command) => HubCommand::Runtime(command),

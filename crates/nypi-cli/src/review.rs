@@ -5,8 +5,8 @@
 //! one that takes the goals first; `nypi dmn`, the name the command had before, still reaches
 //! both. A review is the Principal's alone: the hub's Principal is asked (`asked`) for the same
 //! activation its clocks start, it records it, and what it has to say comes through chat. Where
-//! there is no Principal to ask (no hub running, or `--standalone`), no review runs, and
-//! `no_principal` says why and what would give one.
+//! there is no Principal to ask (no hub running), no review runs, and `no_principal` says why and
+//! what would give one.
 
 use chrono::Utc;
 use nypi_core::config::{Paths, Settings};
@@ -109,16 +109,12 @@ pub async fn asked(paths: &Paths, review: Review) -> anyhow::Result<Option<i32>>
 /// Why nobody took a review asked for by hand, and what would. A Global Duty Review is the
 /// Principal's alone (decision D149): it runs in the hub, and nowhere else, so there is nothing to
 /// fall back to and what is missing is named.
-pub fn no_principal(standalone: bool) -> String {
-    let runs_on = "A Global Duty Review runs on the Principal, which is the hub's";
-    match standalone {
-        true => format!("{runs_on}: --standalone has none to ask. Ask without it."),
-        false => format!(
-            "{runs_on}, and no hub is running here. Start it with `nypi hub up`: it reviews by itself ({}), and \
-             `nypi review run` asks for one now.",
-            cadence()
-        ),
-    }
+pub fn no_principal() -> String {
+    format!(
+        "A Global Duty Review runs on the Principal, which is the hub's, and no hub is running here. Start it with \
+         `nypi hub up`: it reviews by itself ({}), and `nypi review run` asks for one now.",
+        cadence()
+    )
 }
 
 #[cfg(test)]
@@ -143,15 +139,11 @@ mod tests {
     /// (decision D152).
     #[test]
     fn a_review_with_no_principal_says_what_it_needs() {
-        let standalone = no_principal(true);
-        assert!(standalone.contains("--standalone has none to ask"), "{standalone}");
-        let no_hub = no_principal(false);
-        assert!(no_hub.contains("no hub is running here") && no_hub.contains("`nypi hub up`"), "{no_hub}");
-        assert!(no_hub.contains("every 10 minutes while no task runs") && no_hub.contains("`nypi review run`"));
-        for said in [standalone, no_hub] {
-            assert!(said.starts_with("A Global Duty Review runs on the Principal"), "{said}");
-            assert!(!said.contains("dmn") && !said.contains("daemon") && !said.contains("chat"), "{said}");
-        }
+        let said = no_principal();
+        assert!(said.contains("no hub is running here") && said.contains("`nypi hub up`"), "{said}");
+        assert!(said.contains("every 10 minutes while no task runs") && said.contains("`nypi review run`"));
+        assert!(said.starts_with("A Global Duty Review runs on the Principal"), "{said}");
+        assert!(!said.contains("dmn") && !said.contains("daemon") && !said.contains("chat"), "{said}");
     }
 
     /// `nypi review` reads the one switch and the one day's count, and starts nothing. The count

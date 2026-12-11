@@ -16,7 +16,9 @@ repository's signed releases, and `nypi update --all` on the hub updates the nod
 node checking the release itself. Since D130 how machines find, join, and reach the hub (instances, pairing,
 discovery by mDNS, direct addresses, the WebSocket transport, the relay) and the hub's state as it is copied and moves
 (standby copies, promotion) are a crate of their own, `nypi-mesh`, with no model, session, or tool; what a machine's
-link may do (`daemon/remote.rs`) and the register of nodes (`nodes/`) stay the hub's. Not built: the nodes on phones (section 9; steps 4 and 5 of section 14) and specialists as
+link may do (`daemon/remote.rs`) and the register of nodes (`nodes/`) stay the hub's. Since D153 a home has one hub on
+one machine too: whoever holds its socket, the daemon or, where none runs, a terminal while it is open; the hub's
+commands typed on its own machine go to it, and its rounds run nowhere else. Not built: the nodes on phones (section 9; steps 4 and 5 of section 14) and specialists as
 jobs on a node. Nothing has yet run between two real machines: the tests pair and link over loopback.
 Serves principles A5 (priority response), A6 (parallelism), B4 (time leverage), B6 (the action chain never breaks
 silently), and requirement 5 (the agent cannot modify the Inspector).
@@ -358,7 +360,7 @@ new is a lease per call on a node, renewed by the node's heartbeat.
 | Decision | Today | Becomes |
 |---|---|---|
 | D22 task liveness | The owning process's pid | The hub's pid for the task, plus a lease for each call on a node |
-| D23, D36 rounds behind file locks in every front end | Any long-lived process may do the watchdog's and scheduler's rounds | Only the hub does them; the locks go once terminals no longer hold runtimes. The supervisor's rounds stay as the fallback while the hub is down |
+| D23, D36 rounds behind file locks in every front end | Any long-lived process may do the watchdog's and scheduler's rounds | Only the hub does them, and the scheduler's and the review's locks are gone (done, D153). While the hub is down the supervisor only alerts on the ledger, under the watchdog's lock, and leaves the rest to the hub |
 | D36 fired prompts as separate processes | `nypi schedule fire` | A message from the scheduler into a thread of the hub (done, D67 part 3) |
 | D56 board link | Every runtime links over a Unix socket | The hub hosts the board and reports to it in the process, its nodes included (done, D127) |
 | D61 project trust | One store on one machine | One store per device, read by that device's node |
@@ -373,8 +375,8 @@ Each step is useful by itself, and the first two need no networking.
 1. **The message service moves into the hub** (done). Telegram becomes a channel of the hub. The supervisor starts and
    keeps the board. After this, the supervisor (`nypi hub up`) is the only thing to install.
 2. **Terminals become interfaces** (done; the threads per folder became one conversation in D79). Plain `nypi` and `nypi -p` attach to the hub when one is
-   running, and `--standalone` keeps today's behaviour. Fired schedules, goal reviews, and idle passes become
-   messages to the hub. The rounds run only in the hub. After this there is one Lucia on this machine.
+   running, and otherwise hold the home's one hub while they are open (D153). Fired schedules, goal reviews, and idle
+   passes become messages to the hub. The rounds run only in the hub. After this there is one Lucia on this machine.
 3. **Nodes on computers** (done). The node library and its wire types; tools declared by the node, with the local node in
    the hub's process; then `nypi node`, pairing, the network listener, durable jobs, and reattach. After this a
    second computer works.

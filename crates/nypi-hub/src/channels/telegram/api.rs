@@ -17,19 +17,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::bridge::RemoteApproval;
-
 /// Telegram's hard limit is 4096 characters per message.
 pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
-
-pub(crate) async fn recv_remote(
-    remote: &mut Option<mpsc::UnboundedReceiver<RemoteApproval>>,
-) -> Option<RemoteApproval> {
-    match remote {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
 
 pub(crate) struct Answer {
     pub(crate) approve: bool,

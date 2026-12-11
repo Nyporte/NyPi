@@ -1,5 +1,5 @@
-//! The lock a round of the scheduler or the watchdog takes, so that two processes (the daemon,
-//! and `nypi schedule tick` or `nypi watchdog` run by cron) never do the same round at once
+//! The lock a round of the watchdog takes, so that two processes (the hub, and the supervisor
+//! looking over the ledger while no hub answers, decision D153) never do the same round at once
 //! (decision D83); the register of machines takes one too, to tidy its requests once. One that
 //! finds it taken skips its round.
 //!
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn one_round_at_a_time_and_a_child_never_keeps_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("run/scheduler.lock");
+        let path = dir.path().join("run/watchdog.lock");
         let first = RoundLock::try_take(&path).expect("free");
         assert!(RoundLock::try_take(&path).is_none(), "a round of this process holds it");
         drop(first);
@@ -99,10 +99,10 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let first = RoundLock::try_take(&real.join("run/scheduler.lock")).expect("free");
-        assert!(RoundLock::try_take(&alias.join("run/scheduler.lock")).is_none());
-        assert!(RoundLock::try_take(&real.join("run/../run/scheduler.lock")).is_none());
+        let first = RoundLock::try_take(&real.join("run/watchdog.lock")).expect("free");
+        assert!(RoundLock::try_take(&alias.join("run/watchdog.lock")).is_none());
+        assert!(RoundLock::try_take(&real.join("run/../run/watchdog.lock")).is_none());
         drop(first);
-        assert!(RoundLock::try_take(&alias.join("run/scheduler.lock")).is_some());
+        assert!(RoundLock::try_take(&alias.join("run/watchdog.lock")).is_some());
     }
 }

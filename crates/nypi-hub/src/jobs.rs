@@ -1,13 +1,13 @@
 //! Work that nobody asked for in a conversation: a fired schedule's prompt, and a task a dead
-//! process left unfinished (decision D67, part 3). The scheduler's and the watchdog's rounds find
-//! such work and hand it over as an `Order`; `Jobs` carries it out in this process, as a thread
-//! of the hub. No second `nypi` is started for it.
+//! process left unfinished (decision D67, part 3). The hub's scheduler and watchdog find such work
+//! and hand it over as an `Order`; `Jobs` carries it out in the hub's process. No second `nypi` is
+//! started for it, and no other process carries it out (decision D153).
 //!
-//! Where the daemon's conversations are at hand, a fired prompt joins its folder's conversation
-//! and an interrupted task is taken up by the conversation it belongs to. Anything else runs as
-//! a job: a thread of its own on a runtime of its own, closed when its run has settled. A job is
-//! not a conversation, so nobody attaches to it; its result reaches the owner as a notice, as
-//! every run nobody watches does.
+//! A fired prompt goes to the hub's conversation, the Principal's to decide, and works where the
+//! schedule was set. An interrupted task is taken up by the conversation when it is the
+//! conversation's; any other runs as a job: a thread of its own on a runtime of its own, closed
+//! when its run has settled. A job is not a conversation, so nobody attaches to it; its result
+//! reaches the owner as a notice, as every run nobody watches does.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use nypi_core::ledger::TaskRecord;
 use nypi_core::place::{DeviceFolder, Remote};
 use nypi_core::pulse::{PulseBus, PulseId, PulseSource};
 use nypi_core::runtime::{HandingOver, Runtime, RuntimeOptions, SessionMode};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 
 use crate::daemon::{PrimaryStream, Role, Thread};
@@ -84,8 +84,8 @@ pub struct Jobs(Arc<Inner>);
 
 struct Inner {
     paths: Paths,
-    /// The daemon's conversations, when this process is the daemon.
-    threads: Option<Arc<PrimaryStream>>,
+    /// The hub's conversation.
+    primary: Arc<PrimaryStream>,
     make: MakeRuntime,
     /// The hub's bus: every job is a thread on it.
     bus: PulseBus,
@@ -104,10 +104,11 @@ struct Inner {
 }
 
 impl Jobs {
-    pub(crate) fn new(paths: Paths, threads: Option<Arc<PrimaryStream>>, make: MakeRuntime, bus: PulseBus) -> Jobs {
+    pub(crate) fn new(paths: Paths, primary: Arc<PrimaryStream>, make: MakeRuntime) -> Jobs {
+        let bus = primary.bus();
         Jobs(Arc::new(Inner {
             paths,
-            threads,
+            primary,
             make,
             bus: bus.root(),
             sessions: Mutex::new(HashSet::new()),
@@ -136,12 +137,6 @@ impl Jobs {
         self
     }
 
-    /// A runner for a process that is not the daemon: a terminal's own hub, the supervisor, a
-    /// one-shot command. `bus` is that hub's.
-    pub fn here(paths: &Paths, bus: PulseBus) -> Jobs {
-        Jobs::new(paths.clone(), None, real_runtimes(), bus)
-    }
-
     /// Stop every job where it is, as a restart would, and start none from now on (decision D95):
     /// the hub that takes over resumes what they were doing.
     pub(crate) fn halt(&self) {
@@ -159,8 +154,7 @@ impl Jobs {
         Ok(runtime)
     }
 
-    /// A job's runtime at a folder on another device: only the daemon reaches devices, and only
-    /// while the device's node is connected.
+    /// A job's runtime at a folder on another device, while the device's node is connected.
     async fn runtime_at(
         &self,
         origin: &str,
@@ -168,7 +162,7 @@ impl Jobs {
         remote: &DeviceFolder,
         session: SessionMode,
     ) -> anyhow::Result<Runtime> {
-        let place = self.0.threads.as_ref().and_then(|threads| threads.remote_place(remote));
+        let place = self.0.primary.remote_place(remote);
         let Some(place) = place else {
             anyhow::bail!("{} is not connected to this hub", remote.device);
         };
@@ -205,12 +199,14 @@ impl Jobs {
     }
 
     /// Orders taken and not carried out yet.
-    pub fn running(&self) -> usize {
+    #[cfg(test)]
+    fn running(&self) -> usize {
         self.0.running.load(Ordering::SeqCst)
     }
 
-    /// Wait until every order taken has been carried out (a one-shot command, before it exits).
-    pub async fn wait(&self) {
+    /// Wait until every order taken has been carried out.
+    #[cfg(test)]
+    async fn wait(&self) {
         loop {
             let settled = self.0.settled.notified();
             if self.running() == 0 {
@@ -224,41 +220,21 @@ impl Jobs {
         let inner = &self.0;
         match order {
             Order::Prompt { cwd, remote, text, source, cause, .. } => {
-                let command =
-                    json!({ "type": "prompt", "message": text, "source": source, "origin": "timer", "cause": cause });
                 // The hub's conversation takes it, after whatever runs, and works where the
                 // schedule was set: in that folder, or at that device's folder.
-                if let Some(primary) = &inner.threads {
-                    let mut command = command;
-                    command["focus"] = json!(primary.focus_at(Some(&cwd), remote.as_ref()));
-                    anyhow::ensure!(primary.thread().send(command.to_string()), "the conversation is closed");
-                    return Ok(());
-                }
-                // Another process is the daemon: the same, over its socket.
-                let source = serde_json::to_value(&source)?;
-                let delivered =
-                    crate::link::deliver_at(&inner.paths, Some(&cwd), remote.as_ref(), &text, &source, "timer").await;
-                if delivered.unwrap_or(false) {
-                    return Ok(());
-                }
-                if let Some(remote) = &remote {
-                    anyhow::bail!("it works at {remote}, which only the hub reaches, and the hub is not running");
-                }
-                let runtime = self.runtime("timer", cwd, SessionMode::New).await?;
-                self.job(runtime, Role::Job { origin: "timer" }, Some(command), Some(1)).await;
+                let focus = inner.primary.focus_at(Some(&cwd), remote.as_ref());
+                let command = json!({ "type": "prompt", "message": text, "source": source, "origin": "timer",
+                                      "cause": cause, "focus": focus });
+                anyhow::ensure!(inner.primary.thread().send(command.to_string()), "the conversation is closed");
                 Ok(())
             }
             Order::Resume(task) => {
                 let Some(session) = task.session_path.clone() else {
                     anyhow::bail!("it ran without a saved session");
                 };
-                // The conversation the task belongs to takes it up as it opens.
+                // The conversation takes up its own as it opens.
                 let remote = task.remote.as_ref();
-                let owner = match &inner.threads {
-                    Some(primary) => primary.thread().session().map(str::to_string),
-                    None => crate::link::thread_session(&inner.paths, &task.cwd, remote).await.ok().flatten(),
-                };
-                if owner.as_deref() == Some(task.session_id.as_str()) {
+                if inner.primary.thread().session() == Some(task.session_id.as_str()) {
                     return Ok(());
                 }
                 // One job per session: it takes up every task that session left.
@@ -272,7 +248,7 @@ impl Jobs {
                         Some(remote) => self.runtime_at("resume", task.cwd.clone(), remote, opened).await?,
                         None => self.runtime("resume", task.cwd.clone(), opened).await?,
                     };
-                    self.job(runtime, Role::Job { origin: "resume" }, None, None).await;
+                    self.job(runtime, Role::Job { origin: "resume" }).await;
                     anyhow::Ok(())
                 }
                 .await;
@@ -282,10 +258,10 @@ impl Jobs {
         }
     }
 
-    /// Run `runtime` as a job thread: give it `command`, if there is one, wait for `settles`
-    /// runs to end (without a number: the runs the thread began by itself, the tasks its session
-    /// left unfinished), as the thread's typed records say (decision D128), and close it.
-    async fn job(&self, runtime: Runtime, role: Role, command: Option<Value>, settles: Option<usize>) {
+    /// Run `runtime` as a job thread: wait for the runs the thread began by itself (the tasks its
+    /// session left unfinished) to end, as the thread's typed records say (decision D128), and
+    /// close it.
+    async fn job(&self, runtime: Runtime, role: Role) {
         let thread = Arc::new(Thread::start(runtime, role, &self.0.outlets));
         {
             let mut live = self.0.live.lock().unwrap();
@@ -295,12 +271,7 @@ impl Jobs {
         // Subscribed before the records are let go, so the job is seen from its first record.
         let mut records = thread.records();
         thread.release();
-        let mut left = settles.unwrap_or(thread.resuming);
-        if let Some(command) = command
-            && !thread.send(command.to_string())
-        {
-            left = 0;
-        }
+        let mut left = thread.resuming;
         while left > 0 {
             let out = match records.recv().await {
                 Ok(out) => out,
@@ -347,31 +318,11 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn a_fired_prompt_runs_as_a_job_here_and_its_result_reaches_the_owner() {
-        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let paths = Paths { home: home.path().to_path_buf() };
-        let faux = FauxProvider::new(vec![FauxResponse::text("Backed up.\n\nDone: the backup ran.")]);
-        let jobs = Jobs::new(paths.clone(), None, faux_runtimes(home.path(), &faux), PulseBus::new());
-        jobs.take(Order::Prompt {
-            schedule: "s-1".into(),
-            cwd: work.path().to_path_buf(),
-            remote: None,
-            text: "run the backup".into(),
-            source: PulseSource::Timer { schedule: "s-1".into() },
-            cause: None,
-        });
-        assert_eq!(jobs.running(), 1);
-        tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("the job settled");
-
-        // It was a task of its own, named for where it came from, and nobody watched it.
-        let tasks = Ledger::new(paths.ledger()).load();
-        let task = tasks.values().next().expect("the run is in the ledger");
-        assert_eq!((task.state, task.origin.as_str()), (TaskState::Done, "timer"));
-        let told = Outbox::new(paths.outbox()).load();
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert_eq!(told[0].text, "Done: the backup ran.");
-        assert_eq!(faux.requests().len(), 1);
+    /// A hub's conversation that is never spoken to, for jobs that do not reach it.
+    fn quiet_primary(home: &std::path::Path) -> Arc<PrimaryStream> {
+        let work = home.join("hub");
+        std::fs::create_dir_all(&work).unwrap();
+        crate::daemon::tests::primary(crate::daemon::tests::runtime(home, &work, &FauxProvider::new(Vec::new())))
     }
 
     #[tokio::test]
@@ -380,19 +331,33 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         std::fs::write(home.path().join("settings.json"), r#"{ "notify": { "channels": [] } }"#).unwrap();
         let broken: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("no model is set up") }));
-        let jobs = Jobs::new(paths.clone(), None, broken, PulseBus::new());
-        jobs.take(Order::Prompt {
-            schedule: "s-1".into(),
-            cwd: home.path().to_path_buf(),
-            remote: None,
-            text: "run the backup".into(),
-            source: PulseSource::Timer { schedule: "s-1".into() },
-            cause: None,
-        });
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), broken);
+        let session = home.path().join("left.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let ledger = Ledger::new(paths.ledger());
+        let task = nypi_core::ledger::TaskId("t-left".into());
+        ledger
+            .append(&nypi_core::ledger::LedgerEvent::Created {
+                task: task.clone(),
+                at: chrono::Utc::now().to_rfc3339(),
+                goal: "build the report".into(),
+                prompt: "build the report".into(),
+                owner: "lucia".into(),
+                origin: "cli".into(),
+                parent: None,
+                session_id: "another".into(),
+                session_path: Some(session),
+                cwd: home.path().to_path_buf(),
+                remote: None,
+                pid: dead_pid(),
+                pulse: None,
+            })
+            .unwrap();
+        jobs.take(Order::Resume(Box::new(ledger.get(&task).unwrap())));
         tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("it ended");
         let told = Outbox::new(paths.outbox()).load();
         assert_eq!(told.len(), 1);
-        assert_eq!(told[0].text, "Failed: scheduled task s-1 could not run: no model is set up.");
+        assert_eq!(told[0].text, "Failed: resuming task t-left could not run: no model is set up.");
         assert_eq!(jobs.running(), 0);
     }
 
@@ -405,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_the_daemon_a_fired_prompt_joins_the_conversation_and_works_in_its_folder() {
+    async fn a_fired_prompt_joins_the_conversation_and_works_in_its_folder() {
         let home = tempfile::tempdir().unwrap();
         let site = home.path().join("site");
         std::fs::create_dir_all(&site).unwrap();
@@ -421,7 +386,7 @@ mod tests {
             crate::daemon::tests::primary(crate::daemon::tests::routed(home.path(), home.path(), &faux, &nodes));
         // No job runtime is made: the hub's conversation is where it runs.
         let none: MakeRuntime = Arc::new(|_, _, _, _| Box::pin(async { anyhow::bail!("a job runtime was asked for") }));
-        let jobs = Jobs::new(paths.clone(), Some(threads.clone()), none, threads.bus());
+        let jobs = Jobs::new(paths.clone(), threads.clone(), none);
         let mut hub = threads.bus().subscribe("test", &[]);
         let fired = threads.bus().publish(
             PulseSource::Timer { schedule: "s-2".into() },
@@ -517,7 +482,7 @@ mod tests {
         assert!(interrupted.is_interrupted());
 
         // The watchdog may hand the same session over twice before the first job has it open.
-        let jobs = Jobs::new(paths.clone(), None, make, PulseBus::new());
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), make);
         jobs.take(Order::Resume(Box::new(interrupted.clone())));
         jobs.take(Order::Resume(Box::new(interrupted)));
         tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("the job settled");

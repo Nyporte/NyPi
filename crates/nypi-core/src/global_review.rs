@@ -17,9 +17,8 @@
 //! no rest after a review that did nothing. What paces them is the clocks, one review at a time,
 //! and whatever wakes the Principal going first.
 //!
-//! One Principal of a home runs them. A terminal's own session beside the hub has a Principal
-//! too, over the same goals and vault, so the runner that asks the clocks holds the home's round
-//! lock `run/review.lock` for its life, and another process's starts no review while it is held.
+//! One Principal of a home runs them: the hub's, as there is one hub to a home and no other
+//! process has a Principal (decision D153).
 //!
 //! A review is the Principal's alone (decision D149): there is no other way to run one, so there
 //! is no model of its own to set. What a review leaves (the pass log) and the vault's upkeep done
@@ -37,8 +36,7 @@ pub const QUIET: Duration = Duration::from_secs(10 * 60);
 /// How long after the last review the next one comes while work goes on.
 pub const PERIODIC: Duration = Duration::from_secs(60 * 60);
 /// How often the Principal looks again at what only another process or a later moment changes:
-/// the settings file while the switch is off, the home's review lock while another process holds
-/// it, a hub being moved.
+/// the settings file while the switch is off, a hub being moved.
 pub const LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// `globalReview` in the settings: the user's own, never a project's (`USER_ONLY_SETTINGS`). A

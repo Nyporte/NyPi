@@ -194,7 +194,9 @@ impl Notifier {
             let paired = !Access::load(&access).allowed_chat_ids.is_empty();
             match TelegramApi::from_settings(paths, settings) {
                 Ok(Some(api)) if paired => notifier.channels.push(Channel::Telegram { api, access }),
-                Ok(Some(_)) => notifier.problems.push("Telegram: no chat is paired yet (run nypi telegram)".into()),
+                Ok(Some(_)) => notifier
+                    .problems
+                    .push("Telegram: no chat is paired yet (nypi status shows the pairing code)".into()),
                 Ok(None) => notifier
                     .problems
                     .push("Telegram: no bot token (TELEGRAM_BOT_TOKEN, or channels.telegram.botTokenSecret)".into()),

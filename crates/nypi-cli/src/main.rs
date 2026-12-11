@@ -36,8 +36,8 @@ mod update_tests;
 use clap::Parser as _;
 use nypi_core::config::Paths;
 // The hub's modules, named here as the rest of this crate names them.
-use nypi_hub::channels::telegram;
-use nypi_hub::{bridge, commands, daemon, jobs, notify, rpc, scheduler, watchdog};
+
+use nypi_hub::{commands, daemon, notify, rpc, scheduler, watchdog};
 
 /// Set once at startup when nobody is watching this process (`--unattended`).
 static UNATTENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

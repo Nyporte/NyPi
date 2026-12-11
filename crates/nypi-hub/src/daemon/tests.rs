@@ -705,7 +705,6 @@ async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
         },
         since: Instant::now() - since,
         escalated: false,
-        asking: None,
     };
     hub.approvals.lock().unwrap().insert("approval-1".into(), ask(Duration::from_secs(5)));
     watch(&hub, &teller, None).await;
@@ -1069,11 +1068,9 @@ async fn a_machine_joins_with_the_users_approval_and_is_held_to_its_trust() {
     assert!(error.to_string().contains("invite code is unknown, used, or expired"), "{error:#}");
 
     // Removing the laptop closes its node and talk links at once (decision D83): a removal
-    // in the hub's process wakes the register's look itself (decision D128), and the word
-    // `nypi devices remove` sends from another process finds them closed or closes them.
+    // in the hub's process, where `nypi devices remove` runs (decision D153), wakes the
+    // register's look itself (decision D128).
     assert_eq!(Peers::open(&paths).remove("laptop").unwrap(), 1);
-    let changed = crate::link::peers_changed_at(&socket).await.unwrap();
-    assert!(changed.is_some(), "the hub answers: {changed:?}");
     let ended =
         tokio::time::timeout(Duration::from_secs(10), async { while let Ok(Some(_)) = records.next_line().await {} });
     assert!(ended.await.is_ok(), "the talk link was closed");

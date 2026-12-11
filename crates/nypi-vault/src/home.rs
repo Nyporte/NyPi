@@ -54,10 +54,6 @@ impl Paths {
     pub fn telegram_access(&self) -> PathBuf {
         self.home.join("telegram.json")
     }
-    /// Control socket of a running Telegram bridge (guarded by the Inspector).
-    pub fn bridge_socket(&self) -> PathBuf {
-        self.home.join("run").join("telegram.sock")
-    }
     pub fn sessions(&self) -> PathBuf {
         self.home.join("sessions")
     }

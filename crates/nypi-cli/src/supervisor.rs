@@ -3,9 +3,10 @@
 //! reads `instance.json`: on the hub it keeps the daemon (`nypi hub run`, which serves the board
 //! in its own process, decision D127) there, starting one that is not running, killing and starting again one that hangs, and telling the
 //! user when it had to (a service that keeps stopping is retried more slowly and reported as an
-//! error); and it does the rounds that must not depend on the daemon being well (due schedules,
-//! stalled and interrupted tasks, notices no channel has taken; never a review, decision D145), sharing the
-//! watchdog's and scheduler's locks with the daemon so nothing is reported twice. On a node it
+//! error); and, while no hub answers, it keeps the user told: stalled tasks and notices no channel
+//! has taken, sharing the watchdog's lock with a hub that may start at any moment so nothing is
+//! reported twice. Rounds are the hub's alone (decision D153): it fires no schedule, takes up no
+//! task, and starts no review. On a node it
 //! keeps `nypi node run` there and does no rounds: they are the hub's. When the mode changes
 //! between rounds, what the old mode ran is stopped before the new mode's services start.
 //! `nypi hub up` and `nypi node up` install it as a service (a macOS LaunchAgent, or a systemd
@@ -14,7 +15,6 @@
 //! stale only because the machine slept is never killed, and a running one is killed only once it
 //! has been silent for `HUNG_CONFIRM` of awake time on top of its stale beat.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -352,10 +352,10 @@ fn in_startup_grace(running: bool, last_start: Option<Instant>, seen_alive: bool
     running && !seen_alive && last_start.is_some_and(|at| now.duration_since(at) < STARTUP_GRACE)
 }
 
-/// Whether the supervisor does the scheduler's and the watchdog's rounds itself: on the hub,
-/// while no daemon is there to. A daemon it has just started is not beating yet but will do
-/// them, and doing them here too would fire a schedule or raise a notice twice in its first
-/// minute (round 1, above all). `daemon_answering` is `answering`'s.
+/// Whether the supervisor does the watchdog's round itself: on the hub, while no hub is there to.
+/// A daemon it has just started is not beating yet but will do it, and doing it here too would
+/// raise a notice twice in its first minute (round 1, above all). `daemon_answering` is
+/// `answering`'s.
 fn fallback_rounds(hub: bool, daemon_answering: bool, daemon_starting: bool) -> bool {
     hub && !daemon_answering && !daemon_starting
 }
@@ -424,8 +424,6 @@ impl<T: Send + 'static> OneAtATime<T> {
 /// What carries over between rounds.
 #[derive(Default)]
 pub struct State {
-    /// When each condition trigger was last checked (the scheduler's own bookkeeping).
-    checked: BTreeMap<String, DateTime<Utc>>,
     last_watchdog: Option<Instant>,
     /// One of each `Managed`, in the order of `Managed::ALL`.
     kept: [Kept; Managed::ALL.len()],
@@ -435,8 +433,6 @@ pub struct State {
     /// The supervisor ends after this round, so its service manager starts it again from the
     /// binary now installed (an update put in place, or rolled back).
     pub exit: bool,
-    /// Carries out what the rounds find to do while no daemon is there to.
-    jobs: Option<crate::jobs::Jobs>,
     /// The background check of `update.mode` under way, if one is (decision D98).
     update_check: OneAtATime<UpdateCheck>,
     /// The wall clock and the monotonic one as each round last looked at them (decision D143).
@@ -825,8 +821,8 @@ async fn take_update_check(paths: &Paths, state: &mut State) -> Option<(&'static
     checked.told.map(|text| ("update", AlertLevel::Notice, text))
 }
 
-/// One round: fire what is due, check the ledger when its interval has passed, post what was
-/// found, and send again what is still open. Returns what was raised, for the log.
+/// One round: keep this machine's services, check the ledger when its interval has passed and no
+/// hub is there to, post what was found, and send again what is still open. Returns what was raised, for the log.
 pub async fn round(
     paths: &Paths,
     settings: &Settings,
@@ -871,28 +867,22 @@ pub async fn round(
             }
         }
     }
-    // The scheduler and the watchdog are modules of the daemon. The supervisor does their rounds
-    // only on the hub, while no daemon is there (it is off, down, or confirmed hung) and none it
-    // started is still starting, and then carries out here what they find to do. A node does
-    // none: the stores are the hub's.
+    // The watchdog is a module of the hub. The supervisor looks over the ledger only on the hub,
+    // while no hub is there (it is off, down, or confirmed hung) and none it started is still
+    // starting, and only to tell the user: what is due fires, and what was interrupted is taken
+    // up, when the hub runs again (decision D153). A node does none: the stores are the hub's.
     let now = Instant::now();
     let hub = &state.kept[Managed::Hub as usize];
     let daemon_answering = answering(daemon_health(paths, Utc::now()), hub, state.woke, now);
-    if fallback_rounds(wanted.hub, daemon_answering, hub.starting(now)) {
-        let jobs =
-            state.jobs.get_or_insert_with(|| crate::jobs::Jobs::here(paths, nypi_core::pulse::PulseBus::new())).clone();
-        let fired = scheduler::run_once(paths, &mut state.checked, None);
-        let fired = tokio::time::timeout(watchdog::ROUND_LIMIT, fired).await.unwrap_or_default();
-        raised.extend(fired.reports.into_iter().map(|(level, message)| ("scheduler", level, message)));
-        fired.orders.into_iter().for_each(|order| jobs.take(order));
-        let interval = Duration::from_secs(settings.watchdog.interval_seconds.max(5));
-        if settings.watchdog.enabled && state.last_watchdog.is_none_or(|at| at.elapsed() >= interval) {
-            state.last_watchdog = Some(Instant::now());
-            let found = watchdog::run_once(paths, &settings.watchdog, &state.clock);
-            let found = tokio::time::timeout(watchdog::ROUND_LIMIT, found).await.unwrap_or_default();
-            raised.extend(found.reports.into_iter().map(|(level, message)| ("watchdog", level, message)));
-            found.orders.into_iter().for_each(|order| jobs.take(order));
-        }
+    let interval = Duration::from_secs(settings.watchdog.interval_seconds.max(5));
+    if fallback_rounds(wanted.hub, daemon_answering, hub.starting(now))
+        && settings.watchdog.enabled
+        && state.last_watchdog.is_none_or(|at| at.elapsed() >= interval)
+    {
+        state.last_watchdog = Some(Instant::now());
+        let found = watchdog::run_once(paths, &settings.watchdog, &state.clock, watchdog::Resumes::Hub);
+        let found = tokio::time::timeout(watchdog::ROUND_LIMIT, found).await.unwrap_or_default();
+        raised.extend(found.reports.into_iter().map(|(level, message)| ("watchdog", level, message)));
     }
     post(paths, notifier, raised).await
 }

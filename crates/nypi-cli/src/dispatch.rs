@@ -1,7 +1,9 @@
 //! Where a parsed command line runs: a command of this machine's own at once, one of the hub's
-//! through `admin.rs`, a person's words through the hub they reach (the daemon here, or the hub
-//! this machine is a node of, decision D128), and else a runtime made in this process, with a hub
-//! of its own for a conversation.
+//! through `admin.rs`, and a person's words through the home's one hub (decision D153): the hub
+//! running here, the hub this machine is a personal node of (decision D128), or, where neither
+//! is, a hub this terminal holds while it is open. What is no conversation (`nypi rpc`, `--json`,
+//! a task resumed by name) runs in a runtime of this process, the worker alone, which writes none
+//! of the planes' files.
 
 use std::io::{IsTerminal, Read};
 
@@ -16,8 +18,8 @@ use crate::cli::{
 };
 use crate::run_once::print_mode;
 use crate::{
-    acp, admin, board, client, commands, daemon, eval, jobs, machine, mcp_bridge, memory, node, notify, review, rpc,
-    settings_with_keys, supervisor, tasks, telegram, trust, tui, unattended, update, watchdog,
+    acp, admin, board, client, commands, daemon, eval, machine, mcp_bridge, memory, node, notify, review, rpc,
+    settings_with_keys, supervisor, tasks, trust, tui, unattended, update,
 };
 
 /// Run what the command line asked for, and give the process its exit code.
@@ -58,11 +60,6 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
             commands::print_sessions(&Paths::discover(), &cwd, 50);
             return Ok(0);
         }
-        // With the daemon running Telegram as a channel there is no bridge to start: say how to pair.
-        Some(Command::Telegram) if let Some(help) = telegram::pairing_help(&Paths::discover()) => {
-            println!("{help}");
-            return Ok(0);
-        }
         Some(Command::Board { link: true, .. }) => return nypi_board::print_link(&Paths::discover()),
         Some(Command::Board { local, port, new_token, .. }) => {
             let paths = Paths::discover();
@@ -95,35 +92,13 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
             let text = if text.is_empty() { "This is a test notice from NyPi.".to_string() } else { text.join(" ") };
             return Ok(notify::test(&settings, &paths, &cwd, &text).await);
         }
-        Some(Command::Watchdog) => {
-            let paths = Paths::discover();
-            let settings = settings_with_keys(&paths, &cwd)?;
-            let notifier = notify::Notifier::from_settings(&settings, &paths, &cwd, true);
-            let round = watchdog::run_once(&paths, &settings.watchdog, &nypi_core::awake::AwakeClock::default()).await;
-            if round.reports.is_empty() {
-                println!("Nothing needs attention (or another NyPi process is checking right now).");
-            }
-            // The round has already acted on what it found (a task marked stalled or failed is
-            // not found again), so printing alone would lose it when cron runs this.
-            let shown_in = std::io::stdout().is_terminal().then_some("the terminal");
-            for (level, message) in round.reports {
-                println!("{message}");
-                let notice = notify::Notice { source: "watchdog", level, text: &message, task: None, shown_in };
-                notify::post(&paths, notifier.as_ref(), notice).await;
-            }
-            notify::flush(&paths, notifier.as_ref()).await;
-            // A task taken up again runs here, and the command returns when it has ended.
-            let jobs = jobs::Jobs::here(&paths, nypi_core::pulse::PulseBus::new());
-            round.orders.into_iter().for_each(|order| jobs.take(order));
-            jobs.wait().await;
-            return Ok(0);
-        }
         Some(Command::Supervisor) => return supervisor::run(&Paths::discover(), &cwd).await,
         Some(Command::Status) => return machine::status(&Paths::discover()).await,
         Some(Command::Hub { action: HubAction::Up { entry, name } }) => {
             return machine::hub_up(&Paths::discover(), entry.as_deref(), name.as_deref()).await;
         }
         Some(Command::Hub { action: HubAction::Down }) => return machine::down(&Paths::discover(), "hub"),
+        Some(Command::Hub { action: HubAction::Run }) => return hub_run(&cli, cwd).await,
         Some(Command::Hub { action: HubAction::Here { force, yes } }) => {
             return machine::hub_here(&Paths::discover(), *force, *yes).await;
         }
@@ -193,87 +168,87 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         _ => {}
     }
-    // Resuming runs in the task's own session and directory, whatever this shell's are.
-    let resume = match &cli.command {
-        Some(Command::Tasks { action: Some(TasksCommand::Resume { id }), .. }) => {
-            Some(tasks::resumable(&Paths::discover(), id)?)
-        }
-        _ => None,
-    };
-    let cwd = resume.as_ref().map(|task| task.cwd.clone()).unwrap_or(cwd);
-
-    // With the daemon running, this process is an interface of it, not another Lucia (decision
-    // D66): a terminal attaches to its folder's thread, and what a schedule or a review has to
-    // say is handed to the daemon. Only what needs a runtime of its own stays here.
     let paths = Paths::discover();
-    // A person's own message, as opposed to a job a helper process runs or `--json` prints.
-    let mut way = match cli.command.is_none() && !cli.json {
-        true => {
-            Some(Way::of(&cli, &nypi_core::config::Settings::load(&paths, &cwd).unwrap_or_default(), &paths, &cwd)?)
+    // A Global Duty Review is the Principal's alone, and the Principal is the hub's (decisions
+    // D149, D153): where no hub runs none runs, and whoever asked is told what it needs.
+    if let Some(asked) = review_asked(&cli) {
+        return match review::asked(&paths, asked).await? {
+            Some(code) => Ok(code),
+            None => anyhow::bail!(review::no_principal()),
+        };
+    }
+    if cli.common.on.is_some() && (cli.command.is_some() || cli.json) {
+        anyhow::bail!(
+            "--on works through the hub's conversation, which holds it while the device's node does the work"
+        );
+    }
+    match &cli.command {
+        Some(Command::Tasks { action: Some(TasksCommand::Resume { id }), .. }) => resume(&cli, &paths, id).await,
+        Some(Command::Rpc) => {
+            rpc::run(runtime_for(&cli, cwd, session_of(&cli.common), None).await?).await?;
+            Ok(0)
         }
-        false => None,
-    };
-    if cli.common.on.is_some() && cli.common.standalone {
-        anyhow::bail!("--on works through the hub, which holds the conversation while the device's node does the work");
-    }
-    if !cli.common.standalone
-        && client::hub_running(&paths)
-        && let Some(code) = through_the_daemon(&cli, &paths, resume.as_ref()).await?
-    {
-        return Ok(code);
-    }
-    // A Global Duty Review is the Principal's alone (decision D149): where none took it (no hub
-    // running, or `--standalone`) none runs, and whoever asked is told what it needs.
-    if review_asked(&cli).is_some() {
-        anyhow::bail!(review::no_principal(cli.common.standalone));
-    }
-    // A person's own words go to the hub's conversation wherever this machine reaches it: the hub
-    // here, or the hub this machine is a personal node of (decisions D93, D128); an exec-only
-    // node cannot talk to it. Only what needs a runtime of its own stays here, and a session of
-    // this terminal's own is what `--standalone` gives.
-    if !cli.common.standalone
-        && let Some(talk) = way.take()
-    {
-        match talk_through_a_hub(&cli, &paths, &cwd, talk).await? {
-            Ok(code) => return Ok(code),
-            Err(talk) => way = Some(talk),
+        // `--json`: every event of this process's own run, as lines.
+        None if cli.json => {
+            let prompt = print_prompt(&cli.prompt.join(" "))?;
+            let mut runtime = runtime_for(&cli, cwd, session_of(&cli.common), None).await?;
+            print_mode(&mut runtime, Job::Prompt(prompt), true).await
         }
+        None => converse(&cli, &paths, &cwd).await,
+        Some(_) => anyhow::bail!("nothing runs for this command with these flags (nypi help lists them)"),
     }
+}
 
+/// `nypi hub run`: this process is the home's hub until it is stopped (decision D153).
+async fn hub_run(cli: &Cli, cwd: std::path::PathBuf) -> anyhow::Result<i32> {
+    let paths = Paths::discover();
+    // The hub's socket first: nothing of a second hub (its board, its runtime) starts beside one
+    // that runs.
+    let listener = daemon::claim(&paths)?;
+    // The conversation reaches every device whose node connects to this hub, and works where
+    // each message's sender is.
+    let nodes = nypi_hub::nodes::Nodes::starting(&paths);
+    // This process is the daemon from here: its log starts now, so the board's own lines (where
+    // it serves, why it could not start) are kept (decision D132). The hub serves the board in
+    // its own process (decision D127), started before the conversation's runtime so that
+    // runtime, and every one after it, reports to it.
+    nypi_hub::daemon::start_logging();
+    let hosted_board = board::in_hub(&paths);
+    let devices = nodes.clone() as std::sync::Arc<dyn nypi_core::place::DeviceLookup>;
+    // The hub's one conversation, whichever folder it was started in (decision D79).
+    let runtime = runtime_for(cli, cwd, SessionMode::Primary, Some(devices)).await?;
+    daemon::run(listener, runtime, nodes, hosted_board, admin::for_hub()).await
+}
+
+/// `nypi tasks resume`: the hub's conversation takes up its own task; another runs here, in its
+/// own session and folder, printed as it goes.
+async fn resume(cli: &Cli, paths: &Paths, id: &str) -> anyhow::Result<i32> {
+    let task = tasks::resumable(paths, id)?;
+    if client::hub_session(paths).await?.as_deref() == Some(task.session_id.as_str()) {
+        println!("Task {} belongs to the hub's conversation; the hub resumes it.", task.id);
+        return Ok(0);
+    }
+    if let Some(remote) = &task.remote {
+        // Only the hub reaches a device; this computer's tools must not take it up.
+        anyhow::bail!("task {} works at {remote}; the hub resumes it while that device is connected", task.id);
+    }
+    let session = task.session_path.clone().expect("resumable tasks have a session file");
+    let mut runtime = runtime_for(cli, task.cwd.clone(), SessionMode::Open(session), None).await?;
+    print_mode(&mut runtime, Job::Resume(task.id), cli.json).await
+}
+
+/// A runtime of this process at `cwd`, on the run's own flags, its MCP servers connected.
+async fn runtime_for(
+    cli: &Cli,
+    cwd: std::path::PathBuf,
+    session: SessionMode,
+    devices: Option<std::sync::Arc<dyn nypi_core::place::DeviceLookup>>,
+) -> anyhow::Result<Runtime> {
     let common = &cli.common;
-    let session = if let Some(task) = &resume {
-        SessionMode::Open(task.session_path.clone().expect("resumable tasks have a session file"))
-    } else if common.no_session {
-        SessionMode::Ephemeral
-    } else if let Some(path) = &common.session {
-        SessionMode::Open(path.clone())
-    } else if matches!(cli.command, Some(Command::Telegram | Command::Hub { action: HubAction::Run })) {
-        // The hub's one conversation, whichever folder the daemon was started in (decision D79).
-        SessionMode::Primary
-    } else if common.continue_session {
-        SessionMode::Continue
-    } else {
-        SessionMode::New
-    };
     let thinking = match &common.thinking {
         Some(text) => Some(ThinkingLevel::parse(text).with_context(|| format!("Unknown thinking level: {text}"))?),
         None => None,
     };
-    // The daemon's conversation reaches every device whose node connects to this hub, and works
-    // where each message's sender is; a terminal's own runtime has the one place it was started in.
-    let hub_here = matches!(cli.command, Some(Command::Telegram | Command::Hub { action: HubAction::Run }));
-    let nodes = hub_here.then(|| nypi_hub::nodes::Nodes::starting(&Paths::discover()));
-    // The hub serves the board in its own process (decision D127), started before the
-    // conversation's runtime so that runtime, and every one after it, reports to it.
-    // Never beside a hub already running here: that one serves its own.
-    // This process is the daemon from here: its log starts now, so the board's own lines
-    // (where it serves, why it could not start) are kept (decision D132).
-    let hosted_board = (hub_here && !client::hub_running(&paths))
-        .then(|| {
-            nypi_hub::daemon::start_logging();
-            board::in_hub(&paths)
-        })
-        .flatten();
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd,
         model: common.model.clone(),
@@ -281,13 +256,12 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
         models: common.models.clone(),
         tools: common.tools.clone(),
         session,
-        // Every conversation is told what else is being worked on, the daemon's and a
-        // terminal's own alike: the ledger is shared, and reading it is cheap.
+        // Every runtime is told what else is being worked on: the ledger is shared, and reading
+        // it is cheap.
         active_tasks: true,
-        devices: nodes.clone().map(|nodes| nodes as std::sync::Arc<dyn nypi_core::place::DeviceLookup>),
+        devices,
         ..Default::default()
     })?;
-
     for error in runtime.connect_mcp().await {
         eprintln!("warning: {error}");
     }
@@ -296,63 +270,98 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
         while alerts.try_recv().is_ok() {}
         runtime.restore_alerts(alerts);
     }
+    Ok(runtime)
+}
 
-    if matches!(cli.command, Some(Command::Telegram)) {
-        // Telegram is a channel of the hub; with no daemon running, this becomes the daemon.
-        match telegram::api::bot_token(&paths, &runtime.settings) {
-            Ok(Some(_)) => {}
-            Ok(None) => anyhow::bail!(
-                "No bot token. Create a bot with @BotFather, then store its token with `nypi secrets set \
-                 channels/telegram` and set channels.telegram.botTokenSecret to cred://channels/telegram (or add \
-                 TELEGRAM_BOT_TOKEN=<token> to ~/.env)"
-            ),
-            Err(why) => anyhow::bail!("Telegram cannot start: {why}"),
+/// The session a run of this process's own opens (`nypi rpc`, `--json`), as Pi's flags ask.
+fn session_of(common: &crate::cli::CommonArgs) -> SessionMode {
+    if common.no_session {
+        SessionMode::Ephemeral
+    } else if let Some(path) = &common.session {
+        SessionMode::Open(path.clone())
+    } else if common.continue_session {
+        SessionMode::Continue
+    } else {
+        SessionMode::New
+    }
+}
+
+/// A person's words, through the home's one hub (decisions D66, D128, D153): the hub running
+/// here, else the hub this machine is a personal node of, else one this terminal holds while it
+/// is open. The flags that choose a runtime choose the one this terminal holds; a hub that runs
+/// already keeps its own, so with one they are refused. `--on` names a folder on a device the hub
+/// reaches.
+async fn converse(cli: &Cli, paths: &Paths, cwd: &std::path::Path) -> anyhow::Result<i32> {
+    let settings = nypi_core::config::Settings::load(paths, cwd).unwrap_or_default();
+    let way = Way::of(cli, &settings, paths, cwd)?;
+    let show_thinking = !cli.common.hide_thinking;
+    // A conversation at another device: the hub holds it, and that device's node does the work.
+    let focus = match &cli.common.on {
+        Some(device) => {
+            let folder = cli.common.at.clone().unwrap_or_else(|| cwd.display().to_string());
+            nypi_hub_proto::AmbientFocus { device: Some(device.clone()), cwd: folder.into() }
         }
-        if client::hub_running(&paths) {
-            anyhow::bail!(
-                "The hub is running without its Telegram channel (channels.telegram.enabled is off, or the bot did not \
-                 answer). See {}",
-                daemon::log_path(&paths).display()
-            );
-        }
-        println!("Telegram is a channel of the hub. Starting the hub here; Ctrl-C stops it.");
-        println!("To pair a chat, run this in another terminal: nypi telegram");
-        return daemon::run(runtime, true, nodes.expect("made for the hub"), hosted_board, admin::for_hub()).await;
-    }
-    if matches!(cli.command, Some(Command::Hub { action: HubAction::Run })) {
-        return daemon::run(runtime, false, nodes.expect("made for the hub"), hosted_board, admin::for_hub()).await;
-    }
-    if let Some(task) = resume {
-        return print_mode(&mut runtime, Job::Resume(task.id), cli.json).await;
-    }
-    if matches!(cli.command, Some(Command::Rpc)) {
-        rpc::run(runtime).await?;
-        return Ok(0);
-    }
-    let Some(way) = way else {
-        // `--json`: every event of this process's own run, as lines.
-        let prompt = print_prompt(&cli.prompt.join(" "))?;
-        return print_mode(&mut runtime, Job::Prompt(prompt), true).await;
+        None => nypi_hub_proto::AmbientFocus { device: None, cwd: cwd.to_path_buf() },
     };
+    let reached = client::Link::reach(paths, Some(&focus), way.answers()).await;
+    match reached {
+        Ok(Some(link)) => {
+            let flags = runtime_flags(&cli.common);
+            if !flags.is_empty() {
+                // The conversation goes on as it was; the hub's runtime is not this terminal's.
+                drop(link.leave().await);
+                anyhow::bail!(
+                    "the hub is running, and its conversation is the one there is: {} would choose a runtime of this \
+                     terminal's own. Its models are the settings' (nypi models, the board's Settings); --json and \
+                     nypi rpc run on these flags, the worker alone.",
+                    flags.join(", ")
+                );
+            }
+            way.talk(link, paths, show_thinking).await
+        }
+        Ok(None) if cli.common.on.is_some() => anyhow::bail!(
+            "--on works through the hub, which holds the conversation while the device's node does the work. \
+             Start it with nypi hub up (or nypi hub run)."
+        ),
+        Ok(None) => host(cli, paths, cwd, way).await,
+        Err(error) => Err(error),
+    }
+}
 
-    // No daemon (or a session of its own was asked for): the hub runs in this process, on the
-    // runtime these options made, and the same interface talks to it (decision D67, part 2): chat
-    // in front, the Principal, and the workers, as in every conversation (decision D152). A chat
-    // model asked for on the command line must exist; one the settings name that NyPi does not
-    // know is said by chat's first turn, which runs on the work's model, as in the daemon.
+/// No hub runs here, and this machine is no node of one: this terminal holds the home's hub for
+/// as long as it is open (decision D153), on the runtime its flags choose, in the hub's one
+/// conversation unless a session was named. Another hub that took the home meanwhile is talked to
+/// instead.
+async fn host(cli: &Cli, paths: &Paths, cwd: &std::path::Path, way: Way) -> anyhow::Result<i32> {
+    let common = &cli.common;
+    let session = match (&common.session, common.no_session) {
+        (_, true) => SessionMode::Ephemeral,
+        (Some(path), false) => SessionMode::Open(path.clone()),
+        // `-c` too: the hub's conversation is the one that goes on.
+        (None, false) => SessionMode::Primary,
+    };
+    let mut runtime = runtime_for(cli, cwd.to_path_buf(), session, None).await?;
+    // A chat model asked for on the command line must exist; one the settings name that NyPi does
+    // not know is said by chat's first turn, which runs on the work's model, as in the daemon.
     if let Some(model) = &common.chat_model {
         if runtime.registry.find(model).is_none() {
             anyhow::bail!("The chat model {model} is not a known model (nypi models lists them)");
         }
         runtime.settings.chat.model = Some(model.clone());
     }
-    let link = client::Link::local(runtime, way.answers()).await?;
-    way.talk(link, &paths, !common.hide_thinking).await
+    let link = match client::Link::hosted(runtime, way.answers(), admin::for_hub()).await {
+        Ok(link) => link,
+        Err(error) => match client::Link::hub(paths, Some(cwd), way.answers()).await? {
+            Some(link) => link,
+            None => return Err(error),
+        },
+    };
+    way.talk(link, paths, !common.hide_thinking).await
 }
 
 /// How a person's message is taken and answered: one printed answer, the full-screen UI, or the
-/// line-based terminal. The same three over a link to the daemon and over one to a hub of this
-/// process.
+/// line-based terminal. The same three over a link to the daemon and over one to the hub this
+/// terminal holds.
 enum Way {
     Print(String),
     FullScreen(Option<String>),
@@ -396,105 +405,30 @@ impl Way {
     }
 }
 
-/// Why this invocation needs a runtime of its own even though the daemon runs, if it does.
-fn needs_own_runtime(cli: &Cli) -> Option<&'static str> {
-    let common = &cli.common;
-    // `--mode text` is the conversation as it always is; `json` and `rpc` print this process's own.
-    if cli.json || cli.mode.as_deref().is_some_and(|mode| mode != "text") {
-        Some("--json and --mode print this process's own events")
-    } else if common.model.is_some() || common.thinking.is_some() || common.models.is_some() || common.tools.is_some() {
-        Some("a model, thinking level, or tool set of its own was asked for")
-    } else if common.session.is_some() || common.no_session || common.continue_session {
-        Some("a particular session was asked for")
-    } else if common.chat_model.is_some() {
-        Some("a chat model of its own was asked for")
-    } else {
-        None
-    }
+/// The flags given that choose a runtime of this terminal's own: its model, thinking level, tools,
+/// session, or chat model. `-c` is none of them, as the hub's conversation is the one that goes on.
+fn runtime_flags(common: &crate::cli::CommonArgs) -> Vec<&'static str> {
+    [
+        (common.model.is_some(), "--model"),
+        (common.thinking.is_some(), "--thinking"),
+        (common.models.is_some(), "--models"),
+        (common.tools.is_some(), "--tools"),
+        (common.session.is_some(), "--session"),
+        (common.no_session, "--no-session"),
+        (common.chat_model.is_some(), "--chat-model"),
+    ]
+    .into_iter()
+    .filter_map(|(given, flag)| given.then_some(flag))
+    .collect()
 }
 
 /// The Global Duty Review this invocation asks for by hand, when it does (decision D145):
-/// `nypi review run`, or `nypi goals review` for the goals first. `--why` is from before the hub's
-/// own clocks; what a person or cron starts is always a review asked for by hand.
+/// `nypi review run`, or `nypi goals review` for the goals first.
 fn review_asked(cli: &Cli) -> Option<review::Review> {
     match &cli.command {
-        Some(Command::Review { action: Some(ReviewCommand::Run { why: _ }) }) => Some(review::Review::Whole),
+        Some(Command::Review { action: Some(ReviewCommand::Run) }) => Some(review::Review::Whole),
         Some(Command::Goals { action: Some(GoalsCommand::Review) }) => Some(review::Review::GoalsFirst),
         _ => None,
-    }
-}
-
-/// Do this invocation's work through the running daemon. None when it has to run here.
-async fn through_the_daemon(
-    cli: &Cli,
-    paths: &Paths,
-    resume: Option<&nypi_core::ledger::TaskRecord>,
-) -> anyhow::Result<Option<i32>> {
-    // A Global Duty Review asked for by hand is the Principal's (decisions D145, D149).
-    if let Some(asked) = review_asked(cli) {
-        return review::asked(paths, asked).await;
-    }
-    match &cli.command {
-        // A thread that opens resumes what its conversation's last process left. When the task
-        // belongs to another conversation in that folder, it is resumed here as before.
-        Some(Command::Tasks { action: Some(TasksCommand::Resume { .. }), .. }) => {
-            let Some(task) = resume else { return Ok(None) };
-            let session = client::thread_session(paths, &task.cwd, task.remote.as_ref()).await?;
-            if let Some(remote) = &task.remote
-                && session.as_deref() != Some(task.session_id.as_str())
-            {
-                // Only the daemon reaches a device; this computer's tools must not take it up.
-                anyhow::bail!("task {} works at {remote}; the hub resumes it while that device is connected", task.id);
-            }
-            if session.as_deref() != Some(task.session_id.as_str()) {
-                return Ok(None);
-            }
-            println!("Task {} belongs to the hub's conversation in {}; it resumes it.", task.id, task.cwd.display());
-            Ok(Some(0))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// A person's words through the hub's conversation, wherever this machine reaches it (decision
-/// D128): the hub here first, else the hub this machine is a personal node of. `--on` names a
-/// folder on a device the hub reaches. The way back when it has to run here instead.
-async fn talk_through_a_hub(
-    cli: &Cli,
-    paths: &Paths,
-    cwd: &std::path::Path,
-    talk: Way,
-) -> anyhow::Result<Result<i32, Way>> {
-    if let Some(why) = needs_own_runtime(cli) {
-        if cli.common.on.is_some() {
-            anyhow::bail!("--on works through the hub, but {why}");
-        }
-        if client::hub_running(paths) && std::io::stderr().is_terminal() {
-            eprintln!("[the hub is running, but {why}: this is a separate session]");
-        }
-        return Ok(Err(talk));
-    }
-    // A conversation at another device: the hub holds it, and that device's node does the work.
-    let focus = match &cli.common.on {
-        Some(device) => {
-            let folder = cli.common.at.clone().unwrap_or_else(|| cwd.display().to_string());
-            nypi_hub_proto::AmbientFocus { device: Some(device.clone()), cwd: folder.into() }
-        }
-        None => nypi_hub_proto::AmbientFocus { device: None, cwd: cwd.to_path_buf() },
-    };
-    match client::Link::reach(paths, Some(&focus), talk.answers()).await {
-        Ok(Some(link)) => talk.talk(link, paths, !cli.common.hide_thinking).await.map(Ok),
-        Ok(None) if cli.common.on.is_some() => anyhow::bail!(
-            "--on works through the hub, which holds the conversation while the device's node does the work. \
-             Start it with nypi hub up (or nypi hub run)."
-        ),
-        Ok(None) => Ok(Err(talk)),
-        Err(error) if error.to_string().contains("exec-only") => anyhow::bail!("{error:#}"),
-        Err(error) if client::hub_running(paths) => Err(error),
-        Err(error) => anyhow::bail!(
-            "this machine is a node of a hub, which cannot be reached now: {error:#}\n(nypi --standalone runs a \
-             session here instead)"
-        ),
     }
 }
 

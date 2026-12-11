@@ -23,9 +23,9 @@ use nypi_mesh::pairing::{self, Answer, Hello, JoinAnswer, Peer, PeerKind, Peers,
 use nypi_node::identity::{Identity, peer_fingerprint};
 use std::collections::HashMap;
 
-/// How long the register of paired devices may go unlooked at: a change this process makes
-/// (`nypi devices remove` carried here, a machine leaving) wakes the look at once; this is for
-/// one another process or a hand made.
+/// How long the register of paired devices, or a join waiting for its answer, may go unlooked
+/// at: a change this process makes (`nypi devices remove`, which the hub runs, a machine leaving)
+/// wakes the look at once; this is for a hand's edit and for a request's expiry.
 const REGISTER_CHECK: Duration = Duration::from_secs(60);
 
 /// How a link reached the hub (decision D94).
@@ -276,8 +276,8 @@ pub(super) async fn serve(listeners: Vec<tokio::net::TcpListener>, remote: Arc<R
             }
         });
     }
-    // `nypi devices remove` says so on the user's socket, a removal in this process wakes the
-    // look at once, and a register edited by hand is noticed at the next slow look.
+    // A removal in this process (`nypi devices remove` runs in the hub) wakes the look at once,
+    // and a register edited by hand is noticed at the next slow look.
     let devices = pairing::Devices::of(&remote.paths);
     let mut stamp = register_stamp(&remote.paths);
     loop {
@@ -366,8 +366,8 @@ where
             return Ok(());
         }
         (Purpose::Talk, Some(peer)) if peer.trust != Trust::Personal => Err(format!(
-            "{} was admitted as exec-only: it carries out calls, and cannot talk to the hub (nypi --standalone runs \
-             a session of its own there)",
+            "{} was admitted as exec-only: it carries out calls, and cannot talk to the hub (talk to it from a \
+             personal machine or on the board)",
             peer.name
         )),
         (Purpose::Standby | Purpose::Move | Purpose::Notice, Some(peer)) if peer.trust != Trust::Personal => Err(
@@ -441,9 +441,10 @@ where
             match command.as_ref().map(crate::protocol::parse) {
                 // One of the hub's own commands (decision D96): a personal machine only, and only
                 // what the allowlist names; it never reaches the conversation.
-                Some(crate::protocol::HubCommand::Admin { argv, input }) => {
+                // A folder it names is on that machine, and nothing here.
+                Some(crate::protocol::HubCommand::Admin { argv, input, cwd: _ }) => {
                     log(&format!("{} asks for nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
-                    let context = AdminContext { nodes: Some(nodes.clone()) };
+                    let context = AdminContext { nodes: Some(nodes.clone()), cwd: None };
                     let personal = peer.trust == Trust::Personal;
                     let (output, code) = remote.admin.answer(paths, argv, input, context, personal).await;
                     let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
@@ -489,11 +490,6 @@ where
 fn hub_key(paths: &Paths) -> String {
     Identity::load_or_create(&paths.hub_key()).map(|key| key.fingerprint()).unwrap_or_default()
 }
-
-/// How long a waiting join goes without looking for the user's answer: one given in this
-/// process (the board, the conversation's `/admit`, a carried `nypi devices admit`) wakes it at
-/// once; this is for one `nypi devices admit` gave in another process.
-const ANSWER_LOOK: Duration = Duration::from_secs(2);
 
 /// A join request as the record interfaces show (`join_request`).
 pub(super) fn join_record(request: &pairing::JoinRequest) -> FromHub<RunEvent> {
@@ -594,7 +590,10 @@ where
             None => break None,
         }
         tokio::select! {
-            _ = pairing::Devices::wait(change, ANSWER_LOOK) => {}
+            // Every answer is given in this process (the board, the conversation's `/admit`,
+            // `nypi devices admit`, which the hub runs, decision D153) and wakes this at once;
+            // the slow look is for the request's expiry.
+            _ = pairing::Devices::wait(change, REGISTER_CHECK) => {}
             // The machine gave up (Ctrl-C), or says what a waiting machine never says: nothing
             // more to wait for.
             why = went_away(read) => {

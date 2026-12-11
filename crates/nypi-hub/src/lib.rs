@@ -15,7 +15,6 @@
 //! the hub hosts in its own process through `board_host` (decision D127).
 
 pub mod board_host;
-pub mod bridge;
 pub mod channels;
 pub mod commands;
 pub mod daemon;

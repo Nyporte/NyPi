@@ -108,10 +108,6 @@ pub enum FromHub<E = PlainEvent> {
     Focused {
         focus: AmbientFocus,
     },
-    /// The register of paired devices was read again; the links it closed.
-    PeersChecked {
-        closed: u64,
-    },
     /// One of the hub's commands ran (decision D96): its text and exit code.
     AdminResult {
         output: String,
@@ -219,7 +215,6 @@ pub const OWN_TYPES: &[&str] = &[
     "daemon_refused",
     "daemon_lagged",
     "focused",
-    "peers_checked",
     "admin_result",
     "response",
     "user_said",
@@ -295,9 +290,6 @@ pub struct Hello {
     /// Where the hub's notices go besides the interfaces.
     #[serde(default)]
     pub notifies: Option<Vec<String>>,
-    /// The hub is the interface's own (it ends when the interface leaves).
-    #[serde(default)]
-    pub local: bool,
     /// Something works: the conversation's own run, or a task of the pool's (`lanes`).
     #[serde(default)]
     pub busy: bool,

@@ -1,8 +1,7 @@
 //! A thread of the hub: one runtime put to work, with its record stream and its command
-//! stream. The hub's conversation is one (primary.rs), and so is the one thread of a hub inside a
-//! terminal's process: each is three planes, chat in front, the Principal, and the workers
-//! (decision D152). A job nobody is talking to is another (jobs.rs): no conversation, the worker
-//! alone.
+//! stream. The hub's conversation is one (primary.rs): three planes, chat in front, the
+//! Principal, and the workers (decision D152). A job nobody is talking to is another (jobs.rs):
+//! no conversation, the worker alone.
 
 use super::*;
 
@@ -12,10 +11,8 @@ pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(45);
 /// What a thread is for.
 #[derive(Clone, Copy)]
 pub(crate) enum Role {
-    /// A conversation the daemon holds, which interfaces attach to.
+    /// The hub's conversation, which interfaces attach to.
     Conversation,
-    /// The one thread of a hub inside a terminal's process, named for its front end (`cli`, `print`).
-    Local(&'static str),
     /// One job nobody is talking to (jobs.rs), named for where it came from.
     Job { origin: &'static str },
 }
@@ -23,7 +20,6 @@ pub(crate) enum Role {
 /// One conversation of the hub: a runtime at a folder, its record stream, and its command
 /// stream. Dropping it stops its runtime at once; `close` lets it finish.
 pub(crate) struct Thread {
-    pub(super) cwd: PathBuf,
     pub(super) hub: Arc<Hub>,
     /// The only strong sender of the thread's input: taking it away closes the input.
     pub(super) commands: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -40,19 +36,17 @@ pub(crate) struct Thread {
 
 impl Thread {
     /// Put `runtime` to work as a thread: resume what its last process left, then take commands.
-    /// The records of a thread nobody can attach to later (a terminal's own, a job) wait for
-    /// `release`, so whoever started it sees them from the first.
+    /// The records of a job, which nobody can attach to later, wait for `release`, so whoever
+    /// started it sees them from the first.
     /// `outlets` are the channels of the hub it is part of, which its notices are offered first.
     pub(crate) fn start(runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
-        let cwd = runtime.cwd.clone();
-        let (local, channel) = match role {
+        let (job, channel) = match role {
             Role::Conversation => (false, "hub"),
-            Role::Local(front_end) => (true, front_end),
             Role::Job { origin } => (true, origin),
         };
         // Every conversation has chat in front (decision D152), on the model named for it or the
         // one the work runs on (`chat::start`). A job is not a conversation: the worker alone.
-        let conversation = !matches!(role, Role::Job { .. });
+        let conversation = !job;
         let chat = conversation.then(|| nypi_core::chat::model_for(&runtime).reference());
         let notifier = Notifier::of_hub(&runtime, outlets);
         let notifies = notifier.channels();
@@ -72,14 +66,11 @@ impl Thread {
             session_file: Some(runtime.session_path().display().to_string()),
             has_key: runtime.has_api_key(),
             notifies: (!notifies.is_empty()).then_some(notifies),
-            local,
             ..Hello::default()
         };
-        let hub = Hub::new(about, runtime.inspector(), local);
-        // The board's chat screen shows the conversation, not a terminal's own thread or a job.
-        if matches!(role, Role::Conversation)
-            && let Some(link) = runtime.board_link()
-        {
+        let hub = Hub::new(about, runtime.inspector(), job);
+        // The board's chat screen shows the conversation, not a job.
+        if conversation && let Some(link) = runtime.board_link() {
             let _ = hub.board_viewed.set(link.viewers());
         }
         let (commands, inbox) = mpsc::unbounded_channel::<String>();
@@ -87,7 +78,6 @@ impl Thread {
             paths: runtime.paths.clone(),
             notifier,
             notify: runtime.settings.notify.clone(),
-            place: crate::notify::place(&runtime.cwd),
             commands: commands.downgrade(),
         };
         // Work this thread's last process left unfinished goes first (principle B6).
@@ -97,7 +87,7 @@ impl Thread {
         }
         let (out, records) = mpsc::unbounded_channel::<Outgoing>();
         let (release, gate) = oneshot::channel();
-        let pumping = tokio::spawn(pump(hub.clone(), records, teller, local.then_some(gate))).abort_handle();
+        let pumping = tokio::spawn(pump(hub.clone(), records, teller, job.then_some(gate))).abort_handle();
         // A conversation's worker takes up only the newest task its last process left; a job
         // takes up every one its session left.
         let resuming = if conversation { interrupted.len().min(1) } else { interrupted.len() };
@@ -114,7 +104,6 @@ impl Thread {
             }),
         };
         Thread {
-            cwd,
             hub,
             commands: Mutex::new(Some(commands)),
             used: Mutex::new(Instant::now()),

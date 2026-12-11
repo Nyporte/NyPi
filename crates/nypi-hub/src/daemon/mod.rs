@@ -11,8 +11,9 @@
 //! goes to the user through the outbox (principle B6); a long run's result, a run that has gone
 //! quiet, and an approval nobody answers go to the notification channels as well.
 //!
-//! Where no daemon runs, a terminal runs the same thing inside its own process (`Local`): one
-//! thread, reached over a pipe instead of the socket, by the same interface code (client.rs).
+//! There is one hub to a home (decision D153): whoever holds the hub's socket. Where no daemon
+//! runs, a terminal that starts a conversation holds the same service for as long as it is open
+//! (`Hosted`), and every other process reaches that one.
 //!
 //! Whoever can connect speaks as the user: they can give tasks and answer approvals. So the
 //! agent's own tools must not. The tool sandbox denies connecting to sockets in the run folder,
@@ -43,7 +44,6 @@ use tokio_util::sync::CancellationToken;
 
 use nypi_hub_proto::{AmbientFocus, ToHub};
 
-use crate::bridge::{self, BridgeRequest};
 use crate::link::MAX_RECORD;
 use crate::notify::{self, Notice, Notifier, Outlets, Progress, STALL_CHECK_INTERVAL, format_duration};
 use crate::protocol::{Admin, AdminContext};
@@ -54,7 +54,7 @@ mod entry;
 mod handover;
 mod heartbeat;
 mod higher;
-mod local;
+mod hosted;
 mod network;
 mod peer;
 mod primary;
@@ -67,7 +67,7 @@ pub use network::Network;
 pub use remote::{LinkRecord, Via, links_up};
 
 pub use heartbeat::*;
-pub use local::*;
+pub use hosted::*;
 pub(crate) use peer::*;
 pub(crate) use primary::*;
 pub use pump::*;
@@ -123,17 +123,11 @@ async fn unreadable(write: &mut (impl AsyncWrite + Unpin), error: &std::io::Erro
     }
 }
 
-/// One connection to the daemon's socket, until it leaves. A process the daemon started itself
-/// is turned away. The first line may say where the interface is
+/// One connection to the hub's socket, until it leaves. A process the hub started itself is
+/// turned away. The first line may say where the interface is
 /// (`{"type":"attach","cwd":...,"answers":...}`, nypi-hub-proto); without one its focus is the
-/// hub's own folder.
-async fn client(
-    primary: Arc<PrimaryStream>,
-    stream: UnixStream,
-    live: Arc<remote::LivePeers>,
-    paths: Paths,
-    admin: Admin,
-) {
+/// hub's own folder. Or it is one of the hub's commands, typed on this machine (decision D153).
+async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, paths: Paths, admin: Admin) {
     let peer = peer_of(&stream);
     let from_a_tool = started_by_this_process(&stream).await;
     let (read, mut write) = stream.into_split();
@@ -155,26 +149,12 @@ async fn client(
         Ok(Err(error)) => return unreadable(&mut write, &error).await,
         Err(_) => None,
     };
-    // The owner unpaired a device: its links close now (decision D83). Only this socket asks.
-    let peers_changed = first
-        .as_deref()
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .is_some_and(|line| matches!(ToHub::read(&line), Some(ToHub::PeersChanged)));
-    if peers_changed {
-        let peers = nypi_mesh::pairing::blocking({
-            let paths = paths.clone();
-            move || nypi_mesh::pairing::Peers::open(&paths)
-        })
-        .await;
-        let closed = live.close_unpaired(&peers);
-        let _ = write_own(&mut write, FromHub::PeersChecked { closed: closed as u64 }).await;
-        return;
-    }
-    // One of the hub's own commands typed on the hub, that needs the daemon's register of nodes
-    // (`nypi update --node`, `--all`; decision D98). This socket is the user's.
+    // One of the hub's own commands typed on this machine, run here so the hub is the one process
+    // that works on its stores while it runs (decisions D96, D153). This socket is the user's.
     let command = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok());
-    if let Some(crate::protocol::HubCommand::Admin { argv, input }) = command.as_ref().map(crate::protocol::parse) {
-        let context = AdminContext { nodes: primary.nodes() };
+    if let Some(crate::protocol::HubCommand::Admin { argv, input, cwd }) = command.as_ref().map(crate::protocol::parse)
+    {
+        let context = AdminContext { nodes: primary.nodes(), cwd };
         let (output, code) = admin.answer(&paths, argv, input, context, true).await;
         let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
         return;
@@ -235,9 +215,8 @@ async fn attach_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let records = follows.then(|| thread.hub.lines.subscribe());
     // A connection that began with a command and no attach line: that command is its first.
     let carried = if attach.is_none() { first } else { None };
-    let place = Some((primary, focus));
     let seat = Seat { answers, follows };
-    converse(thread, records, lines, write, seat, carried, place, stop).await;
+    converse(thread, records, lines, write, seat, carried, (primary, focus), stop).await;
 }
 
 /// What an interface said it is when it attached: whether somebody there can answer an approval,
@@ -248,17 +227,9 @@ pub(super) struct Seat {
     pub(super) follows: bool,
 }
 
-impl Seat {
-    /// An interface someone reads and answers at, as before decision D122.
-    pub(super) fn reading(answers: bool) -> Seat {
-        Seat { answers, follows: true }
-    }
-}
-
 /// One interface on the conversation, until it leaves: its lines go to the runtime as commands,
 /// each marked with where the interface is, and every record of the conversation comes back.
-/// The same for a socket and for a pipe inside one process (which has one place, and no focus
-/// to name). An interface that does not follow (a speaker, decision D122)
+/// An interface that does not follow (a speaker, decision D122)
 /// gets only the answers to its own lines: no records, no approvals, and it is not counted as
 /// somebody there to see what happens, so the notices nobody would see are still posted.
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +240,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut write: W,
     seat: Seat,
     mut carried: Option<String>,
-    place: Option<(Arc<PrimaryStream>, AmbientFocus)>,
+    place: (Arc<PrimaryStream>, AmbientFocus),
     stop: Option<CancellationToken>,
 ) {
     let stop = stop.unwrap_or_default();
@@ -281,14 +252,8 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if answers {
         hub.answering.fetch_add(1, Ordering::SeqCst);
     }
-    let (primary, mut focus) = match place {
-        Some((primary, focus)) => (Some(primary), Some(focus)),
-        None => (None, None),
-    };
-    let at = |focus: &Option<AmbientFocus>| {
-        focus.as_ref().map_or_else(|| thread.cwd.display().to_string(), |f| f.to_string())
-    };
-    log(&format!("interface attached at {} ({count} there now)", at(&focus)));
+    let (primary, mut focus) = place;
+    log(&format!("interface attached at {focus} ({count} there now)"));
     let waiting: Vec<FromHub<RunEvent>> = match follows {
         true => hub
             .approvals
@@ -300,15 +265,11 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         false => Vec::new(),
     };
     let mut hello = hub.hello();
-    if let Some(focus) = &focus {
-        // The greeting names where this interface is, which is where its work is done.
-        hello.focus = Some(focus.clone());
-        hello.cwd = Some(focus.cwd.display().to_string());
-        hello.device = focus.device.clone();
-    }
-    if let Some(primary) = &primary {
-        hello.tasks = primary.tasks();
-    }
+    // The greeting names where this interface is, which is where its work is done.
+    hello.focus = Some(focus.clone());
+    hello.cwd = Some(focus.cwd.display().to_string());
+    hello.device = focus.device.clone();
+    hello.tasks = primary.tasks();
     let mut open = write_own(&mut write, FromHub::DaemonHello(hello)).await.is_ok();
     for record in waiting {
         open = open && write_own(&mut write, record).await.is_ok();
@@ -340,10 +301,10 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     continue;
                 };
                 // The owner moved: what this interface asks from now on is asked from there.
-                if let (Some(ToHub::Focus { device, cwd }), Some(primary)) = (ToHub::read(&command), &primary) {
+                if let Some(ToHub::Focus { device, cwd }) = ToHub::read(&command) {
                     let answer = match primary.focus(Some(&cwd), device.as_deref()) {
                         Ok(moved) => {
-                            focus = Some(moved.clone());
+                            focus = moved.clone();
                             FromHub::Focused { focus: moved }
                         }
                         Err(error) => refused(format!("{error:#}")),
@@ -352,10 +313,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     continue;
                 }
                 hub.note_command(&command);
-                open = match &focus {
-                    Some(focus) => thread.send(nypi_hub_proto::with_focus(command, focus).to_string()),
-                    None => thread.send(line),
-                };
+                open = thread.send(nypi_hub_proto::with_focus(command, &focus).to_string());
             }
             Ok(None) => open = false,
             Err(error) => {
@@ -369,7 +327,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         hub.answering.fetch_sub(1, Ordering::SeqCst);
     }
     thread.touch();
-    log(&format!("interface detached at {} ({count} there now)", at(&focus)));
+    log(&format!("interface detached at {focus} ({count} there now)"));
 }
 
 /// The next record for an interface that follows the conversation; pends for one that does not.
@@ -426,6 +384,36 @@ pub async fn serve_hub(
     nodes: Option<Arc<crate::nodes::Nodes>>,
     network: Network,
 ) -> Ended {
+    serve_parts(
+        home,
+        listener,
+        shutdown,
+        Parts { channels: true, telegram, nodes, network, rounds: true, opened: None },
+    )
+    .await
+}
+
+/// What a hub serves besides its conversation.
+pub(crate) struct Parts {
+    /// Whether it runs the channels: the daemon's, which outlives a terminal.
+    pub(crate) channels: bool,
+    pub(crate) telegram: Option<crate::channels::telegram::Setup>,
+    pub(crate) nodes: Option<Arc<crate::nodes::Nodes>>,
+    pub(crate) network: Network,
+    /// Whether it runs the scheduler's and the watchdog's rounds.
+    pub(crate) rounds: bool,
+    /// Told the conversation once it is open.
+    pub(crate) opened: Option<oneshot::Sender<Arc<PrimaryStream>>>,
+}
+
+/// `serve_hub`, from its parts.
+pub(crate) async fn serve_parts(
+    home: Runtime,
+    listener: UnixListener,
+    shutdown: CancellationToken,
+    parts: Parts,
+) -> Ended {
+    let Parts { channels, telegram, nodes, network, rounds, opened } = parts;
     let mut home = home;
     let handover = Arc::new(Handover::default());
     // Every runtime of this hub sees a move under way the same (decision D95).
@@ -435,7 +423,10 @@ pub async fn serve_hub(
     // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
     // it is turned on. Made first, so every notifier of this hub offers its notices to them
     // (decision D128); they take what comes in once the conversation is open.
-    let channels = crate::channels::Channels::from_settings(&paths, &home.settings, telegram);
+    let channels = match channels {
+        true => crate::channels::Channels::from_settings(&paths, &home.settings, telegram),
+        false => crate::channels::Channels::default(),
+    };
     let outlets = Outlets::default();
     outlets.set(channels.clone());
     // What the scheduler and the watchdog need of the home runtime, taken before it becomes a thread.
@@ -455,21 +446,21 @@ pub async fn serve_hub(
     // The scheduler and the watchdog are modules of the hub: what they find to do, the hub does
     // in its own threads (jobs.rs).
     let bus = threads.bus();
-    let jobs = crate::jobs::Jobs::new(paths.clone(), Some(threads.clone()), crate::jobs::real_runtimes(), bus.clone())
+    let jobs = crate::jobs::Jobs::new(paths.clone(), threads.clone(), crate::jobs::real_runtimes())
         .with_outlets(&outlets)
         .with_handover(handover.flag.clone());
     let [for_watchdog, for_scheduler] = notifiers;
-    let watching =
-        crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), Some(for_watchdog), None, jobs.clone());
-    let scheduling = crate::scheduler::spawn_with(
-        paths.clone(),
-        inspector,
-        Some(for_scheduler),
-        Some(bus),
-        None,
-        jobs.clone(),
-        devices,
-    );
+    let watching = rounds
+        .then(|| {
+            let jobs = jobs.clone();
+            crate::watchdog::spawn(paths.clone(), watchdog, inspector.clone(), Some(for_watchdog), jobs)
+        })
+        .flatten();
+    let scheduling = rounds
+        .then(|| crate::scheduler::spawn(paths.clone(), inspector, Some(for_scheduler), bus, jobs.clone(), devices));
+    if let Some(opened) = opened {
+        let _ = opened.send(threads.clone());
+    }
     let home = threads.thread();
     let port = home.port();
     // The channels stop on `stopping`, which ends with this service however it ends: a handover
@@ -482,7 +473,7 @@ pub async fn serve_hub(
     let links_ended = CancellationToken::new();
     let _links_end = links_ended.clone().drop_guard();
     let accepting = tokio::spawn({
-        let (threads, live, paths, admin) = (threads.clone(), live.clone(), paths.clone(), network.admin.clone());
+        let (threads, paths, admin) = (threads.clone(), paths.clone(), network.admin.clone());
         async move {
             // Each interface's connection is held here, so it closes when the service stops
             // instead of keeping the conversation (and its runtime) alive.
@@ -490,7 +481,7 @@ pub async fn serve_hub(
             loop {
                 tokio::select! {
                     (stream, _) = accepted(|| listener.accept()) => {
-                        clients.spawn(client(threads.clone(), stream, live.clone(), paths.clone(), admin.clone()));
+                        clients.spawn(client(threads.clone(), stream, paths.clone(), admin.clone()));
                     }
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 }
@@ -546,22 +537,19 @@ pub async fn serve_hub(
     });
     // A move pauses the rounds first, then stops everything.
     let mut paused = false;
-    let mut watching = watching;
+    let mut rounds: Vec<_> = scheduling.into_iter().chain(watching).collect();
     let handed = loop {
         tokio::select! {
             _ = shutdown.cancelled() => break false,
             _ = handover.stop.cancelled() => break true,
             _ = handover.pause.cancelled(), if !paused => {
                 paused = true;
-                scheduling.abort();
-                if let Some(task) = watching.take() {
-                    task.abort();
-                }
+                rounds.drain(..).for_each(|task| task.abort());
                 log("handing over: the scheduler and the watchdog are paused, and no review starts");
             }
         }
     };
-    for task in [accepting, beating, scheduling, pairing].into_iter().chain(watching) {
+    for task in [accepting, beating, pairing].into_iter().chain(rounds) {
         task.abort();
     }
     stopping.cancel();
@@ -601,22 +589,27 @@ pub async fn serve_hub(
     Ended::Handover(handover)
 }
 
-/// `nypi hub run`: run until stopped. A task cut off by the stop is resumed by the next start.
-/// `telegram` runs the Telegram channel whatever the settings say (`nypi telegram`). `nodes` is
-/// the register of devices `runtime` was made with (`RuntimeOptions::devices`), so that the
-/// conversation reaches the devices whose nodes connect here. `board` is the board the program
-/// hosts in this process (decision D127), started before `runtime` so it hears of it. `admin`
-/// is how the program runs the hub's commands for the user (decision D128).
+/// Take the home's hub socket for this process (decision D153): an error when another hub has
+/// it. Taken first, so nothing of a second hub (its board, its runtime) starts beside the one
+/// there.
+pub fn claim(paths: &Paths) -> anyhow::Result<UnixListener> {
+    nypi_mesh::owner_socket::bind(&paths.hub_socket(), "hub")
+}
+
+/// `nypi hub run`: run on `listener` (`claim`'s) until stopped. A task cut off by the stop is
+/// resumed by the next start. `nodes` is the register of devices `runtime` was made with
+/// (`RuntimeOptions::devices`), so that the conversation reaches the devices whose nodes connect
+/// here. `board` is the board the program hosts in this process (decision D127), started before
+/// `runtime` so it hears of it. `admin` is how the program runs the hub's commands for the user
+/// (decision D128).
 pub async fn run(
+    listener: UnixListener,
     runtime: Runtime,
-    telegram: bool,
     nodes: Arc<crate::nodes::Nodes>,
     board: Option<Arc<dyn crate::board_host::HostedBoard>>,
     admin: Admin,
 ) -> anyhow::Result<i32> {
     let paths = runtime.paths.clone();
-    let socket = paths.hub_socket();
-    let listener = nypi_mesh::owner_socket::bind(&socket, "hub")?;
     LOGGING.store(true, Ordering::Relaxed);
     // Nodes that are processes of their own reach the hub on a socket of their own, which
     // carries the node's protocol only.
@@ -635,7 +628,7 @@ pub async fn run(
     // Machines reach the hub directly on `hub.listen`, and through the entry's relay.
     // None: the local network only, and no connection to a relay is tried (decision D97).
     let network = Network::open(&runtime.settings.hub, runtime.settings.entry(), board.clone(), admin);
-    let telegram = match telegram || runtime.settings.channels.telegram.enabled {
+    let telegram = match runtime.settings.channels.telegram.enabled {
         true => crate::channels::telegram::setup(&paths, &runtime.settings),
         false => None,
     };

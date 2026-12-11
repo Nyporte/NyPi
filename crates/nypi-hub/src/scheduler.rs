@@ -1,12 +1,12 @@
 //! Runs timers and condition triggers (nypi-core/src/schedule.rs) and the `nypi schedule`
-//! command. The scheduler is a module of the hub: the daemon, or a terminal's own hub, checks
-//! the schedules every 30 s. More than one hub can be running (a terminal with a session of its
-//! own beside the daemon), so an exclusive lock on `~/.nypi/run/scheduler.lock` lets one process
-//! act per round, as for the watchdog (D23). A firing is recorded before it is acted on, so a
-//! crash can lose a firing but never repeat one. A notice goes to the interfaces and the
-//! notification channels. A prompt is handed to the hub as an order (jobs.rs), which carries it
-//! out in its own process. The scheduler starts no review of Lucia's own: when a Global Duty
-//! Review is due is the Principal's to know (decision D145, nypi-core/src/global_review.rs).
+//! command. The scheduler is a module of the hub, and only the hub runs it (decision D153): it
+//! checks the schedules every 30 s, and one that came due while no hub ran fires once the hub is
+//! back. A firing is recorded before it is acted on, so a crash can lose a firing but never repeat
+//! one. A notice goes to the interfaces and the notification channels. A prompt is handed to the
+//! hub as an order (jobs.rs), for its conversation, where it is the Principal's to decide and chat
+//! says what comes of it (decisions D85, D152). The scheduler starts no review of Lucia's own:
+//! when a Global Duty Review is due is the Principal's to know (decision D145,
+//! nypi-core/src/global_review.rs).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,68 +31,14 @@ pub struct Round {
     pub orders: Vec<Order>,
 }
 
-/// Check the schedules in the background for as long as the hub runs. What fires is shown by
-/// the interface named by `shown_in` and goes through the outbox to the channels; what is to be
-/// done goes to `jobs`.
+/// Check the schedules in the background for as long as the hub runs. What fires is told to the
+/// interfaces and goes through the outbox to the channels; what is to be done goes to `jobs`. A
+/// command condition set at a folder on another device is checked there (decision D80).
 pub fn spawn(
     paths: Paths,
     inspector: Arc<Inspector>,
     notifier: Option<Notifier>,
-    bus: Option<PulseBus>,
-    shown_in: Option<&'static str>,
-    jobs: Jobs,
-) -> tokio::task::JoinHandle<()> {
-    spawn_in(Taker::Other, paths, inspector, notifier, bus, shown_in, jobs, None)
-}
-
-/// `spawn`, for the daemon, a hub that reaches other devices: a command condition set at a folder
-/// on one of them is checked there (decision D80).
-pub fn spawn_with(
-    paths: Paths,
-    inspector: Arc<Inspector>,
-    notifier: Option<Notifier>,
-    bus: Option<PulseBus>,
-    shown_in: Option<&'static str>,
-    jobs: Jobs,
-    devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_in(Taker::Daemon, paths, inspector, notifier, bus, shown_in, jobs, devices)
-}
-
-/// Who takes a fired prompt, as the process doing the round knows it.
-#[derive(Clone, Copy, Debug)]
-enum Taker {
-    /// The daemon's own conversation, in this process.
-    Daemon,
-    /// The daemon's conversation when one runs beside this process, else a job here.
-    Other,
-}
-
-impl Taker {
-    /// Whether a conversation takes the prompt: it is then the Principal's activation and chat
-    /// says what comes of it, so nothing is posted beside them (decisions D85, D152). A job has
-    /// nobody to say it started.
-    fn conversation(self, paths: &Paths) -> bool {
-        match self {
-            Taker::Daemon => true,
-            Taker::Other => crate::daemon::alive(paths, Utc::now()),
-        }
-    }
-}
-
-/// The user's own settings (never a project's).
-fn load_settings(paths: &Paths) -> Settings {
-    Settings::load(paths, &paths.home).unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_in(
-    taker: Taker,
-    paths: Paths,
-    inspector: Arc<Inspector>,
-    notifier: Option<Notifier>,
-    bus: Option<PulseBus>,
-    shown_in: Option<&'static str>,
+    bus: PulseBus,
     jobs: Jobs,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -101,11 +47,11 @@ fn spawn_in(
         let mut interval = tokio::time::interval(CHECK_EVERY);
         loop {
             interval.tick().await;
-            let round = run_for(taker, &paths, &mut checked, bus.as_ref(), devices.clone());
+            let round = run_once(&paths, &mut checked, Some(&bus), devices.clone());
             let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
             for (level, message) in round.reports {
                 inspector.alert(Alert::new(level, message.clone()));
-                let notice = Notice { source: "scheduler", level, text: &message, task: None, shown_in };
+                let notice = Notice { source: "scheduler", level, text: &message, task: None, shown_in: None };
                 notify::post(&paths, notifier.as_ref(), notice).await;
             }
             for order in round.orders {
@@ -115,39 +61,16 @@ fn spawn_in(
     })
 }
 
-/// One round: fire what is due. Empty when another process holds the lock this round.
-pub async fn run_once(
-    paths: &Paths,
-    checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
-    bus: Option<&PulseBus>,
-) -> Round {
-    run_once_with(paths, checked, bus, None).await
-}
-
-/// `run_once`, checking conditions set at other devices on those devices.
-pub async fn run_once_with(
+/// One round: fire what is due.
+async fn run_once(
     paths: &Paths,
     checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
 ) -> Round {
-    run_for(Taker::Other, paths, checked, bus, devices).await
-}
-
-async fn run_for(
-    taker: Taker,
-    paths: &Paths,
-    checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
-    bus: Option<&PulseBus>,
-    devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
-) -> Round {
-    let lock_path = paths.home.join("run").join("scheduler.lock");
-    let Some(lock) = nypi_vault::round_lock::RoundLock::try_take(&lock_path) else {
-        return Round::default();
-    };
     // A command condition was written by the agent and runs here unattended: under the tool
     // sandbox, built from the user's own settings (never a project's).
-    let settings = load_settings(paths);
+    let settings = Settings::load(paths, &paths.home).unwrap_or_default();
     let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
     let store = ScheduleStore::new(paths.schedules()).sandboxed(sandbox).with_devices(devices);
@@ -171,20 +94,17 @@ async fn run_for(
         });
         match &firing.schedule.action {
             Action::Notify { text } => reports.push((AlertLevel::Notice, format!("⏰ {text}"))),
-            Action::Prompt { text } => {
+            // The conversation takes it: what comes of it is chat's to say, so nothing is posted
+            // beside it.
+            Action::Prompt { .. } => {
                 let (cwd, prompt) = prompt_of(paths, &firing.schedule);
                 let schedule = firing.schedule.id.clone();
                 let remote = firing.schedule.remote.clone();
                 let source = source(&firing);
                 orders.push(Order::Prompt { schedule, cwd, remote, text: prompt, source, cause: fired });
-                if !taker.conversation(paths) {
-                    let started = format!("⏰ Started scheduled task {}: {text}", firing.schedule.id);
-                    reports.push((AlertLevel::Notice, started));
-                }
             }
         }
     }
-    drop(lock);
     Round { reports, orders }
 }
 
@@ -269,10 +189,7 @@ pub fn add(paths: &Paths, cwd: &std::path::Path, args: AddArgs) -> anyhow::Resul
     };
     let trigger = triggers.remove(0);
     let id = ScheduleStore::new(paths.schedules()).add(trigger.clone(), action, "user", cwd, args.repeat)?;
-    crate::outln!(
-        "Scheduled {id}: {}. The hub checks every 30 s; `nypi schedule tick` checks once.",
-        trigger.describe()
-    );
+    crate::outln!("Scheduled {id}: {}. The hub checks every 30 s.", trigger.describe());
     Ok(0)
 }
 
@@ -299,28 +216,6 @@ pub fn cancel(paths: &Paths, id: &str) -> anyhow::Result<i32> {
     }
 }
 
-/// One round now, for launchd or cron when no hub is running. What fires is carried out here,
-/// and the command returns when it is done.
-pub async fn tick(paths: &Paths, notifier: Option<Notifier>) -> anyhow::Result<i32> {
-    let round = run_once(paths, &mut BTreeMap::new(), None).await;
-    // Run by hand, the terminal shows it; from cron or launchd only the outbox and channels do.
-    let shown_in = std::io::IsTerminal::is_terminal(&std::io::stdout()).then_some("terminal");
-    for (level, message) in &round.reports {
-        println!("{message}");
-        let notice = Notice { source: "scheduler", level: *level, text: message, task: None, shown_in };
-        notify::post(paths, notifier.as_ref(), notice).await;
-    }
-    if round.reports.is_empty() && round.orders.is_empty() {
-        println!("Nothing due.");
-    }
-    let jobs = Jobs::here(paths, PulseBus::new());
-    for order in round.orders {
-        jobs.take(order);
-    }
-    jobs.wait().await;
-    Ok(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,12 +239,12 @@ mod tests {
         let mut triggered = bus.subscribe("test", &[nypi_core::pulse::PulseKind::Triggered]);
 
         let mut checked = BTreeMap::new();
-        let round = run_once(&paths, &mut checked, Some(&bus)).await;
+        let round = run_once(&paths, &mut checked, Some(&bus), None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(round.orders.is_empty(), "a notice is nothing to carry out");
         let pulse = triggered.try_recv().unwrap();
         assert_eq!(pulse.source, PulseSource::Timer { schedule: id.clone() });
-        assert!(run_once(&paths, &mut checked, Some(&bus)).await.reports.is_empty(), "recorded, so never twice");
+        assert!(run_once(&paths, &mut checked, Some(&bus), None).await.reports.is_empty(), "recorded, so never twice");
         assert!(store.get(&id).unwrap().finished);
     }
 
@@ -362,9 +257,8 @@ mod tests {
         let action = Action::Prompt { text: "run the backup".into() };
         let id = store.add(Trigger::At { at: past }, action, "user", work.path(), false).unwrap();
 
-        let round = run_once(&paths, &mut BTreeMap::new(), None).await;
-        assert_eq!(round.reports.len(), 1);
-        assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
+        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+        assert!(round.reports.is_empty(), "the conversation says what comes of it: {:?}", round.reports);
         let [Order::Prompt { schedule, cwd, text, source, cause: None, .. }] = round.orders.as_slice() else {
             panic!("one prompt to carry out: {:?}", round.orders)
         };
@@ -374,11 +268,10 @@ mod tests {
         assert!(!home.path().join("run").join("schedules").exists(), "no log of a helper process");
     }
 
-    /// Decisions D136, D152: a fired prompt a conversation takes is the Principal's, so no notice
-    /// says it started (D85); a schedule's own notice is still told, and so is the start of a
-    /// prompt that runs as a job because no hub is there to take it.
+    /// Decisions D136, D152, D153: a fired prompt is the Principal's in the hub's conversation,
+    /// so no notice says it started (D85); a schedule's own notice is still told.
     #[tokio::test]
-    async fn no_notice_says_a_prompt_started_when_a_conversation_takes_it() {
+    async fn no_notice_says_a_prompt_started() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         let store = ScheduleStore::new(paths.schedules());
@@ -386,29 +279,11 @@ mod tests {
             let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
             store.add(Trigger::At { at: past }, action, "user", home.path(), false).unwrap();
         };
-        let prompt = || Action::Prompt { text: "run the backup".into() };
-
-        set(prompt());
+        set(Action::Prompt { text: "run the backup".into() });
         set(Action::Notify { text: "Call the dentist".into() });
-        let round = run_for(Taker::Daemon, &paths, &mut BTreeMap::new(), None, None).await;
+        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
         assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
         assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
-
-        // No daemon runs beside this process: the prompt is a job here, and its start is told.
-        set(prompt());
-        let round = run_once(&paths, &mut BTreeMap::new(), None).await;
-        assert_eq!((round.reports.len(), round.orders.len()), (1, 1));
-        assert!(round.reports[0].1.contains("Started scheduled task"), "{:?}", round.reports);
-        // One runs beside this process: its Principal gets the prompt.
-        let now = Utc::now().to_rfc3339();
-        let beat = serde_json::json!({
-            "pid": std::process::id(), "started": now, "beat": now, "clients": 0, "busy": false, "cwd": "/",
-        });
-        std::fs::write(paths.hub_status(), beat.to_string()).unwrap();
-        assert!(crate::daemon::alive(&paths, Utc::now()));
-        set(prompt());
-        let round = run_once(&paths, &mut BTreeMap::new(), None).await;
-        assert_eq!((round.reports.len(), round.orders.len()), (0, 1), "{:?}", round.reports);
     }
 
     /// Decision D136: the words around a fired prompt are the user's to change, from the next
@@ -423,7 +298,7 @@ mod tests {
         let action = Action::Prompt { text: "run the backup, {{by}}".into() };
         let store = ScheduleStore::new(paths.schedules());
         store.add(Trigger::At { at: past }, action, "Lucia", home.path(), false).unwrap();
-        let round = run_once(&paths, &mut BTreeMap::new(), None).await;
+        let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
         let [Order::Prompt { text, .. }] = round.orders.as_slice() else { panic!("{:?}", round.orders) };
         assert!(text.starts_with("Fired: ") && text.contains("; Lucia; "), "{text}");
         assert!(text.ends_with("\n\nrun the backup, {{by}}"), "the schedule's own text is put in as it is: {text}");
@@ -472,7 +347,7 @@ mod tests {
 
         let mut checked = BTreeMap::new();
         // Not there yet, as mini's own folder says (the file exists on this side under no name).
-        let round = run_once_with(&paths, &mut checked, None, lookup()).await;
+        let round = run_once(&paths, &mut checked, None, lookup()).await;
         assert!(round.reports.is_empty(), "{:?}", round.reports);
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
@@ -480,13 +355,13 @@ mod tests {
         devices.1.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(site.path().join("ready.flag"), "").unwrap();
         checked.clear();
-        assert!(run_once_with(&paths, &mut checked, None, lookup()).await.reports.is_empty());
+        assert!(run_once(&paths, &mut checked, None, lookup()).await.reports.is_empty());
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
         // Back, and the file is there on mini: the schedule fires.
         devices.1.store(false, std::sync::atomic::Ordering::SeqCst);
         checked.clear();
-        let round = run_once_with(&paths, &mut checked, None, lookup()).await;
+        let round = run_once(&paths, &mut checked, None, lookup()).await;
         assert!(
             round.reports.iter().any(|(_, text)| text.contains("the build on mini is ready")),
             "{:?}; last observed {:?}",
@@ -508,10 +383,8 @@ mod tests {
         ];
         for file in files {
             std::fs::write(paths.settings(), file).unwrap();
-            for taker in [Taker::Other, Taker::Daemon] {
-                let round = run_for(taker, &paths, &mut BTreeMap::new(), None, None).await;
-                assert!(round.orders.is_empty() && round.reports.is_empty(), "{file}: {round:?}");
-            }
+            let round = run_once(&paths, &mut BTreeMap::new(), None, None).await;
+            assert!(round.orders.is_empty() && round.reports.is_empty(), "{file}: {round:?}");
         }
         assert!(!paths.dmn_passes().exists(), "and nothing was recorded as a pass");
     }

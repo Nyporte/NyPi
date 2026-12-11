@@ -1,15 +1,14 @@
 //! Telegram as a channel inside the daemon (decision D66, step 1). A paired chat talks to the
 //! same Lucia as every interface on the daemon's socket: the channel turns a chat's messages
 //! into commands on the daemon's command stream and reads the same record stream back. It is
-//! not a process and holds no runtime. Where no daemon runs, `nypi telegram` starts one in the
-//! foreground with this channel on.
+//! not a process and holds no runtime: it runs in the hub `nypi hub run` is, when its bot is set
+//! up (decision D153).
 //!
 //! What a chat is sent: what came of its own messages, each followed to its end by its trace
 //! (`ExchangeTracker`, decision D136): chat's replies, and the reports of the tasks the Principal
 //! started for them; a task's steps on the way are not relayed (decision D152). What somebody else
 //! began is not, and reaches the chat only as the notice everything gets when nobody watches. An
-//! approval question always goes to the paired chats, whoever started the run, and other NyPi
-//! processes' questions arrive here too (the bridge socket).
+//! approval question of the conversation always goes to the paired chats, whoever started the run.
 //!
 //! A paired chat's photo or document (decision D141) is fetched, bounded, kept in the vault's
 //! `attachments/` (`nypi_core::attachments::store`), and said with its caption as one prompt that
@@ -20,7 +19,7 @@
 //! end is one last edit, never a second message (decision D101, `live.rs`).
 //!
 //! A paired chat speaks as the owner, so pairing is guarded: the code is shown only on the
-//! machine (`nypi telegram`), works once, is replaced after five wrong tries with an alert, and
+//! machine (`nypi status`), works once, is replaced after five wrong tries with an alert, and
 //! pairing closes after fifteen until the daemon starts again.
 
 use std::path::PathBuf;
@@ -37,10 +36,9 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::bridge::{self, BridgeDecision, RemoteApproval};
 use crate::daemon::{CHANNEL_ID, Port, log};
 use crate::records::{Disposition, FromHub, HubRecord, Response, RunEvent};
-use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, recv_remote, spawn_poller};
+use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, spawn_poller};
 use live::LiveReply;
 use nypi_core::attachments::{self, UserAttachment};
 use nypi_vault::secrets::LiveScrubber;
@@ -61,8 +59,6 @@ pub struct Setup {
     pub api: TelegramApi,
     pub access_path: PathBuf,
     pub code_path: PathBuf,
-    /// Approval requests from other NyPi processes.
-    pub remote: Option<mpsc::UnboundedReceiver<RemoteApproval>>,
     pub agent_name: String,
     /// The first pairing code; None makes one.
     pub code: Option<String>,
@@ -74,8 +70,7 @@ fn code_file(paths: &Paths) -> PathBuf {
     paths.home.join("run").join("telegram.code")
 }
 
-/// The channel's setup when a bot token is set and no bridge of its own is running. Must be
-/// called inside the daemon's runtime: it starts listening for other processes' approvals.
+/// The channel's setup when a bot token is set.
 pub fn setup(paths: &Paths, settings: &nypi_core::config::Settings) -> Option<Setup> {
     let agent_name = &settings.agent_name;
     let api = match TelegramApi::from_settings(paths, settings) {
@@ -85,18 +80,10 @@ pub fn setup(paths: &Paths, settings: &nypi_core::config::Settings) -> Option<Se
             return None;
         }
     };
-    let remote = match bridge::listen(&paths.bridge_socket()) {
-        Ok(remote) => remote,
-        Err(error) => {
-            log(&format!("Telegram stays with the bridge that is already running ({error:#})"));
-            return None;
-        }
-    };
     Some(Setup {
         api,
         access_path: paths.telegram_access(),
         code_path: code_file(paths),
-        remote: Some(remote),
         agent_name: agent_name.to_string(),
         code: None,
         scrubber: nypi_core::shared::live_scrubber(&paths.home),
@@ -106,10 +93,10 @@ pub fn setup(paths: &Paths, settings: &nypi_core::config::Settings) -> Option<Se
 /// Take away what a stopped channel left in the run folder.
 pub fn remove(paths: &Paths) {
     let _ = std::fs::remove_file(code_file(paths));
-    let _ = std::fs::remove_file(paths.bridge_socket());
 }
 
-/// `nypi telegram` while the daemon runs the channel: how to pair a chat. None when it does not.
+/// What `nypi status` says of the channel while the hub runs it: how to pair a chat. None when it
+/// does not.
 pub fn pairing_help(paths: &Paths) -> Option<String> {
     let beat = crate::daemon::heartbeat(paths).filter(|_| crate::daemon::alive(paths, chrono::Utc::now()))?;
     if !beat.channels.iter().any(|channel| channel == NAME) {
@@ -192,14 +179,6 @@ impl Pairing {
     }
 }
 
-/// An approval question put to the chats.
-enum Ask {
-    /// One of the daemon's own, by its id in the record stream.
-    Hub(String),
-    /// Another NyPi process's.
-    Remote(RemoteApproval),
-}
-
 struct Channel {
     port: Port,
     api: TelegramApi,
@@ -209,7 +188,9 @@ struct Channel {
     agent_name: String,
     /// What each chat asked, followed to its end, and which tasks work.
     exchanges: ExchangeTracker<i64>,
-    asks: Vec<(u64, Ask)>,
+    /// The approval questions put to the chats: their number there, and their id in the record
+    /// stream.
+    asks: Vec<(u64, String)>,
     next_ask: u64,
     /// Chat's reply as it streams into the chats it answers (decision D101).
     live: Vec<LiveReply>,
@@ -265,15 +246,8 @@ impl Channel {
         self.exchanges.greeted(&self.port.hello());
     }
 
-    fn waiting(&self, ask: &Ask) -> bool {
-        match ask {
-            Ask::Hub(id) => self.port.approval_waiting(id),
-            Ask::Remote(request) => request.is_waiting(),
-        }
-    }
-
     /// Put a question to every paired chat under the next number.
-    async fn ask(&mut self, ask: Ask, body: String) {
+    async fn ask(&mut self, ask: String, body: String) {
         self.next_ask += 1;
         let id = self.next_ask;
         self.asks.push((id, ask));
@@ -286,7 +260,7 @@ impl Channel {
     /// Apply an answer to the named question, or to the oldest one still waiting.
     fn answer(&mut self, answer: Answer) -> String {
         let asks = std::mem::take(&mut self.asks);
-        self.asks = asks.into_iter().filter(|(_, ask)| self.waiting(ask)).collect();
+        self.asks = asks.into_iter().filter(|(_, ask)| self.port.approval_waiting(ask)).collect();
         let index = match answer.id {
             Some(id) => self.asks.iter().position(|(item, _)| *item == id),
             None => (!self.asks.is_empty()).then_some(0),
@@ -298,12 +272,9 @@ impl Channel {
             };
         };
         let (id, ask) = self.asks.remove(index);
-        let delivered = match ask {
-            Ask::Hub(approval) => self.port.send(json!({
-                "type": "approval_response", "id": approval, "approved": answer.approve, "reason": answer.reason,
-            })),
-            Ask::Remote(request) => request.answer(BridgeDecision { approved: answer.approve, reason: answer.reason }),
-        };
+        let delivered = self.port.send(json!({
+            "type": "approval_response", "id": ask, "approved": answer.approve, "reason": answer.reason,
+        }));
         match (delivered, answer.approve) {
             (false, _) => format!("#{id} stopped waiting before your answer arrived."),
             (true, true) => format!("Approved #{id}."),
@@ -316,7 +287,8 @@ impl Channel {
         let Some(given) = message.text.trim().strip_prefix("/pair").map(str::trim) else {
             inspector.record(NAME, json!({ "rejected": message.chat_id, "from": message.from }));
             // Nothing about the agent is told to a chat that is not paired.
-            let text = "This chat is not paired. Send /pair <code>; the machine NyPi runs on shows the code with: nypi telegram";
+            let text =
+                "This chat is not paired. Send /pair <code>; the machine NyPi runs on shows the code with: nypi status";
             self.send(message.chat_id, text).await;
             return;
         };
@@ -342,7 +314,7 @@ impl Channel {
                 }
             }
             Attempt::WrongAndReplaced => {
-                let text = "Five wrong Telegram pairing codes were sent to your bot; the code was replaced (nypi telegram shows the new one).";
+                let text = "Five wrong Telegram pairing codes were sent to your bot; the code was replaced (nypi status shows the new one).";
                 inspector.alert(Alert::new(AlertLevel::Warning, text));
                 "That code is not right.".into()
             }
@@ -545,12 +517,12 @@ impl Channel {
             }
             FromHub::ApprovalRequest(asked) => {
                 let body = format!(".\n{}: {}\nWhy approval is needed: {}", asked.tool, asked.summary, asked.reason);
-                self.ask(Ask::Hub(asked.id.clone()), body).await;
+                self.ask(asked.id.clone(), body).await;
             }
             // A question goes by its own close (answered anywhere, timed out, its asker stopped),
             // never with a run's end: a task beside it may still be waiting on it.
             FromHub::ApprovalResolved { id, .. } => {
-                self.asks.retain(|(_, ask)| !matches!(ask, Ask::Hub(asked) if asked == id));
+                self.asks.retain(|(_, asked)| asked != id);
             }
             // A pool task's end that nobody reviews (`chat.review` off) is what a reviewed one's
             // `task_report` is: the answer to the chats that asked for it.
@@ -636,7 +608,7 @@ async fn serve_with(
     shutdown: CancellationToken,
     mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
-    let Setup { api, access_path, code_path, mut remote, agent_name, code, scrubber } = setup;
+    let Setup { api, access_path, code_path, agent_name, code, scrubber } = setup;
     match api.call("getMe", json!({})).await {
         Ok(me) => log(&format!("Telegram bot @{} answers", me["username"].as_str().unwrap_or("?"))),
         Err(error) => {
@@ -684,13 +656,6 @@ async fn serve_with(
                 Err(broadcast::error::RecvError::Lagged(_)) => channel.lagged(),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            Some(request) = recv_remote(&mut remote) => {
-                let body = format!(
-                    " (from {}).\n{}: {}\nWhy approval is needed: {}",
-                    request.origin, request.tool, request.summary, request.reason
-                );
-                channel.ask(Ask::Remote(request), body).await;
-            }
             Some(request) = requests.recv() => {
                 // Only to chats the owner paired; with none there is nobody to tell. Sent off this
                 // loop, so a slow Bot API never holds up the conversation's records, and told as
@@ -762,7 +727,6 @@ mod tests {
             api: TelegramApi::new(base, "T"),
             access_path: home.join("telegram.json"),
             code_path: home.join("run/telegram.code"),
-            remote: None,
             agent_name: "Lucia".into(),
             code: Some(code.into()),
             scrubber: Arc::new(LiveScrubber::new(home)),
@@ -980,10 +944,10 @@ mod tests {
     }
 
     #[test]
-    fn nypi_telegram_says_how_to_pair_when_the_daemon_runs_the_channel() {
+    fn nypi_status_says_how_to_pair_when_the_hub_runs_the_channel() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
-        assert_eq!(pairing_help(&paths), None, "no hub: nypi telegram runs the bridge itself");
+        assert_eq!(pairing_help(&paths), None, "no hub, no channel");
         let beat = |channels: Value| {
             let now = chrono::Utc::now().to_rfc3339();
             let beat = json!({ "pid": std::process::id(), "started": now, "beat": now, "clients": 0, "busy": false,

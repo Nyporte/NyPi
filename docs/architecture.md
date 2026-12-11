@@ -94,14 +94,14 @@ Notable module folders:
 | `nypi-ai/src/providers/` | One adapter per wire, each keeping only what its wire says differently; `common.rs` is what they share (reading an event stream, failing a reply, safe tool ids, the temperature rule; decision D126) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
 | `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `three_planes.rs` (chat, the Principal, and the workers: every conversation, decision D152), `worker_only.rs` (the worker alone: the RPC mode and a job's thread); `rpc.rs` is its stdio |
-| `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, the hub's service and what stops with it), `network.rs` (how machines and browsers reach the hub: the direct listeners and addresses, mDNS, the entry, browsers' requests; one task the service drops, decision D130), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `local.rs`, `remote.rs` (what a machine's link may do), `door.rs` (how many unrecognized connections are served at once, decision D134), `entry.rs` (the hub at the relay), `handover.rs` (a move), `peer.rs`, `heartbeat.rs`; the tests in `tests.rs`, `network_tests.rs`, `handover_tests.rs` |
+| `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, the hub's service and what stops with it), `network.rs` (how machines and browsers reach the hub: the direct listeners and addresses, mDNS, the entry, browsers' requests; one task the service drops, decision D130), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `hosted.rs` (the hub a terminal holds, decision D153), `remote.rs` (what a machine's link may do), `door.rs` (how many unrecognized connections are served at once, decision D134), `entry.rs` (the hub at the relay), `handover.rs` (a move), `peer.rs`, `heartbeat.rs`; the tests in `tests.rs`, `network_tests.rs`, `handover_tests.rs` |
 | `nypi-hub/src/nodes/` | The register of nodes (§4.9, decision D130): `mod.rs` (what is known of each device, which link each is on, `DeviceLookup`), `link.rs` (one node's link from its hello to its end, the node socket), `routing.rs` (calls, cancels, questions, and updates over the device's current link; a device by its name), `acp.rs` (ACP sessions and their Fabric requests), `tests/` |
 | `nypi-node/src/` | The node (§4.9): `lib.rs`, `link.rs`, `journal.rs`, `frame.rs` (what it says, kept to a line), `lines.rs` (the one bounded line reader, decision D134), `accept.rs` (taking connections past a passing error), `harness.rs`, `fabric_mcp.rs`, `identity.rs` |
 | `nypi-mesh/src/` | The mesh (§4.9, decision D130): `instance.rs` (what this machine is), `pairing.rs` (the register of peers, joining, links), `reach.rs` (how a node picks its way to the hub), `direct.rs` (the hub's direct addresses, port mapping), `epoch.rs` (proof of the hub's epoch, decision D133), `mdns.rs`, `ws.rs` (WebSocket), `relay.rs` (`nypi relay run`), `state.rs` and `standby.rs` (the hub's state, copied and moved), `owner_socket.rs` (the owner-only sockets in `run/`), `settings.rs` (`MeshSettings`); `nypi-hub/src/mesh.rs` hands it what it uses of the settings |
 | `nypi-hub/src/channels/` | The `Channel` trait (`mod.rs`), Telegram (`telegram/mod.rs`, `telegram/api.rs`), and the inbound webhook (`webhook.rs`) |
 | `nypi-board/src/` | The board service (decision D122): `lib.rs` (the service, `Host`; `host` and `Hosted`, the board inside the hub on a runtime of its own, decision D127; `run`, the board on its own with no hub), `hub.rs` (the live picture, from the desk's reports), `web.rs` (the API and the live stream), `feed.rs` (the traces that changed), `planes.rs` (chat, the Principal, the vault), `records.rs` (the inbox, the task tree, devices, raw events), `story.rs` (a task's page), `traces.rs` (a trace's spans), `telemetry.rs`, `brain.rs`, `settings.rs`, `failure.rs` (why a read gave nothing, as its status), `public.rs` (browsers through the entry); `fixture.rs` is the tests' |
 | `nypi-core/src/` (board) | `board_link.rs` (the home's `Desk` and each runtime's `BoardLink`, `PlaneReporter`, `RunControl`, `committed`; decision D127), `flight.rs` (`FlightTracker`, the one reading of what a turn, an activation, or a task's run wrote, with its `FlightMeta`) |
-| `nypi-cli/src/` | The program (decision D136): `main.rs` (the process starts and ends), `cli.rs` (what it takes), `dispatch.rs` (where a run goes: the hub, a hub of this process, or a runtime of its own), `admin.rs` (the hub's commands, here and for a personal machine), `supervisor.rs` (the services it keeps, as one `Managed` each) with `supervisor/service_manager.rs` (the LaunchAgent, the systemd unit, the links), `conversation.rs` and `client.rs` (the terminals' side of a thread) |
+| `nypi-cli/src/` | The program (decision D136): `main.rs` (the process starts and ends), `cli.rs` (what it takes), `dispatch.rs` (where a run goes: the home's one hub, one this terminal holds, or a runtime of its own), `admin.rs` (the hub's commands, here and for a personal machine), `supervisor.rs` (the services it keeps, as one `Managed` each) with `supervisor/service_manager.rs` (the LaunchAgent, the systemd unit, the links), `conversation.rs` and `client.rs` (the terminals' side of a thread) |
 | `nypi-cli/src/tui/` | The full-screen interface: `app.rs` (state from records), `view.rs` (drawing), `input.rs` |
 
 ## 3. Kernel and coding layer
@@ -636,24 +636,25 @@ delegation, the self-prompt, the vault, MCP tools) stay with the runtime.
     sandbox, channels, the hub, the board, and command tools. What the run took is the run's: the hub's own values
     and roster come back when it ends (`restore_run`).
 - **A focus on another folder of this computer** follows only that folder's context files; the conversation keeps
-  the settings, skills, and specialists of the hub's own folder (`--standalone` in that folder loads all of it).
+  the settings, skills, and specialists of the hub's own folder (a hub a terminal holds, opened in that folder, loads
+  all of it).
   The user's own `!command` runs in the focus folder, and is refused with the reason when the focus is on a device.
 
 ### 3.8 Interfaces
 
 Every way a person talks to Lucia is an **interface** (decisions D66, D67; `nypi-cli/src/client.rs`, `conversation.rs`,
 `nypi-hub/src/link.rs`): it holds a `Link`, sends what is typed as commands of the RPC protocol, and draws the
-conversation's records. None holds a runtime or drives a run. The link goes to the hub's socket when the hub
-runs (`Link::hub`); to a paired hub over the network when this device is paired as an interface
-(`Link::paired`, §4.9); and otherwise to a hub this process runs for itself (`Link::local`: `daemon::Local`, one
-thread reached over a pipe by the same `converse` code a socket connection gets). What every interface needs (asking
-for approvals and passing them on, stall notices, long-run reports, resuming what was interrupted) is done once, by
-the conversation's pump (§4.8).
+conversation's records. None holds a runtime or drives a run. A home has one hub (decision D153), whoever holds
+its socket: the link goes there when a hub runs here (`Link::hub`); to the hub this device is a personal node of,
+over the network (`Link::paired`, §4.9); and otherwise the terminal holds the home's hub itself for as long as it is
+open (`Link::hosted`, §4.1), on the same socket, so every other interface reaches it as it reaches the daemon. What
+every interface needs (asking for approvals and passing them on, stall notices, long-run reports, resuming what was
+interrupted) is done once, by the conversation's pump (§4.8).
 
 - **Terminal**: plain `nypi`. Typed lines are messages, which chat answers whatever works (decision D152);
   `/followup` queues one for after the conversation's own run when one is under way, and is a message otherwise;
   Ctrl-C or `/abort` stops what works; a bare `y` or `n` answers a waiting question. Leaving the hub's conversation
-  leaves her running; leaving a hub of one's own ends it after the last reflections. `nypi attach` is the same
+  leaves her running; leaving a hub the terminal holds ends it after the last reflections. `nypi attach` is the same
   conversation on the hub from anywhere.
 - **Full-screen UI**: `nypi --tui` (or `"tui": true`) draws the conversation, a task panel (the running task with its
   last tool calls, recent activity, the approval being asked), and an editor (ratatui, `tui/`). `app.rs` turns records
@@ -676,10 +677,12 @@ the conversation's pump (§4.8).
   through the board's actions, and a click that opens the page on that item); **Telegram** is a channel, not an
   interface (§4.8).
 
-**What still runs a runtime of its own** (`needs_own_runtime` in `dispatch.rs`): `--standalone`, `--json` and `--mode`
-other than `text`, a model, thinking level, tool set, or session given on the command line (`--session`,
-`--no-session`, `-c`/`--continue`), and `--chat-model`. Everything else goes through the hub, here or
-the one this machine is a personal node of. `--on <device> --at <folder>` works through the hub only.
+**What runs a runtime of its own**: `--json` and `--mode` other than `text`, `nypi rpc`, and a task resumed by name
+that is not the hub's conversation's, all the worker alone (§4.2.7), none of them a conversation. Every conversation
+goes through the home's one hub. A model, thinking level, tool set, session (`--session`, `--no-session`), or
+`--chat-model` given on the command line chooses the runtime of a hub the terminal holds, and is refused, saying
+so, when a hub runs already; `-c` goes on with the hub's conversation, which is the one there is. `--on <device>
+--at <folder>` works through a running hub only.
 
 **One command language** (decision D72, `nypi-hub/src/protocol.rs`). A command record becomes a typed `HubCommand`
 once, where it arrives, and one protocol shell handles it (`nypi-hub/src/shell/`, decision D123), whatever runs
@@ -705,7 +708,7 @@ back and is not counted as somebody reading), a `focus` line that changes it, th
 
 **Typed records** (decision D128). Every record the hub sends is a `nypi_hub_proto::Record`: the protocol's own
 (`FromHub`: the greeting `daemon_hello` as `Hello`, `hub_refused` (an older hub's `daemon_refused` still reads),
-`daemon_lagged`, `focused`, `peers_checked`, `admin_result`, `response` in Pi's envelope with `data` only when there
+`daemon_lagged`, `focused`, `admin_result`, `response` in Pi's envelope with `data` only when there
 is some, `user_said`, `sourced_prompt`, `approval_request`, `approval_resolved`, `alert`, `memory_hint`, `reflection`,
 `compaction_start`, `compaction_end`, `agent_settled` and `task_report` as `Settled`, `task_started`, `task_reviewed`,
 `chat_settled`, `chat_cancelled`, `chat_failed`, `activation_queued`, `activation_finished`, `join_request`,
@@ -772,6 +775,18 @@ it, runs her channels, and tells the user what nobody was there to see. Every co
 not share a role (decisions D84, D152): chat speaks, the Principal decides, the task pool's workers act. One model is
 enough for all three: chat and the Principal run on the model the work runs on until they are given their own.
 
+**One hub per home** (decision D153). The hub is whoever holds `run/hub.sock`, which binds only while no live
+listener answers on it (`nypi_mesh::owner_socket`): the daemon, `nypi hub run`, which the supervisor keeps; and where
+none runs, a terminal that starts a conversation, for as long as it is open (`daemon::Hosted`). That one is the
+daemon's own service (`serve_parts`) on the hub's socket, beating as the daemon does, so other terminals, `nypi send`,
+and the hub's commands reach it and the supervisor starts no second hub beside it; it runs no channel, takes no
+machine, and hosts no board, and one held for a printed answer (`-p`) runs neither the scheduler nor the watchdog.
+Leaving closes its conversation as a terminal's always did and takes the socket and the beat away; with the
+supervisor installed, its next round starts the daemon. So the five files the planes keep (chat's turns and
+stimuli, the Principal's status, the activations, the decisions) have one writer, and no lock or bridge stands
+between two hubs of one home. What is no conversation (`nypi rpc`, `--json`, a task resumed by name that is not the
+conversation's) runs the worker alone in its own process and writes none of them.
+
 ```
  interfaces (terminal, TUI, board, paired devices)       channels (Telegram, inbound webhook)
                     |  commands + ambient focus                      |  Port
@@ -833,24 +848,24 @@ one place (`Schedule::due_at`), so what is shown of an overdue one is what the s
 is `notify` (a notice) or `prompt` (work for the conversation, at the folder and device the schedule was set at; a
 command condition set at a device is run on that device and left alone while it is away).
 
-- The scheduler is a module of the hub: the hub or a terminal's own hub checks every 30 s behind a round lock
-  (`run/scheduler.lock`), publishes `triggered` (source `timer` or `condition`), and records the firing before acting
-  on it, so a crash can drop a firing but never repeat one. `nypi schedule tick` does one round for launchd or cron.
+- The scheduler is a module of the hub and runs nowhere else (decision D153): it checks every 30 s, publishes
+  `triggered` (source `timer` or `condition`), and records the firing before acting on it, so a crash can drop a
+  firing but never repeat one. While no hub runs nothing fires; what came due meanwhile fires, once and late, when
+  one runs again.
 - The agent sets schedules with the `schedule` tool; a command condition passes the guard and approval policy as the
   `bash` call it will become. The tool steers toward the cheapest form (decision D41): text to wait for belongs in a
   command condition that tests for it, and a prompt on a trigger that can fire often gets a note that each firing is
   a model run. A schedule may carry the `goal` it serves (§4.6).
 - A fired prompt is a sourced prompt, never the user's words: the conversation takes it as the Principal's `P1`
-  activation (§4.2.3), and chat says what comes of it, so no notice says it started (decisions D85, D136, D152). A
-  round done by another process with no hub to hand it to (`nypi schedule tick`) runs it as a job of its own under
-  origin `timer` (§4.7), and says so in a notice. The words around it are the prompt `scheduled-task`.
+  activation (§4.2.3), and chat says what comes of it, so no notice says it started (decisions D85, D136, D152). It
+  always goes into the hub's conversation, in process (§4.7). The words around it are the prompt `scheduled-task`.
 
-**Round locks** (decision D83, `nypi_vault::round_lock`). Two hubs can run at once (a terminal with a session of its own beside
-the hub), so the scheduler's and the watchdog's rounds each take a `RoundLock`: a POSIX record lock (`fcntl`), which
-belongs to the process and is never inherited by a forked child, with the process noting its own held locks. A round
-that finds the lock taken skips. The Principal that runs the Global Duty Review's clocks keeps one for its life
-(`run/review.lock`, §4.2.6), so the two hubs never both review. Never `flock`, which a child forked during a round
-keeps until it execs.
+**Round locks** (decision D83, `nypi_vault::round_lock`). One hub runs the rounds, so neither the scheduler nor the
+Global Duty Review takes a lock. The watchdog's round still does (`run/watchdog.lock`): the supervisor looks over
+the ledger while no hub answers (§4.11), and a hub may start in the middle of that round. A `RoundLock` is a POSIX
+record lock (`fcntl`), which belongs to the process and is never inherited by a forked child, with the process noting
+its own held locks; a round that finds it taken skips. The register of machines takes one to tidy its requests once.
+Never `flock`, which a child forked during a round keeps until it execs.
 
 ### 4.2 The hub and its three planes
 
@@ -869,9 +884,9 @@ whichever folder or device it was opened at, and every record reaches every inte
   lines, and it does not count as an interface attached: what nobody reads still goes through the outbox. The run works at the focus of the message that started it (§3.7), and the task's ledger record says where,
   so a resume or a fired schedule goes back there.
 - **Threads.** A `Thread` (`daemon/threads.rs`) is one runtime put to work with its record stream and command stream,
-  in one of three roles: the conversation (`Role::Conversation`), the one thread of a terminal's own hub
-  (`Role::Local`), or a job nobody is talking to (`Role::Job`, §4.7). Every thread runs the protocol shell; behind it
-  a conversation or local thread always has the three planes (decision D152), and a job the worker alone.
+  in one of two roles: the conversation (`Role::Conversation`), or a job nobody is talking to (`Role::Job`, §4.7).
+  Every thread runs the protocol shell; behind it the conversation always has the three planes (decision D152), and
+  a job the worker alone.
 - **What else is going on.** `<active_tasks>` (`active_tasks.rs`) lists, from the ledger, what is worked on besides
   this run (a task beside it, a job a schedule started, a run in another program) with where each works, what it waits
   on, and its workspace, and what ended in the last six hours: eight lines at most.
@@ -1475,11 +1490,8 @@ reviews like any other.
 - **One at a time, last in line.** The runner asks the clocks only while none of its activations waits or runs, so a
   review never stands before a `P0` or a `P1`, and the user's signal suspends one that runs as it does any `P2`. A
   second review while one runs or waits is let go unrun. A hub on its way to another machine starts none (§4.9).
-- **One Principal of a home reviews.** A terminal's own session beside the hub has a Principal too (§4.7), over the
-  same goals, vault, and pass log. So the runner takes the home's round lock `run/review.lock` (decision D83) when it
-  first asks the clocks, and keeps it for its life. A Principal that finds it taken starts no review by the clocks,
-  though one asked of it by hand still runs; it looks again every 30 s, and takes the reviews over only once that
-  process is gone, as a start: ten quiet minutes from then.
+- **One Principal of a home reviews.** A home has one hub (decision D153), and the Principal is its: no other
+  process has one, so the clocks need no lock between processes.
 - **The switch is followed at once.** The runner reads `globalReview.enabled` through `LiveSettings` each time it
   asks the clocks, and a save in its own process (the board's `setGlobalReview`) wakes it
   (`shared::settings_changed`); a file another process wrote is read before any review starts, and one that turns
@@ -1516,8 +1528,8 @@ reviews like any other.
   the hub's Principal (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the
   trigger it wakes with, are the Principal's own policy (`principal::handed`, decision D128), and a review asked for
   is the same `P2` activation, why `manual`; the hub's shell only hands the prompt over, parsed whole (`Sourced`),
-  and refuses a second one while one runs or waits. Where no Principal is to ask (no hub running, or
-  `--standalone`, which asks for a process of the command's own) no review runs: the command says that a Global
+  and refuses a second one while one runs or waits. Where no Principal is to ask (no hub running) no review runs:
+  the command says that a Global
   Duty Review runs on the hub's Principal and how to start the hub (`review::no_principal`, decisions D149, D152),
   and a thread that is the worker alone refuses one handed to it rather than run it as a task. `nypi review`
   shows the switch, the clocks, today's count of reviews and tokens, and the last passes. `nypi dmn`, the command's
@@ -1526,11 +1538,11 @@ reviews like any other.
 
 #### 4.2.7 What runs the worker alone
 
-No conversation does (decision D152). The hub's conversation, a terminal's own hub (`--standalone`, or a model, a
-tool set, or a session given on the command line), what Telegram and the webhook bring, a fired schedule, and a
+No conversation does (decisions D152, D153). The hub's conversation, held by the daemon or by a terminal (with a
+model, a tool set, or a session given on the command line), what Telegram and the webhook bring, a fired schedule, and a
 Global Duty Review are always chat, the Principal, and the workers, on one model when the home names only one: no
-flag and no setting leaves chat or the Principal out. `--chat-model` names the model chat answers on in a terminal's
-own hub, and must be one NyPi knows. A home with no model at all starts no hub (`No model
+flag and no setting leaves chat or the Principal out. `--chat-model` names the model chat answers on in a hub a
+terminal holds, and must be one NyPi knows. A home with no model at all starts no hub (`No model
 selected`), and the board's page leads to the card where the work's model is chosen (§4.10).
 
 The worker alone, with no chat and no Principal, is what is not a conversation: `nypi rpc`, which speaks Pi's
@@ -1872,30 +1884,30 @@ is synced before the step it announces, and a task's state is the fold of its ev
 - `nypi tasks` lists open tasks (`--all` for finished), `show <id>` one with its trace, `cancel <id>` closes one.
 
 **The watchdog** (decision D23; rules in `nypi-core/src/watchdog.rs`, acting in `nypi-hub/src/watchdog.rs`). A
-module of the hub: the hub or a terminal's own hub checks the ledger every `watchdog.intervalSeconds` (60), and the
-supervisor does while no hub runs, one process per round behind `run/watchdog.lock`; a round over two minutes is
-abandoned. Per open task:
+module of the hub: the hub checks the ledger every `watchdog.intervalSeconds` (60), and the supervisor does while no
+hub answers, only to tell the user (decision D153): it takes up no task, which waits for the hub. One process does a
+round at a time, behind `run/watchdog.lock`, since a hub may start during the supervisor's; a round over two minutes
+is abandoned. Per open task:
 
 - alive, running, and silent for `stallSeconds` (300) of the machine's awake time: `Stalled` with one alert; a later
   heartbeat puts it back. Silence is counted awake (decision D143, `nypi_core::awake`): whoever runs the rounds (the
   hub's loop, the supervisor) keeps an `AwakeClock` and looks at it before each, the wall-clock time the machine
   slept is taken out of a heartbeat's age, and for `WAKE_GRACE` (90 s, three of a task's heartbeats) after a wake or
   a clock set no task is found stalled, since the task's own heartbeat timer stood still through the sleep as the
-  watchdog's did. A one-off round (`nypi watchdog`) has seen no sleep and reads the wall clock as it is;
+  watchdog's did;
 - `Waiting`: judged by the schedules it names. Done ("continued by schedule ...") when one fired, since the work
   went on as that schedule's own task; nothing while one is pending; `BlockedOnUser` with an alert when none is
   pending and none fired (all cancelled, or an older ledger's wait on something that is no schedule);
 - `Running` with a `Continuing` note and no way back: the user is alerted once while its process lives, and it is
   resumed once the process is gone;
-- its process died: after `resumeAfterSeconds` (120), so a user restarting NyPi resumes it in place, it is dispatched
-  once to the hub as an order (§4.7);
+- its process died: after `resumeAfterSeconds` (120), so a user restarting NyPi resumes it in place, the hub takes it
+  up as an order (§4.7); the supervisor's round leaves it for the hub;
 - past the restart limit, without a session, dead for `giveUpAfterHours` (24), or dispatched three times without any
   process taking it over: failed with an alert.
 
 Alerts go through the Inspector and the outbox, each beginning with its status keyword, and name the task by its
 title (`TaskRecord::title`, decision D116: the Principal's, or the one made of its text past a coding agent's standing
-preamble), on one line and at most 160 characters, never by the text it was handed (decision D143). `nypi watchdog`
-runs one round.
+preamble), on one line and at most 160 characters, never by the text it was handed (decision D143).
 
 **Specialists** (decisions D24, D129, `specialist.rs`). Long-lived agent profiles in `~/.nypi/specialists/<name>/` or
 a trusted folder's `.nypi/specialists/<name>/` (the folder's wins): `profile.json` (description, domain, model,
@@ -2024,7 +2036,7 @@ NyPi.app writes `app.json`, which the hub and the updater read as `AppStatus`. `
 
 Whoever can connect speaks as the user, so the agent's tools must not: the sandbox denies connecting to any socket in
 `run/`, the guard refuses `nypi send` and `nypi attach`, and the hub traces each peer's process tree and turns
-away one it started itself, with an alert (`daemon/peer.rs`; the bridge socket does the same).
+away one it started itself, with an alert (`daemon/peer.rs`).
 
 **The supervisor** (decisions D60, D93, `nypi-cli/src/supervisor.rs`). `nypi supervisor` is a process with no model
 and no session that keeps running whatever this machine is: each round it reads `instance.json` (§4.9). On a node it
@@ -2043,11 +2055,14 @@ its rounds. A
 start after the hub was seen running raises a warning; three starts in ten minutes raise an error naming
 `logs/hub.log`, and the hub is then left alone for five minutes. It keeps the board the same way (judged by the
 process named in `run/board.json`); a board the hub hosts marks that file `hosted`, and its pid, the hub's, is never
-signalled as a board's, by a hub starting beside it or by a move (decision D132). While no hub is there to do them (none enabled, its process gone, or its hang
-confirmed) it also does the rounds itself: every 30 s the scheduler's (never a review: its clocks are the Principal's), every watchdog interval
-the watchdog's, and the outbox's retries; a hub it has just started is given its 60 s of startup grace first, and a
-running hub whose beat is stale only on the round that sees a wake or while its hang is being confirmed is taken as
-there, so those rounds never run beside a hub that is coming up or catching up. A service
+signalled as a board's, by a hub starting beside it or by a move (decision D132). A hub a terminal holds (§4) beats
+like the daemon, so the supervisor starts none beside it, and starts the daemon once the terminal has closed. The
+rounds are the hub's (decision D153): the supervisor fires no schedule, takes up no task, and starts no review. While
+no hub is there (none enabled, its process gone, or its hang confirmed) it only keeps the user told: every watchdog
+interval the watchdog's round, which alerts and leaves what is to be taken up for the hub, and every round the
+outbox's retries. A hub it has just started is given its 60 s of startup grace first, and a running hub whose beat is
+stale only on the round that sees a wake or while its hang is being confirmed is taken as there, so that round never
+runs beside a hub that is coming up or catching up. A service
 it started and stops gets SIGTERM, then SIGKILL after ten seconds (decision D125), and when several are stopped they
 are stopped side by side, so the whole takes ten seconds and not forty (launchd kills a supervisor that has not ended in
 twenty; decision D136); a hung one it kills in a round is
@@ -2135,16 +2150,15 @@ starts no service of its own (`bootstrap` waits and looks again), so it never ra
 manager through an update; a file older than that has no supervisor working on it and is not waited on. Linux keeps
 the single binary.
 
-**Jobs** (decision D67, part 3; `jobs.rs`). Work no conversation asked for comes back from the scheduler's and the
-watchdog's rounds as an `Order` (`Prompt`, `Resume`), and `Jobs` carries it out inside the hub; no second
-`nypi` is started. In the hub a fired prompt goes into the conversation as a sourced prompt with the schedule's
-focus, and an interrupted task of the conversation is resumed by it. Anything else is a job thread: a `Thread` on a
-runtime of its own (`Role::Job`), without a chat module, not attachable, closed when its run settles, its result told
-as every unwatched run's is. One job works in a session at a time. A job at a
-folder on a device runs only while that device's node is connected; otherwise the user is told. A hub that is not the
-always-on one (a terminal's own, the supervisor, `nypi schedule tick`, `nypi watchdog`) first offers a fired prompt to a
-running hub and otherwise carries it out itself; a job a terminal's own hub runs ends when the terminal closes,
-and is then taken up again as interrupted.
+**Jobs** (decision D67, part 3; `jobs.rs`). Work no conversation asked for comes back from the hub's scheduler and
+watchdog as an `Order` (`Prompt`, `Resume`), and `Jobs` carries it out inside the hub, the one place it is done
+(decision D153); no second `nypi` is started. A fired prompt goes into the conversation as a sourced prompt with the
+schedule's focus, and an interrupted task of the conversation is resumed by it. An interrupted task of another
+session is a job thread: a `Thread` on a runtime of its own (`Role::Job`), the worker alone, not attachable, closed
+when its run settles, its result told as every unwatched run's is; a call of it that needs approval is denied at
+once, since no interface attaches to a job. One job works in a session at a time. A job at a folder on a device runs
+only while that device's node is connected; otherwise the user is told. A job a terminal's hub runs ends when the
+terminal closes, and the next hub takes it up again as interrupted.
 
 ### 4.8 Channels and notices
 
@@ -2165,13 +2179,13 @@ outbox. Every notice is scrubbed by the home's `LiveScrubber` before it is kept 
 notifier's webhooks share one HTTP client, which follows no redirect (decision D136): a notice and its headers go to
 the address the user wrote and to no other. With `chat.review: "off"` a pool task's own settlement is the report for
 the chat or the `nypi send` whose message led to it, and for no other. The inbound webhook decodes and files material on the blocking pool, and its
-connections end with the channel; Telegram's bridge socket closes when its channel stops.
+connections end with the channel. The channels are the daemon's: a hub a terminal holds runs none.
 
 - **Telegram** (`channels/telegram/`, decision D91). The bot token is `channels.telegram.botTokenSecret`, a handle in
   the secret store (`nypi secrets set channels/telegram`, then `cred://channels/telegram`), with `TELEGRAM_BOT_TOKEN`
   from the env files as the fallback; `channels.telegram.enabled` (on) runs it when a token is there. It long-polls the Bot API.
   A paired chat speaks as the user, so pairing is guarded: unknown chats are refused until they send `/pair <code>`;
-  the code is in `run/telegram.code` and shown by `nypi telegram`, works once, is replaced after five wrong tries with
+  the code is in `run/telegram.code` and shown by `nypi status`, works once, is replaced after five wrong tries with
   an alert, and pairing closes after fifteen until the hub restarts. Paired chats are kept in `telegram.json`, written like the code
   whole and for the user alone (0600, decision D136). A
   chat's message becomes a `prompt`, and the chat is sent what came of it: chat's replies, and the report of a task
@@ -2187,9 +2201,8 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   set aside (`chat_cancelled`) is deleted. A stimulus told while no chat is followed stays a notice, which the outbox
   delivers and retries. Approval
   questions go to the paired chats, numbered (`/approve 3`, `/deny 3 reason`; a bare `/approve` answers the oldest);
-  `/abort` (`/stop`) stops what works, the pool's tasks included. Only one process may poll a bot, so the channel also takes other NyPi processes' approval
-  questions on `run/telegram.sock` (`bridge.rs`, user-only, refusing the hub's own children). With no hub, `nypi
-  telegram` starts one in the foreground with the channel on.
+  `/abort` (`/stop`) stops what works, the pool's tasks included. Only one process may poll a bot, and it is the
+  hub's: no other process asks the chats anything.
 - **The inbound webhook** (`channels/webhook.rs`, `channels.webhook`, off by default, listening on
   `127.0.0.1:7683` unless `listen` names another address). The user's other programs (a share-sheet shortcut, a mail
   hook, a chat bridge) send `POST /ingest` with an `InboundEnvelope { source, sender, text, urls, attachments }`. The
@@ -2209,9 +2222,8 @@ connections end with the channel; Telegram's bridge socket closes when its chann
   interface and channel on it: the status of a run that took longer than `notify.afterSeconds` (120) or that nobody was
   attached to; a stall notice when a run shows no event for `notify.stallSeconds` (600), naming the tools still running,
   repeated each time the quiet doubles (then every two hours); and an approval left unanswered for
-  `notify.approvalSeconds` (60), passed to the channels. A question nobody can ever answer is denied at once; on a
-  terminal's own hub another process's Telegram is asked when its bridge socket answers a connection (a socket left
-  behind by a process that died is not a bridge, decision D128). With
+  `notify.approvalSeconds` (60), passed to the channels. A question nobody can ever answer (a job's, which no
+  interface attaches to) is denied at once. With
   nobody attached, notices go through the outbox; with an interface attached, to the channels, for a user who looked
   away.
 - **The outbox** (decisions D57, D58; `~/.nypi/outbox/notices.jsonl`). Everything nobody is watching is written and
@@ -2472,7 +2484,7 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   `notices`, `trace`, `eval --list`, `devices`, and `secrets` go to the hub: a `talk` link whose first line is
   `{"type": "admin", "argv": [...]}` (`HubCommand::Admin`). `daemon/remote.rs` runs it before anything reaches the
   conversation, for a personal peer only, and only when `protocol::admin_allowed` names it (`ADMIN_COMMANDS`; not what
-  starts a run or asks for a review, such as `goals review`, `specialists run`, `schedule tick`, `review run`,
+  starts a run or asks for a review, such as `goals review`, `specialists run`, `review run`,
   `tasks resume`, or a benchmark run). A command's older name is read as the one it has now before the table is
   asked (`OLDER_NAMES`: `dmn` is `review`, decision D149). `ADMIN_COMMANDS` and `NOT_CARRIED` are the one table, naming every command once, and tests in `nypi-cli` hold the
   command line and `hub_use` to it (decision D136). That list is a first filter on the words; what decides is the parsed command (decision D125): the program
@@ -2489,12 +2501,15 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   sends it as the command's `input` (shown by no `Debug`); a carried `secrets set` without one fails and never reads the
   hub's input; the hub stores it,
   and the value is in no output, log, or audit record.
+  The same commands typed on the hub's own machine while a hub runs are carried to it over `run/hub.sock` with the
+  folder they were typed in (`cwd`, taken only from that socket, decision D153), so the hub that runs is the one
+  that changes its stores; with no hub running they run where they are typed.
   On an exec-only node these commands are refused before anything is sent, and the hub refuses them too; the
   commands about the machine itself (`status`, `node`, `relay`, `hub here`, `models`, `trust`, a benchmark run) run
   where they are typed.
 - **On a personal node**, with no hub there, plain `nypi` (and `send`, `attach`) opens a `talk` link to the hub
   the way a node links, with the focus at this folder on this machine (`Link::paired`); on an exec-only node it says
-  the machine cannot talk to the hub and suggests `--standalone`. `nypi node run` takes its link up again when it is
+  the machine cannot talk to the hub, and holds no hub of its own (decision D95). `nypi node run` takes its link up again when it is
   lost, waiting a little longer each time (to 30 s).
 - What a device's folder lends a run, and how a call at a device is judged, is in §3.7.
 

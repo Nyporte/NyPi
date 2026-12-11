@@ -494,6 +494,10 @@ pub async fn status(paths: &Paths) -> anyhow::Result<i32> {
             state.epoch
         );
     }
+    // How to pair a chat, while the hub runs Telegram as a channel (decision D153).
+    if let Some(help) = nypi_hub::channels::telegram::pairing_help(paths) {
+        nypi_hub::outln!("{help}");
+    }
     for line in supervisor::report(paths) {
         nypi_hub::outln!("{line}");
     }
@@ -595,7 +599,8 @@ pub fn answer(paths: &Paths, code: &str, exec_only: Option<bool>) -> anyhow::Res
     Ok(0)
 }
 
-/// `nypi devices remove <name>`: its open links are closed at once by the daemon (decision D83).
+/// `nypi devices remove <name>`. With the hub running this runs in its process, which closes the
+/// machine's open links at once (decision D153); with none running there is no link to close.
 pub async fn remove(paths: &Paths, name: &str) -> anyhow::Result<i32> {
     on_the_hub(paths)?;
     let gone = Peers::open(paths).remove(name)?;
@@ -603,12 +608,7 @@ pub async fn remove(paths: &Paths, name: &str) -> anyhow::Result<i32> {
         nypi_hub::outln!("No machine or browser named {name} is admitted.");
         return Ok(1);
     }
-    let closed = match nypi_hub::link::peers_changed(paths).await {
-        Ok(Some(closed)) => format!("; {closed} open link(s) of it were closed"),
-        Ok(None) => String::new(),
-        Err(error) => format!("; the hub was not told ({error:#}), so a link it holds ends within seconds"),
-    };
-    nypi_hub::outln!("{name} is removed{closed}.");
+    nypi_hub::outln!("{name} is removed; a link of it the hub holds is closed.");
     Ok(0)
 }
 

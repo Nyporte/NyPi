@@ -37,7 +37,8 @@ pub(crate) struct Cli {
 
 #[derive(clap::Args, Clone)]
 pub(crate) struct CommonArgs {
-    /// Model as provider/id (or a bare id).
+    /// Model as provider/id (or a bare id). This and the other flags that choose a runtime apply to
+    /// `--json`, `rpc`, and a hub this terminal holds; with a hub running they are refused.
     #[arg(short, long, global = true)]
     pub(crate) model: Option<String>,
     /// Thinking level: off, minimal, low, medium, high, xhigh, max.
@@ -50,7 +51,8 @@ pub(crate) struct CommonArgs {
     /// Comma-separated tool names (read,bash,edit,write,grep,find,ls).
     #[arg(long, global = true, value_delimiter = ',')]
     pub(crate) tools: Option<Vec<String>>,
-    /// Continue the most recent session in this directory.
+    /// Continue: the hub's conversation, which always goes on; with `--json` or `rpc`, the most
+    /// recent session in this directory.
     #[arg(short = 'c', long = "continue", global = true)]
     pub(crate) continue_session: bool,
     /// Open a specific session file.
@@ -62,8 +64,8 @@ pub(crate) struct CommonArgs {
     /// Hide model thinking output.
     #[arg(long, global = true)]
     pub(crate) hide_thinking: bool,
-    /// The model chat answers on in this session (default: your settings' chat.model, else the
-    /// model the work runs on).
+    /// The model chat answers on in a hub this terminal holds (default: your settings' chat.model,
+    /// else the model the work runs on).
     #[arg(long, global = true)]
     pub(crate) chat_model: Option<String>,
     /// Full-screen terminal UI with a live task panel (or set "tui": true in settings).
@@ -76,9 +78,6 @@ pub(crate) struct CommonArgs {
     /// start, always goes to the user through the outbox.
     #[arg(long, global = true, hide = true)]
     pub(crate) unattended: bool,
-    /// Run with a session of its own in this process, even when the hub is running.
-    #[arg(long, global = true)]
-    pub(crate) standalone: bool,
     /// Work on another device: the conversation is the hub's, and its files and shell are that
     /// device's node's (nypi devices lists them).
     #[arg(long, global = true, value_name = "DEVICE")]
@@ -90,10 +89,6 @@ pub(crate) struct CommonArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Telegram is a channel of the hub (it needs a bot token: channels.telegram.botTokenSecret
-    /// or TELEGRAM_BOT_TOKEN): how to pair a chat when the hub runs, and otherwise the hub
-    /// itself, here in the foreground, with the channel on.
-    Telegram,
     /// Let another program drive the agent: JSONL commands on stdin, responses and events on stdout.
     Rpc,
     /// List known models, optionally filtered.
@@ -201,8 +196,6 @@ pub(crate) enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Check the task ledger once: flag stalled tasks, resume interrupted ones, fail hopeless ones.
-    Watchdog,
     /// Give the hub a message and print the result. Chat answers it, whatever works.
     Send {
         text: Vec<String>,
@@ -436,11 +429,7 @@ pub(crate) enum DevicesAction {
 #[derive(Subcommand)]
 pub(crate) enum ReviewCommand {
     /// Ask the hub's Principal for one review now, whatever the clocks say.
-    Run {
-        /// Kept so older invocations still parse; a review started here is always asked for by hand.
-        #[arg(long, default_value = "manual", hide = true)]
-        why: String,
-    },
+    Run,
 }
 
 #[derive(Subcommand)]
@@ -480,8 +469,6 @@ pub(crate) enum ScheduleCommand {
     Cancel {
         id: String,
     },
-    /// Fire whatever is due now and carry it out (for launchd or cron, when no hub runs).
-    Tick,
 }
 
 #[derive(Subcommand)]

@@ -88,10 +88,6 @@ pub enum ToHub {
         device: Option<String>,
         cwd: PathBuf,
     },
-    /// The register of paired devices changed (`nypi devices remove`): links of devices no
-    /// longer in it are closed now (decision D83). Only the first line of a connection to the
-    /// owner's socket; the answer is `peers_checked`.
-    PeersChanged,
 }
 
 impl ToHub {
@@ -118,14 +114,13 @@ impl ToHub {
             ToHub::Attach { cwd: Some(cwd), node, .. } => Some(AmbientFocus { device: node.clone(), cwd: cwd.clone() }),
             ToHub::Attach { .. } => None,
             ToHub::Focus { device, cwd } => Some(AmbientFocus { device: device.clone(), cwd: cwd.clone() }),
-            ToHub::PeersChanged => None,
         }
     }
 
     /// Read a line as one of NyPi's own, or None for an RPC command record.
     pub fn read(line: &Value) -> Option<ToHub> {
         match line["type"].as_str() {
-            Some("attach" | "focus" | "peers_changed") => serde_json::from_value(line.clone()).ok(),
+            Some("attach" | "focus") => serde_json::from_value(line.clone()).ok(),
             _ => None,
         }
     }
@@ -259,7 +254,6 @@ mod tests {
             json!({ "type": "hub_refused", "reason": "no" }),
             json!({ "type": "daemon_lagged", "missed": 3 }),
             json!({ "type": "focused", "focus": { "device": "mini", "cwd": "/srv" } }),
-            json!({ "type": "peers_checked", "closed": 1 }),
             json!({ "type": "admin_result", "output": "ok\n", "code": 0 }),
             json!({ "type": "user_said", "text": "hi" }),
             json!({ "type": "sourced_prompt", "origin": "timer", "source": { "type": "timer", "schedule": "s-1" }, "text": "x" }),

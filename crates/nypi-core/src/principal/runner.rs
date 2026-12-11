@@ -243,12 +243,6 @@ pub(super) struct Runner {
     pub(super) review: Arc<super::ReviewWatch>,
     /// Whether reviews were on when the settings were last read: turning them on starts the clocks.
     pub(super) review_on: bool,
-    /// This Principal's hold on the home's reviews (decision D145): one Principal of a home
-    /// reviews by the clocks, so a terminal's own session beside the hub, which has a Principal
-    /// too, leaves them to the hub. Taken when the clocks are first asked, kept for its life.
-    pub(super) review_turn: Option<nypi_vault::round_lock::RoundLock>,
-    /// Whether the reviews were found to be another process's, so taking them over is a start.
-    pub(super) review_waited: bool,
     /// Process-local wakeup notified immediately by `Settings::save_global` / board Save.
     pub(super) settings_changed: Arc<tokio::sync::Notify>,
 }
@@ -336,23 +330,6 @@ impl Runner {
         }
         // Asked as well as told: a task sent back for another round works before its run says so.
         clocks.work(self.parts.pool.running() > 0, now);
-        // One Principal of a home reviews by the clocks: where another process has them (the hub,
-        // beside a terminal's own session), this one starts none, and takes them over only once
-        // that process is gone, as a start. A review asked for by hand is not held back by this.
-        if self.review_turn.is_none() {
-            let lock = self.parts.paths.home.join("run").join("review.lock");
-            self.review_turn = nypi_vault::round_lock::RoundLock::try_take(&lock);
-            if self.review_turn.is_none() {
-                if !std::mem::replace(&mut self.review_waited, true) {
-                    self.parts.inspector.record(PRINCIPAL_MODULE, json!({ "globalReview": { "event": "elsewhere" } }));
-                }
-                return ReviewNext::LookAt(now + LOOK_EVERY);
-            }
-            if std::mem::take(&mut self.review_waited) {
-                clocks.switched_on(now);
-                self.parts.inspector.record(PRINCIPAL_MODULE, json!({ "globalReview": { "event": "takenOver" } }));
-            }
-        }
         if !on {
             // A save in this process wakes the loop at once; another process's is seen at a look.
             return ReviewNext::LookAt(now + LOOK_EVERY);

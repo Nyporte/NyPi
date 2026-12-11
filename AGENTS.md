@@ -97,9 +97,9 @@ before changing what a rule protects. Code is named only where a change must go 
 
 ## The three planes (D84)
 
-- **Every conversation is three planes** (D152): the hub's, a terminal's own hub, what a channel brings, a fired
-  schedule, a review. Never add a setting, a flag, or a branch that runs a conversation on the worker alone, or a
-  field that says whether chat is on. `chat.model` chooses a model and switches nothing: chat falls back to the
+- **Every conversation is three planes** (D152): the hub's, held by the daemon or a terminal, what a channel brings,
+  a fired schedule, a review. Never add a setting, a flag, or a branch that runs a conversation on the worker alone,
+  or a field that says whether chat is on. `chat.model` chooses a model and switches nothing: chat falls back to the
   work's model through `MODEL_SLOTS`, like any slot. The worker alone (`shell/worker_only.rs`, `run_once.rs`) is only
   for what is not a conversation: `nypi rpc`, a run that prints and ends, a job's thread, `nypi eval`'s worker mode.
 - **Chat** (`nypi-core/src/chat/`) alone speaks to the user; it reads everything and changes nothing. Its first reply
@@ -152,8 +152,8 @@ before changing what a rule protects. Code is named only where a change must go 
   never told what a review came to, and the day's count is a record only. Tests inject every instant the clocks use;
   nothing sleeps.
 - **One at a time, one Principal per home.** A review asked for by hand (`nypi review run`, `nypi goals review`) is
-  the same activation. The Principal that runs the clocks holds the round lock `run/review.lock`; another process's
-  Principal, and a hub being moved, start none.
+  the same activation. The Principal is the home's one hub's (D153), so the clocks take no lock; a hub being moved
+  starts none.
 - **It is the Principal's alone**: never a worker's task, a command's own process, or a model slot of its own. With no
   hub running there is no Principal to ask: the command says so; it never falls back.
 - **Its opening is put together once, as it starts.** The radar says the goals, the tasks at work, and the near
@@ -276,6 +276,11 @@ before changing what a rule protects. Code is named only where a change must go 
 
 ## The hub: shell, records, channels
 
+- **One hub per home** (D153): whoever holds `run/hub.sock`, the daemon or, where none runs, a terminal while it is
+  open (`daemon::Hosted`, the daemon's own service). Never let a second process write the planes' files, run a
+  schedule's prompt, a review, or a resume outside the hub, or add a lock or a bridge between two hubs of one home.
+  The supervisor, while no hub answers, only alerts and resends. A command that chooses a runtime is refused while a
+  hub runs; the hub's commands typed on its machine are carried to it.
 - **One conversation** (D79, `PrimaryStream`). Never key conversations by folder: where work is done is the focus of
   the message, and a call is judged for where it goes and carried out under that node's own rules. A new device tool
   must work with a folder given per call.
