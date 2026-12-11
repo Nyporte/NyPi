@@ -86,24 +86,6 @@ impl Link {
         self.hello.focus.clone()
     }
 
-    /// Move this link's focus to `focus`, which the hub checks as it checks an attach line's: a
-    /// folder that exists on the hub, or a folder on a device whose node is connected. The focus
-    /// the hub took, or the hub's reason when it refused (the link is then where it was); an
-    /// error when the connection is gone.
-    pub async fn refocus(&mut self, focus: &AmbientFocus) -> anyhow::Result<Result<AmbientFocus, String>> {
-        let line = ToHub::Focus { device: focus.device.clone(), cwd: focus.cwd.clone() };
-        self.say(&line).await?;
-        while let Some(record) = self.next().await? {
-            match record.body {
-                FromHub::Focused { focus } => return Ok(Ok(focus)),
-                FromHub::HubRefused { reason } => return Ok(Err(reason)),
-                // A record of the conversation, on a link that follows it.
-                _ => {}
-            }
-        }
-        anyhow::bail!("the hub closed the connection")
-    }
-
     /// Attach to the hub this machine is a personal node of (decision D93), the way a node links
     /// (decision D94): directly when it can, else through the entry. `focus` is a folder on this
     /// machine (work asked from here is done here), or one on a device the hub reaches. None when

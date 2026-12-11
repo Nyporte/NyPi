@@ -311,7 +311,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     };
     let mid_turn = |ctx: &nypi_ai::Context| matches!(ctx.messages.last(), Some(Message::ToolResult(_)));
     let chat_model = FauxProvider::answering(move |ctx| {
-        Some(if last_said(ctx).starts_with("[The Principal asks you") {
+        Some(if last_said(ctx).contains("[The Principal asks you") {
             FauxResponse::text("The price list is done.")
         } else {
             FauxResponse::text("On it.\n[[PRINCIPAL]]")

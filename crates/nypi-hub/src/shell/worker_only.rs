@@ -22,7 +22,7 @@ use super::records::{event_record, settled_record, sourced_record};
 use super::{CommandId, Planes, Ran, Shell, bash_result};
 use crate::commands;
 use crate::protocol::{Behavior, HubCommand, RuntimeCommand, Sourced};
-use crate::records::Outgoing;
+use crate::records::{Disposition, Outgoing};
 
 /// How long reflections on the last tasks get to finish once the input has closed.
 const REFLECTIONS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -240,7 +240,7 @@ impl Planes for WorkerOnly {
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {
         if self.runtime().is_none() {
             if let Some(id) = &asked {
-                shell.records.success(id, "prompt", Some(json!({ "disposition": "scheduled" })));
+                shell.records.taken(id, "prompt", Ok(Disposition::Scheduled.into()), None);
             }
             return shell.later.push_back(sourced);
         }
@@ -266,7 +266,7 @@ impl Planes for WorkerOnly {
             Behavior::Steer => input.steer(Message::user_text(text)),
             Behavior::FollowUp => input.follow_up(Message::user_text(text)),
         }
-        shell.records.success(&id, kind, Some(json!({ "disposition": "queued" })));
+        shell.records.taken(&id, kind, Ok(Disposition::Queued.into()), None);
     }
 
     fn clear_queue(&mut self) -> (Vec<Message>, Vec<Message>) {

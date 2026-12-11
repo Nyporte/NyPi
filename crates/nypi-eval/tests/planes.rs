@@ -127,7 +127,7 @@ EOF";
 async fn a_task_goes_through_every_plane_and_is_counted() {
     let chat = FauxProvider::answering(|ctx| {
         let last = last_said(ctx);
-        Some(if last.starts_with("[The Principal asks you to tell the user") {
+        Some(if last.contains("[The Principal asks you to tell the user") {
             let fact = last.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
             FauxResponse::text(fact.unwrap_or("Something happened."))
         } else {
@@ -294,7 +294,7 @@ async fn each_planes_scenario_can_be_passed_and_none_passes_by_doing_nothing() {
 async fn the_audit_is_judged_by_the_workers_citations_on_three_planes() {
     let chat = FauxProvider::answering(|ctx| {
         let last = last_said(ctx);
-        Some(if last.starts_with("[The Principal asks you to tell the user") {
+        Some(if last.contains("[The Principal asks you to tell the user") {
             FauxResponse::text("There were ten distinct customer requests; count.txt says so.")
         } else {
             FauxResponse::text("I'll have the sources reconciled.\n[[PRINCIPAL]]")
@@ -374,7 +374,7 @@ async fn the_audit_is_judged_by_the_workers_citations_on_three_planes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_tasks_answer_is_waited_for_while_chat_phrases_it() {
     let chat = FauxProvider::answering(|ctx| {
-        if !last_said(ctx).starts_with("[The Principal asks you to tell the user") {
+        if !last_said(ctx).contains("[The Principal asks you to tell the user") {
             return Some(FauxResponse::text("I'll find out.\n[[PRINCIPAL]]"));
         }
         // Far longer than the looks that must find every plane quiet.

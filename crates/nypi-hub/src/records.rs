@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 pub use nypi_hub_proto::{
     ActivationFinished, AlertLevel, AlertRecord, ApprovalAsked, ChatFailed, ChatSettled, Disposition, FromHub, Hello,
-    JoinAsked, LaneSummary, MemoryHint, Module, Response, Review, Reviewed, Settled, SourcedPrompt, Status, Usage,
+    JoinAsked, LaneSummary, MemoryHint, Module, Response, Review, Reviewed, Settled, SourcedPrompt, Status, Taken,
+    Usage,
 };
 
 /// A run's own event, passed on as the run said it: the agent's events, and the notices of its

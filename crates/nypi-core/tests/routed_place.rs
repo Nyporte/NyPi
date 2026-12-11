@@ -610,5 +610,9 @@ async fn listing_on_device_asks_about_every_call_made_through_it() {
     // A folder's own added list is read the same way, and chat's unasked reads stop at both.
     let inspector = runtime.inspector();
     inspector.set_added_approval_tools(&["on_device".into()]);
-    assert!(inspector.allowed_unasked("on_device", &call, None).is_err());
+    assert_eq!(
+        inspector.allowed_unasked("on_device", &call, None),
+        Err(nypi_core::inspector::Unasked::NeedsApproval),
+        "refused as a call the user would be asked about, not as one the guard forbids"
+    );
 }

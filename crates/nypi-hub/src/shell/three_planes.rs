@@ -33,13 +33,13 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::records::{alert_record, event_record, settled, sourced_record};
+use super::records::{activation_finished, alert_record, event_record, settled, sourced_record};
 use super::{CommandId, Planes, Ran, Records, Shell, bash_result};
 use crate::commands::{self, CommandResult};
 use crate::protocol::{Behavior, RuntimeCommand, Sourced};
 use crate::records::{
-    ActivationFinished, ChatFailed, ChatSettled, FromHub, HubRecord, LaneSummary, Module, Outgoing, Review, Reviewed,
-    RunEvent, Settled,
+    ChatFailed, ChatSettled, Disposition, FromHub, HubRecord, Module, Outgoing, Review, Reviewed, RunEvent, Settled,
+    Taken,
 };
 
 /// How often an idle conversation looks for reflections that have finished, to say what they
@@ -136,7 +136,7 @@ async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Source
 impl ThreePlanes {
     /// Hand a sourced prompt to the Principal as an activation (decision D85): what it wakes
     /// with is the Principal's own policy (`principal::handed`).
-    fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Value, String), String> {
+    fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Taken, String), String> {
         let Sourced { text, source, origin, cause, focus, note } = sourced;
         // One Global Duty Review at a time (decision D145). The Principal lets a second one go
         // too; refused here, whoever asked hears why.
@@ -151,7 +151,7 @@ impl ThreePlanes {
         self.chat.principal().wake_caused(activation.clone(), trigger, cause);
         let queued = FromHub::ActivationQueued { activation: activation.clone(), origin };
         records.emit(queued.record().in_trace(Some(trace.clone())));
-        Ok((json!({ "disposition": "activation", "activation": activation }), trace))
+        Ok((Taken::activation(activation), trace))
     }
 
     /// The record of a task's run that ended. One the principal is about to review says so
@@ -230,15 +230,9 @@ impl ThreePlanes {
             // user hears nothing. Accepted without words of chat's own, the worker's report is
             // the answer, as it was before reviews (decision D19).
             ModuleEvent::ActivationFinished { decision, working, words } => {
-                let finished = serde_json::to_value(&decision).and_then(serde_json::from_value::<ActivationFinished>);
-                if let Ok(finished) = finished {
-                    let tasks_working = working
-                        .into_iter()
-                        .map(|task| LaneSummary { id: task.task, task: task.name, trace_id: task.trace_id })
-                        .collect();
-                    let finished = FromHub::ActivationFinished(ActivationFinished { words, tasks_working, ..finished });
-                    records.emit(finished.record().in_trace(decision.trace_id));
-                }
+                let trace = decision.trace_id.clone();
+                let finished = FromHub::ActivationFinished(activation_finished(decision, working, words));
+                records.emit(finished.record().in_trace(trace));
             }
             ModuleEvent::Reviewed { task, accepted, said, round, words, trace_id } => {
                 let (report, shown) = self.held.verdict(&task, accepted, said);
@@ -357,16 +351,14 @@ impl Planes for ThreePlanes {
         handed::decides(sourced.origin.as_deref())
     }
 
-    fn wake(&mut self, shell: &mut Shell, sourced: Sourced) -> Result<(Value, String), String> {
+    fn wake(&mut self, shell: &mut Shell, sourced: Sourced) -> Result<(Taken, String), String> {
         self.wake_principal(&shell.records, sourced)
     }
 
     async fn start_sourced(&mut self, shell: &mut Shell, asked: Option<CommandId>, sourced: Sourced) {
         let started = start_sourced(&shell.records, self.chat.worker(), sourced).await;
         match asked {
-            Some(id) => {
-                shell.records.respond(&id, "prompt", started.map(|()| Some(json!({ "disposition": "started" }))))
-            }
+            Some(id) => shell.records.taken(&id, "prompt", started.map(|()| Disposition::Started.into()), None),
             None => {
                 if let Err(error) = started {
                     let message = format!("A scheduled prompt could not start: {error}");
@@ -394,7 +386,7 @@ impl Planes for ThreePlanes {
         let own = pool.own().current().and_then(|run| run.trace_id);
         let queued = pool.instruct(None, &text, delivery, source, None);
         let trace = queued.as_ref().ok().and_then(|task| pool.trace(task)).or(own);
-        shell.records.respond_in(&id, kind, queued.map(|_| Some(json!({ "disposition": "queued" }))), trace);
+        shell.records.taken(&id, kind, queued.map(|_| Disposition::Queued.into()), trace);
     }
 
     fn clear_queue(&mut self) -> (Vec<Message>, Vec<Message>) {
@@ -992,7 +984,7 @@ mod tests {
         };
         let chat = FauxProvider::answering(move |ctx| {
             let last = said(ctx);
-            Some(if last.starts_with("[The Principal asks you") {
+            Some(if last.contains("[The Principal asks you") {
                 FauxResponse::text("There are no files in the folder.")
             } else {
                 FauxResponse::text("On it.\n[[PRINCIPAL]]")

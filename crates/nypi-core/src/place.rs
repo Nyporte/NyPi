@@ -411,15 +411,6 @@ impl Place {
         Ok(HarnessSite { node: route.node, folder: route.folder, target })
     }
 
-    /// The name of the device a run at `focus` works on.
-    pub fn device_name_at(&self, focus: Option<&Focus>) -> String {
-        match focus.map(|focus| self.at(focus)) {
-            Some(Where::Device(name, _)) => name,
-            Some(Where::Here(_)) => self.here_name().unwrap_or_else(|| self.own_name()),
-            _ => self.own_name(),
-        }
-    }
-
     /// Whether a call of `tool` is a node's to carry out: `on_device`, a device tool, or another
     /// tool the place's own node declares (a command tool).
     fn carries(&self, tool: &str) -> bool {
@@ -459,6 +450,12 @@ impl Place {
             Err(_) => sent,
         };
         Resolved { at, device, folder, tool: tool.to_string(), arguments: sent }
+    }
+
+    /// The device a call of `tool` names, as `resolve` reads it (decision D133): for a gate that
+    /// must know it before the call is made (the Fabric's), so it never reads the argument itself.
+    pub(crate) fn device_named(&self, tool: &str, arguments: &Value) -> Option<String> {
+        self.resolve(None, tool, arguments).device
     }
 
     /// Where `resolved` is carried out: its route, at the folder it names.

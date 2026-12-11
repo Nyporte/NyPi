@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import type { TaskNode } from "@/api/types";
 import { useBoard } from "@/store";
 import { workerRuns } from "@/lib/derive";
+import { waitsOn } from "@/lib/words";
 import { PrincipalCard } from "@/components/run/PrincipalCard";
 import { RunCard } from "@/components/run/RunCard";
 import { SectionTitle, Skeleton, StatusTag } from "@/components/ui";
@@ -16,7 +17,7 @@ function TaskLine({ t }: { t: TaskNode }) {
       <StatusTag status={t.state} />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium text-ink">{t.goal}</span>
-        {t.waits && <span className="block truncate text-xs text-ink-3">等待 {t.waits}</span>}
+        {t.waits?.length ? <span className="block truncate text-xs text-ink-3">{waitsOn(t.waits)}</span> : null}
       </span>
       <span className="hidden max-w-[30%] truncate text-xs text-ink-3 sm:block">{t.place}</span>
       <span className="hidden font-mono text-2xs text-ink-3 md:block">{t.id}</span>

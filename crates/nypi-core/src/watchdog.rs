@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::awake::AwakeClock;
 use crate::ledger::{RESTART_LIMIT, TaskRecord, TaskState};
+use crate::schedule::Schedule;
+use crate::status::StatusKind;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -66,58 +68,22 @@ pub enum Finding {
     Abandoned,
 }
 
-/// What became of something a waiting task counts on (decisions D59 and D79).
-pub use crate::ledger::Wake;
-
-impl Wake {
-    pub fn of(schedule: Option<&crate::schedule::Schedule>) -> Self {
-        match schedule {
-            Some(schedule) if schedule.fired > 0 => Wake::Fired,
-            Some(schedule) if !schedule.finished => Wake::Pending,
-            _ => Wake::Gone,
-        }
-    }
-}
-
-/// What to do about a task that waits, given what became of each wake (in the order of
-/// `task.wake`). A schedule that fired brings the agent back at once. A join (decision D75) is
-/// through waiting when every one of its tokens has come through, not at the first. While one is
-/// pending, nothing: the scheduler owns the next step. Specialists that worked in the background
-/// (ledgers written before decision D129) are read as a join of their own.
-pub fn check_waiting(task: &TaskRecord, wakes: &[Wake]) -> Option<Finding> {
+/// What to do about a task that waits, given the schedules as they stand (decisions D59, D150).
+/// One rule: a schedule it named that fired brought the agent back, as that schedule's own
+/// task; while one it named is still to fire, nothing, since the scheduler owns the next step;
+/// with none left to fire, nothing will bring it back. An id that names no schedule is not one
+/// left to fire: a ledger written before decision D150 may name a specialist that worked in the
+/// background, another task, or an approval there, and no process brings any of those back.
+pub fn check_waiting(task: &TaskRecord, schedules: &[Schedule]) -> Option<Finding> {
     if task.state != TaskState::Waiting {
         return None;
     }
-    // A line that says exactly what it waits on is judged by that (decision D79).
-    if let Some(predicate) = &task.waits {
-        let state = |token: &crate::ledger::WaitToken| {
-            let at = task.wake.iter().position(|id| id == token.id());
-            at.and_then(|at| wakes.get(at)).copied().unwrap_or(Wake::Gone)
-        };
-        let ids = |tokens: &[crate::ledger::WaitToken]| {
-            tokens.iter().map(|token| token.id().to_string()).collect::<Vec<_>>().join(", ")
-        };
-        return match predicate.judge(state) {
-            crate::ledger::Waited::Pending => None,
-            crate::ledger::Waited::Abandoned => Some(Finding::Abandoned),
-            crate::ledger::Waited::Met { by } => Some(Finding::Continued { schedule: ids(&by) }),
-        };
+    let named = |id: &String| schedules.iter().find(|schedule| schedule.id == *id);
+    if let Some(fired) = task.wake.iter().find(|id| named(id).is_some_and(|schedule| schedule.fired > 0)) {
+        return Some(Finding::Continued { schedule: fired.clone() });
     }
-    let mut delegations = Vec::new();
-    for (id, wake) in task.wake.iter().zip(wakes) {
-        match crate::ledger::Awaited::of(id) {
-            crate::ledger::Awaited::Schedule(_) if *wake == Wake::Fired => {
-                return Some(Finding::Continued { schedule: id.clone() });
-            }
-            crate::ledger::Awaited::Schedule(_) => {}
-            crate::ledger::Awaited::Delegation(_) => delegations.push((id, *wake)),
-        }
-    }
-    if !delegations.is_empty() && delegations.iter().all(|(_, wake)| *wake == Wake::Fired) {
-        let reported: Vec<&str> = delegations.iter().map(|(id, _)| id.as_str()).collect();
-        return Some(Finding::Continued { schedule: reported.join(", ") });
-    }
-    (!wakes.contains(&Wake::Pending)).then_some(Finding::Abandoned)
+    let pending = task.wake.iter().any(|id| named(id).is_some_and(|schedule| !schedule.finished));
+    (!pending).then_some(Finding::Abandoned)
 }
 
 fn age_seconds(at: &str, now: DateTime<Utc>) -> i64 {
@@ -148,7 +114,7 @@ pub fn check(
     // ledger from before D59). While its process lives, only that process can go on, so the
     // user is told; once the process is gone it is resumed like any interrupted task, and the
     // resume holds the agent to its word (the runtime's continuation rule).
-    let promised = task.note.starts_with("Continuing");
+    let promised = StatusKind::leading(&task.note) == Some(StatusKind::Continuing);
     if !task.is_interrupted() {
         // Its process lives: only time it was awake and wrote nothing counts, and none until it
         // has had its grace since the machine woke.
@@ -354,6 +320,28 @@ mod tests {
         }
     }
 
+    fn schedule(id: &str, fired: usize, finished: bool) -> Schedule {
+        Schedule {
+            id: id.into(),
+            trigger: crate::schedule::Trigger::At { at: "2099-01-01 09:00".into() },
+            action: crate::schedule::Action::Prompt { text: "look again".into() },
+            by: "Lucia".into(),
+            cwd: "/".into(),
+            remote: None,
+            repeat: false,
+            created: String::new(),
+            last_fired: None,
+            fired,
+            observed: None,
+            finished,
+            goal: None,
+            spawned_by_activation: None,
+        }
+    }
+
+    /// Decision D150: one rule for a task that waits. A schedule it named that fired continued
+    /// it, one still to fire keeps it waiting, and with none left to fire it is abandoned; an id
+    /// that names no schedule (what an older ledger waited on) is none left to fire.
     #[test]
     fn a_waiting_task_is_judged_by_its_schedules() {
         let settings = WatchdogSettings::default();
@@ -365,66 +353,42 @@ mod tests {
             None,
             "no process and old: still not interrupted"
         );
-        assert_eq!(check_waiting(&waiting, &[Wake::Pending, Wake::Gone]), None, "one way back is enough");
+        let (pending, cancelled) = (|id| schedule(id, 0, false), |id| schedule(id, 0, true));
+        let fired = |id| schedule(id, 1, true);
+        assert_eq!(check_waiting(&waiting, &[pending("s-1"), cancelled("s-2")]), None, "one way back is enough");
         assert_eq!(
-            check_waiting(&waiting, &[Wake::Gone, Wake::Fired]),
+            check_waiting(&waiting, &[cancelled("s-1"), fired("s-2")]),
             Some(Finding::Continued { schedule: "s-2".into() })
         );
-        assert_eq!(check_waiting(&waiting, &[Wake::Gone, Wake::Gone]), Some(Finding::Abandoned));
+        assert_eq!(
+            check_waiting(&waiting, &[pending("s-1"), fired("s-2")]),
+            Some(Finding::Continued { schedule: "s-2".into() }),
+            "the first that fires brings the agent back"
+        );
+        // A schedule that repeats has fired and is not over: the work went on all the same.
+        assert_eq!(
+            check_waiting(&waiting, &[schedule("s-1", 3, false)]),
+            Some(Finding::Continued { schedule: "s-1".into() })
+        );
+        assert_eq!(check_waiting(&waiting, &[cancelled("s-1"), cancelled("s-2")]), Some(Finding::Abandoned));
+        assert_eq!(check_waiting(&waiting, &[]), Some(Finding::Abandoned), "no schedule by either id");
+        assert_eq!(
+            check_waiting(&waiting, &[pending("s-9"), fired("s-8")]),
+            Some(Finding::Abandoned),
+            "others' schedules"
+        );
         let running = task(dead, TaskState::Running, 10, "", None);
-        assert_eq!(check_waiting(&running, &[]), None, "only waiting tasks");
+        assert_eq!(check_waiting(&running, &[fired("s-1")]), None, "only waiting tasks");
 
-        // Several specialists at work: through waiting when all have reported, not at the first.
-        waiting.wake = vec!["d-1".into(), "d-2".into()];
-        assert_eq!(check_waiting(&waiting, &[Wake::Fired, Wake::Pending]), None, "one still works");
-        assert_eq!(
-            check_waiting(&waiting, &[Wake::Fired, Wake::Fired]),
-            Some(Finding::Continued { schedule: "d-1, d-2".into() })
-        );
-        assert_eq!(check_waiting(&waiting, &[Wake::Fired, Wake::Gone]), Some(Finding::Abandoned), "one never will");
-        // A schedule set beside them still brings the agent back on its own.
+        // What an older ledger waited on beside schedules (a specialist in the background, another
+        // task, an approval) names no schedule: a schedule set beside it still brings the agent
+        // back, and alone it is abandoned.
         waiting.wake = vec!["d-1".into(), "s-9".into()];
-        assert_eq!(
-            check_waiting(&waiting, &[Wake::Pending, Wake::Fired]),
-            Some(Finding::Continued { schedule: "s-9".into() })
-        );
-    }
-
-    #[test]
-    fn a_task_that_says_what_it_waits_on_is_judged_by_that() {
-        use crate::ledger::{TaskId, WaitPredicate, WaitToken, Waited};
-        let dead = i32::MAX as u32 - 9;
-        let mut waiting = task(dead, TaskState::Waiting, 60, "Continuing: three probes are out", None);
-        let probes = [WaitToken::Task(TaskId("t-a".into())), WaitToken::Task(TaskId("t-b".into()))];
-        waiting.wake = vec!["t-a".into(), "t-b".into()];
-
-        // A join: every one, and one that never will ends the wait.
-        waiting.waits = Some(WaitPredicate::AllOf { tokens: probes.to_vec() });
-        assert_eq!(check_waiting(&waiting, &[Wake::Fired, Wake::Pending]), None);
-        assert_eq!(
-            check_waiting(&waiting, &[Wake::Fired, Wake::Fired]),
-            Some(Finding::Continued { schedule: "t-a, t-b".into() })
-        );
-        assert_eq!(check_waiting(&waiting, &[Wake::Fired, Wake::Gone]), Some(Finding::Abandoned));
-
-        // Plain wake ids become a predicate where one says the same: a schedule, a join of
-        // specialists. A mixed list keeps the older rule.
-        assert_eq!(WaitPredicate::of_wakes(&["s-1".into()]), Some(WaitPredicate::Schedule { id: "s-1".into() }));
-        assert_eq!(
-            WaitPredicate::of_wakes(&["d-1".into(), "d-2".into()]),
-            Some(WaitPredicate::AllOf {
-                tokens: vec![WaitToken::Delegation("d-1".into()), WaitToken::Delegation("d-2".into())]
-            })
-        );
-        assert_eq!(WaitPredicate::of_wakes(&["d-1".into(), "s-9".into()]), None);
-        assert_eq!(WaitPredicate::of_wakes(&[]), None);
-        let approval = WaitPredicate::Approval { id: "a1".into() };
-        assert_eq!(approval.judge(|_| Wake::Pending), Waited::Pending);
-        // A race of background delegations from before decision D129 reads as a join: none of
-        // them can come through now, and the wait ends with nothing.
-        let line = r#"{"type":"anyOf","tokens":[{"kind":"delegation","id":"d-1"},{"kind":"delegation","id":"d-2"}]}"#;
-        let legacy: WaitPredicate = serde_json::from_str(line).unwrap();
-        assert!(matches!(&legacy, WaitPredicate::AllOf { tokens } if tokens.len() == 2));
-        assert_eq!(legacy.judge(|_| Wake::Gone), Waited::Abandoned);
+        assert_eq!(check_waiting(&waiting, &[pending("s-9")]), None);
+        assert_eq!(check_waiting(&waiting, &[fired("s-9")]), Some(Finding::Continued { schedule: "s-9".into() }));
+        waiting.wake = vec!["d-1".into(), "t-a".into(), "a1".into()];
+        assert_eq!(check_waiting(&waiting, &[pending("s-9")]), Some(Finding::Abandoned));
+        waiting.wake = Vec::new();
+        assert_eq!(check_waiting(&waiting, &[pending("s-9")]), Some(Finding::Abandoned), "it named nothing");
     }
 }

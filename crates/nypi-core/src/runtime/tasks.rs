@@ -268,8 +268,7 @@ impl Runtime {
         let wake = outcome.as_ref().map(|o| o.wake.clone()).unwrap_or_default();
         let event = if state == TaskState::Running && !wake.is_empty() {
             // Continuing, with a way back: the scheduler owns the next step.
-            let on = ledger::WaitPredicate::of_wakes(&wake);
-            LedgerEvent::Waiting { task: id.clone(), at: ledger::now(), schedules: wake, note, on }
+            LedgerEvent::Waiting { task: id.clone(), at: ledger::now(), schedules: wake, note }
         } else {
             LedgerEvent::State { task: id.clone(), at: ledger::now(), state, note }
         };
@@ -390,7 +389,7 @@ impl Runtime {
                 if status.kind == status::StatusKind::Continuing && self.settings.max_continuations > 0 {
                     // It promised to go on and its process died: hold it to its word (D59).
                     let prompts = crate::prompt_book::PromptBook::new(&self.paths);
-                    let nudge = Message::user_text(status::continue_nudge_with(&prompts, self.can_schedule()));
+                    let nudge = Message::user_text(status::continue_nudge(&prompts, self.can_schedule()));
                     return self.run_prompt(Some(nudge), pulse, scope, sink).await;
                 }
                 Ok(RunOutcome {

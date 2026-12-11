@@ -373,6 +373,16 @@ mod tests {
             (taken.disposition(), taken.output(), taken.answers("c-1")),
             (Some(Disposition::Handled), Some("Done."), true)
         );
+        // Whoever answers writes it typed (decision D150), in the shape it always had.
+        assert_eq!(Response::taken(Some(json!("c-1")), "prompt", Taken::handled("Done.")), taken);
+        let data = |how: Taken| Response::taken(None, "prompt", how).data.unwrap();
+        assert_eq!(data(Disposition::Started.into()), json!({ "disposition": "started" }));
+        assert_eq!(data(Disposition::Queued.into()), json!({ "disposition": "queued" }));
+        assert_eq!(data(Disposition::Scheduled.into()), json!({ "disposition": "scheduled" }));
+        assert_eq!(data(Taken::activation("a-1")), json!({ "disposition": "activation", "activation": "a-1" }));
+        let handed = Response::taken(None, "prompt", Taken::activation("a-1"));
+        assert_eq!((handed.disposition(), handed.output()), (Some(Disposition::Activation), None));
+        assert_eq!(serde_json::from_value::<Taken>(handed.data.unwrap()).unwrap(), Taken::activation("a-1"));
         let refused = Response::failed(None, "prompt", "no");
         assert_eq!(
             serde_json::to_value(FromHub::<Value>::Response(refused).record()).unwrap(),

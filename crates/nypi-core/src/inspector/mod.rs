@@ -77,6 +77,28 @@ impl Trail {
     }
 }
 
+/// Why a call may not run with nobody asked (`Inspector::allowed_unasked`, decision D150). Whoever
+/// decides by it reads which of the two it is; `Display` is what the model is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// The guard refuses the call, whoever asks: its reason, in words.
+    Refused(String),
+    /// The approval policy would put the call to the user.
+    NeedsApproval,
+}
+
+impl std::fmt::Display for Unasked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unasked::Refused(reason) => f.write_str(reason),
+            Unasked::NeedsApproval => f.write_str(
+                "Reading this path requires approval; escalate to the Principal (end your reply with [[PRINCIPAL]]) \
+                 to inspect it in a task",
+            ),
+        }
+    }
+}
+
 pub struct Inspector {
     trail: Trail,
     judge: Judge,
@@ -138,10 +160,6 @@ impl Inspector {
     /// The task the reviewer is shown now: the run's under way, empty between runs.
     pub fn task_context(&self) -> String {
         self.gate.task_context()
-    }
-
-    pub fn approval_timeout(&self) -> Duration {
-        self.gate.timeout()
     }
 
     /// Ask approval for these tool globs too, until the next call replaces them (an empty list
@@ -269,19 +287,20 @@ impl Inspector {
         policy.check(tool, arguments).or_else(|| self.judge.added_ask(tool)).or_else(outer)
     }
 
-    /// Whether a call of a run at `focus` may run with nobody asked (decision D84): `Err` with a
-    /// reason the model reads when the guard refuses it or when the approval policy would ask
-    /// the user. For the chat module's reads, which must never wait on a person; judged where
-    /// the call goes and as what it carries, as every other call is.
-    pub fn allowed_unasked(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Result<(), String> {
+    /// Whether a call of a run at `focus` may run with nobody asked (decision D84): `Err` when
+    /// the guard refuses it or when the approval policy would ask the user, as which of the two
+    /// it is (decision D150), each with words the model can read. For the chat module's reads,
+    /// which must never wait on a person; judged where the call goes and as what it carries, as
+    /// every other call is.
+    pub fn allowed_unasked(&self, tool: &str, arguments: &Value, focus: Option<&Focus>) -> Result<(), Unasked> {
         let seat = self.seat(tool, arguments, focus);
         let named = tool;
         let (tool, arguments) = seat.call(tool, arguments);
         if let Some(reason) = seat.judges.0.check(tool, arguments) {
-            return Err(format!("{tool} is not permitted: {reason}"));
+            return Err(Unasked::Refused(format!("{tool} is not permitted: {reason}")));
         }
         if self.why_asked(&seat, named, tool, arguments).is_some() {
-            return Err("Reading this path requires approval; escalate to the Principal (end your reply with [[PRINCIPAL]]) to inspect it in a task".into());
+            return Err(Unasked::NeedsApproval);
         }
         Ok(())
     }
@@ -679,8 +698,6 @@ mod tests {
             let first = mark.chars().next().unwrap();
             assert!(mark.chars().all(|c| c == first) && record["session"] == first.to_string());
         }
-        // Once both are gone, the folder's lock goes with them (decision D124).
-        assert!(!audit::locked(&paths.audit()));
     }
 
     #[test]

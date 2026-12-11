@@ -46,7 +46,7 @@ pub async fn run(paths: &Paths, cwd: &Path, name: &str, task: &str, json: bool) 
         bail!("Give the specialist a task: nypi specialists run {name} \"<task>\"");
     }
     let s = specialist::find(paths, cwd, name)?;
-    let options = RuntimeOptions { paths: Some(paths.clone()), ..s.native_options(cwd, None)? };
+    let options = RuntimeOptions { paths: Some(paths.clone()), ..s.native_options(cwd, None) };
     let mut runtime = Runtime::new(options)?;
     for error in runtime.connect_mcp().await {
         nypi_hub::errln!("warning: {error}");

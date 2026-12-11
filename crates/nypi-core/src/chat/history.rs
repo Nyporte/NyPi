@@ -1,7 +1,9 @@
 //! Chat's own history (decisions D82, D113, D114): kept beside the worker's session so a
 //! restart costs the user nothing, read back with tool turns taken out (Stage 1 has no tools),
 //! trimmed in cuts so the provider's cache of its head holds, and handed to the Principal or a
-//! lookup as the plain exchange of messages it is, markers, notes, and status left out.
+//! lookup as the plain exchange of messages it is, markers, notes, and status left out. A note
+//! of the harness's is told from the user's words by the line this file writes at its head
+//! (decision D150), never by what a prompt says.
 
 use nypi_ai::{ContentBlock, Message, StopReason};
 use nypi_vault::secrets::LiveScrubber;
@@ -16,6 +18,23 @@ const CONVERSATION_MESSAGES: usize = 12;
 const CONVERSATION_MESSAGE_CHARS: usize = 4000;
 const CONVERSATION_CHARS: usize = 12_000;
 
+/// The line a note of the harness's begins with in chat's history (decision D150): a task's
+/// result, something the Principal asks chat to tell. `harness_note` writes it and
+/// `conversation_slice` matches it, so the words after it (the `chat-stimulus` prompt, which the
+/// user may edit) never decide whose words a message is.
+const NOTE_LINE: &str = "[internal note: not the user speaking]\n";
+
+/// What a note began with before it had a line of its own. Read only as a kept history is read
+/// back (`load_history`), where a note with no line can only be one an older version wrote. The
+/// file does not say which version kept it, so words of the user's own that begin this way are
+/// taken for a note from the next start on, as they always were before.
+const OLDER_NOTE_OPENINGS: [&str; 3] = ["[task result", "[A task settled", "[The Principal asks you"];
+
+/// A note of the harness's for chat's history, saying `text`.
+pub(super) fn harness_note(text: &str) -> Message {
+    Message::user_text(format!("{NOTE_LINE}{text}"))
+}
+
 /// The conversation as the Principal is handed it (decisions D82 and D84): the last messages
 /// the user and chat exchanged, verbatim, newest last. Notes of the harness's (a task result,
 /// a stimulus) and chat's `SKIP` are left out; so are memories recalled for a message.
@@ -25,14 +44,13 @@ pub(super) fn conversation_slice(messages: &[Message]) -> Option<String> {
         .filter_map(|message| match message {
             Message::User(user) => {
                 // The first block is what was said; the valve adds recalled memories after it.
-                let text = user.content.iter().find_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(text.trim().to_string()),
+                let said = user.content.iter().find_map(|block| match block {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })?;
-                let note = ["[task result", "[A task settled", "[The Principal asks you"]
-                    .iter()
-                    .any(|prefix| text.starts_with(prefix));
-                (!note && !text.is_empty()).then(|| format!("User: {}", clip(&text, CONVERSATION_MESSAGE_CHARS)))
+                let text = said.trim();
+                (!said.starts_with(NOTE_LINE) && !text.is_empty())
+                    .then(|| format!("User: {}", clip(text, CONVERSATION_MESSAGE_CHARS)))
             }
             Message::Assistant(reply) => {
                 let raw = reply.text();
@@ -66,14 +84,34 @@ pub(super) fn history_file(dir: &std::path::Path, session: &str) -> std::path::P
 
 /// What chat said in `session` before, when it was kept; nothing when there is none or it does
 /// not read. Tool calls and results from older versions (or a hallucinated call) are taken out
-/// so Stage 1 sees only plain conversation turns (decision D114).
+/// so Stage 1 sees only plain conversation turns (decision D114), and an older version's notes
+/// are given the line they are told by now (decision D150).
 pub(super) fn load_history(dir: &std::path::Path, session: &str) -> Vec<Message> {
     let mut messages: Vec<Message> = std::fs::read(history_file(dir, session))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     strip_tool_turns(&mut messages);
+    mark_older_notes(&mut messages);
     messages
+}
+
+/// Put the harness's line on the notes of a history kept before decision D150, which began
+/// with words alone. This is the one place those words are still read; a note that has the line
+/// is left as it is, so a history is marked once.
+fn mark_older_notes(messages: &mut [Message]) {
+    for message in messages {
+        let Message::User(user) = message else { continue };
+        let first = user.content.iter_mut().find_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text),
+            _ => None,
+        });
+        if let Some(text) = first
+            && OLDER_NOTE_OPENINGS.iter().any(|opening| text.trim_start().starts_with(opening))
+        {
+            text.insert_str(0, NOTE_LINE);
+        }
+    }
 }
 
 /// Take tool calls and tool results out of chat's Stage 1 history (decision D114). Stage 1
@@ -270,6 +308,103 @@ mod tests {
         reply.content = vec![ContentBlock::text("Yes, at 03:00.")];
         let slice = conversation_slice(&[message, Message::Assistant(reply)]).unwrap();
         assert_eq!(slice, "User: Is the backup done?\n\nYou: Yes, at 03:00.");
+    }
+
+    fn reply(text: &str) -> Message {
+        let mut reply = nypi_ai::AssistantMessage::empty("api", "p", "m");
+        reply.content = vec![ContentBlock::text(text)];
+        Message::Assistant(reply)
+    }
+
+    /// A note is told by the line the harness wrote, whatever its prompt says (decision D150):
+    /// a `chat-stimulus` of the user's with another first line is still left out of what the
+    /// Principal is handed, and words of the user's that begin as the built-in prompt does are
+    /// still theirs.
+    #[test]
+    fn a_note_is_told_by_the_harnesss_line_not_by_its_prompts_first_line() {
+        use crate::principal::Stimulus;
+        let home = tempfile::tempdir().unwrap();
+        let book = crate::prompt_book::PromptBook::new(&crate::config::Paths { home: home.path().to_path_buf() });
+        let stimulus = Stimulus {
+            kind: "result".into(),
+            activation: "a-7".into(),
+            headline: "The importer fix is ready".into(),
+            must_convey: vec!["Tests pass on nypi/fix-importer.".into()],
+            ..Default::default()
+        };
+        let told = |book: &crate::prompt_book::PromptBook| {
+            let mut note = super::super::render::stimulus_message(book, "Lucia", &stimulus);
+            super::super::render::attach_status(&mut note, "<runtime_status>\nToday.\n</runtime_status>".into());
+            note
+        };
+        let exchange = |note: Message| {
+            vec![
+                Message::user_text("Fix the importer."),
+                reply("On it."),
+                note,
+                reply("The importer fix is ready: the tests pass."),
+                Message::user_text("[The Principal asks you to tell the user something, the log said. What is that?"),
+                reply("An internal note."),
+            ]
+        };
+        let expected = "User: Fix the importer.\n\nYou: On it.\n\nYou: The importer fix is ready: the tests pass.\n\n\
+                        User: [The Principal asks you to tell the user something, the log said. What is that?\n\n\
+                        You: An internal note.";
+        assert_eq!(conversation_slice(&exchange(told(&book))).unwrap(), expected);
+
+        // The same prompt as the user rewrote it: every placeholder kept, the first line their own.
+        let builtin = book.get("chat-stimulus");
+        let (first, rest) = builtin.split_once('\n').unwrap();
+        assert!(first.starts_with("[The Principal asks you"), "{first}");
+        let edited = format!("Please pass this on ({{{{kind}}}}, {{{{activation}}}}).\n{rest}");
+        book.save("chat-stimulus", &edited).unwrap();
+        let note = told(&book);
+        let Message::User(user) = &note else { panic!("{note:?}") };
+        let words = nypi_ai::text_of(&user.content);
+        assert!(words.starts_with(&format!("{NOTE_LINE}Please pass this on (result, a-7).\n")), "{words}");
+        assert!(!words.contains("The Principal asks you"), "{words}");
+        assert_eq!(conversation_slice(&exchange(note)).unwrap(), expected);
+
+        // A task's result is a note by the same line.
+        let status = crate::status::RunStatus {
+            kind: crate::status::StatusKind::Done,
+            text: "built".into(),
+            synthesized: false,
+        };
+        let result = super::super::render::settled_note(&status, "It is built.");
+        assert_eq!(conversation_slice(&[Message::user_text("Build it."), result]).unwrap(), "User: Build it.");
+    }
+
+    /// A history an older version kept holds notes with no line of the harness's. They are given
+    /// it as the file is read, so they are still left out; what is written from then on carries it.
+    #[test]
+    fn an_older_historys_notes_are_still_told_from_the_users_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let scrubber = LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::new([]));
+        let mut asked = Message::user_text(
+            "[The Principal asks you to tell the user something (result, activation a-1). This is not the user \
+             speaking.]\nThe build is green",
+        );
+        super::super::render::attach_status(&mut asked, "<runtime_status>\nToday.\n</runtime_status>".into());
+        let older = [
+            Message::user_text("Build it."),
+            reply("Started."),
+            Message::user_text("[task result, already shown to the user · Done: built]\nIt is built."),
+            Message::user_text("[A task settled and is yours to review.]\nreport"),
+            asked,
+            reply("The build is green."),
+        ];
+        std::fs::write(history_file(dir.path(), "s-1"), serde_json::to_vec(&older).unwrap()).unwrap();
+        // Read as an older version wrote it, the words alone say nothing.
+        assert!(conversation_slice(&older).unwrap().contains("User: [task result"));
+        let back = load_history(dir.path(), "s-1");
+        assert_eq!(back.len(), older.len());
+        assert_eq!(conversation_slice(&back).unwrap(), "User: Build it.\n\nYou: Started.\n\nYou: The build is green.");
+        // Kept again and read again, each note has the line once.
+        write_history(dir.path(), "s-1", &back, &scrubber).unwrap();
+        let again = load_history(dir.path(), "s-1");
+        assert_eq!(again, back);
+        assert_eq!(format!("{again:?}").matches("[internal note: not the user speaking]").count(), 3);
     }
 
     /// Chat's history on disk holds no secret's value, even one JSON text escapes, still reads

@@ -269,8 +269,9 @@ impl FabricSession {
         let Some((tool, takes_device)) = self.tools.get(name).cloned() else {
             return result(&format!("{name} is not a tool of this NyPi fabric session"), true);
         };
-        let device =
-            arguments["device"].as_str().map(str::trim).filter(|device| !device.is_empty()).map(str::to_string);
+        let underlying = name.trim_start_matches(PREFIX).to_string();
+        // Where the call goes is the place's to read (decision D133), as the gate and the tool do.
+        let device = self.place.device_named(&underlying, &arguments);
         if takes_device && device.is_none() {
             return result(&format!("{name} needs `device`: the device to run on, from {PREFIX}devices"), true);
         }
@@ -278,7 +279,6 @@ impl FabricSession {
         if let Some(map) = arguments.as_object_mut() {
             map.remove("toolSummary");
         }
-        let underlying = name.trim_start_matches(PREFIX).to_string();
         let id = format!("f-{}", uuid::Uuid::now_v7().simple());
         let prepared = tool.prepare_arguments(arguments.clone());
         let call =

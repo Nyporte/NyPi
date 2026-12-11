@@ -168,7 +168,9 @@ stitches them from the planes' logs (§3).
 
 - **Active Pool:** a card per running task with what it is for, its id, Worker, place, and cost; its step, a
   running command's output tail (its last lines, scrubbed), the tool calls so far, its Context gauge, and *Steer*,
-  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked.
+  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked. A waiting
+  task says the schedules it counts on to bring the agent back, by id (*等待定时任务 s-1、s-2*): a task waits on
+  nothing else (decision D150).
 - **Goals & Campaigns:** each goal with its horizon and due date, its campaign (`10-projects/<slug>/plan.md`), and its
   tasks, with the activation that started each.
 - **Schedules** (`/api/schedules`): each schedule by what sets it off, drawn from the trigger's own parts (decision
@@ -294,7 +296,8 @@ said:
 - the Global Duty Review: 全局履职复盘 (decisions D145, D149), as Brain's tab, a trace's origin, and an activation's
   kind too; why one ran (没有任务运行时, 任务运行期间的定时复盘, 手动发起) and what came of it (无需处理, 已处理,
   未能完成);
-- a schedule: 定时任务, which either tells the user (提醒你) or asks Lucia (交给 Lucia);
+- a schedule: 定时任务, which either tells the user (提醒你) or asks Lucia (交给 Lucia); what a waiting task counts
+  on: 等待定时任务 and the schedules' ids (`waitsOn`, decision D150);
 - how a task stands: 待开始, 运行中, 等待中, 受阻, 已完成, 失败, 已取消, 停滞, 已中断;
 - a step: 等待模型, 思考中, 撰写中, 调用 `<tool>`, 重试 2/3, 压缩 Context, 等你允许 `<tool>`;
 - what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
@@ -371,7 +374,10 @@ reads where it is shown (the Vault its list, Health its telemetry, the System ma
 its parts beside it where it has any (§2.8). The tags are the ones the planes' logs and the page's addresses
 already held, so nothing stored is rewritten; a set read from old logs ends in a catch-all, so a line of a kind no
 version knows still reads; and a filter in an address that names no tag (`?origin=`, `?kind=`, `?state=`) matches
-nothing.
+nothing. What a waiting task waits on is sent the same way (decision D150): `TaskNode.waits` is the ids of its
+schedules, left out when it names none, where a phrase (`schedule s-1`, `all of 3`) was sent before; and the task
+a `start_task` call started, which an activation's steps link to, is read from the story's own `task` field (an
+older story's reply is read for it in one place, in core).
 
 **The API (decision D86).** `/api/now` (with `planes` and `campaigns`), `/api/chat`,
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and

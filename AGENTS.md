@@ -301,6 +301,9 @@ never edit that tree.
   `nypi_hub_proto::Record`s (`records::HubRecord`), in-process readers match on them, and a record is serialized
   once, where it leaves (`records::Outgoing::line`); never build a record as a `json!` value, re-parse a line inside
   the process, or match on a record's type by its text. A new record is a `FromHub` variant with a wire-shape test.
+  How a prompt was taken is a `Taken` (`Response::taken`, decision D150), never a `json!` holding a `disposition`,
+  and an activation's end is made from the Principal's decision field by field (`shell::records::activation_finished`):
+  never serialize a value of core's to parse it back as a record.
   What the Principal decides of a prompt that is not the user's words is `principal::handed`, never the shell's.
   `nypi-cli` reads records once at the link and follows them through one `Conversation` for the terminal and the
   full-screen UI; never give an interface its own copy of that state, and reach the hub through `Link::reach`.
@@ -328,7 +331,8 @@ never edit that tree.
   of a plane's own. A new model setting is a `SlotId`, a line in `MODEL_SLOTS`, and an arm of `model_setting`. Settings about safety (approvals, the sandbox, channels, the hub) stay read once.
 - Where a call goes and what it carries is read by `Place::resolve` alone (decision D133): the gate and the execution
   both take the device, the folder, the trimmed tool name, and the arguments from it. Never read `device`, `folder`, or
-  `on_device`'s `tool` from a call's arguments anywhere else.
+  `on_device`'s `tool` from a call's arguments anywhere else: one that needs only the device a call names (the Fabric's
+  gate) asks `Place::device_named` (decision D150).
 - A trusted folder's programs (`PROJECT_PROGRAMS`) start only from a `.nypi/settings.json` whose digest the user's yes
   pinned for that very folder (decision D133, `TrustStore::pinned`); read the file once through `trust::ProjectFile`,
   and never parse, show, or pin another read of it. A stdio MCP server starts through `Sandbox::command`, whoever
@@ -359,6 +363,27 @@ never edit that tree.
   `StopReason::Error`.
 - Tools return errors as results the model can read. Never panic on model input. A tool's behavior the harness sets
   around a call (how long it may wait) travels in its `ToolContext`, never in the model's arguments.
+- What the harness reads back, it wrote as a fact (decision D150). A model's words are read once, where they come in
+  (a reply's status line in `status.rs`, chat's markers in `MarkerFilter`); from there the fact travels typed, beside
+  the words: a settlement's kind (`Settled::status_kind`, which `done()`, a direct delivery, and batching read), what
+  a call made or how it ended in its `ToolOutput.details` (`schedule`, `goal`, `task`, and `timedOut` through
+  `ToolOutput::timed_out`), a chat read that would need an approval (`inspector::Unasked::NeedsApproval`), and the
+  task a `start_task` call started on the story's `toolResult`. A key in `details` is read through the function
+  beside its writer (`ScheduleTool::added`, `GoalsTool::changed`, `principal::tools::started_task`,
+  `ToolOutput::ran_over`), and whether the pool holds a task is `TaskPool::doing`. Never `strip_prefix`,
+  `starts_with`, or `contains` on a tool's reply, a status's text, a description, or a prompt's rendered words to
+  learn what happened: the reply is for the model to read, and a prompt is the user's to edit (D106). A task's note
+  in the ledger is a status as it is displayed, read through `status.rs` alone (`note_text`, `StatusKind::leading`),
+  and what an older log holds is read in one named place each (`StoredSettled`, `ActivationEvent::read_older`,
+  `chat::history::mark_older_notes`). A note the harness puts into chat's history (a
+  settled task's result, what the Principal asks chat to tell) is made by `chat::history::harness_note`, which opens
+  it with the harness's own line, and `conversation_slice` tells a note by that line alone, never by the first line
+  of `chat-stimulus`.
+- A waiting task waits on schedules and on nothing else (decision D150): `LedgerEvent::Waiting.schedules`, judged by
+  the one rule `watchdog::check_waiting` (one of them fired: the task continued; none pending: abandoned, and the
+  user is told). An older line's `on` is not read. Never add a kind of wait, a variant, or a `pub` item for a case
+  nothing in the workspace writes or calls: it comes with its writer, in the same change, and goes with its last one.
+  `TaskNode.waits` carries the schedules' ids, and the page words them (`waitsOn`).
 - Retries have one authority (decision D126): `nypi_ai::retry::retry_delay` decides for `RetryState` and
   `retry_assistant_call` alike (a server's `Retry-After` honored up to `maxAgentDelayMs`, overflow left to
   compaction). `provider::post_bytes` (beneath `post_json`) sends once; never retry underneath. Keys are read through
@@ -453,11 +478,17 @@ never edit that tree.
 - The supervisor's services are `supervisor::Managed`, one loop for all of them; they are stopped side by side, since
   launchd kills a supervisor 20 seconds after it is asked to end (decision D136).
 - Logs and stored files go through `nypi-vault` (decision D126). Append with `jsonl::append`/`append_all`, which take
-  the file's one write lock for the process; never give a store a write lock of its own. A change decided from what a
-  log holds (a next number, an upsert) is `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log
-  whose meaning is its lines is `jsonl::records` (shared snapshots); never read a log with `read_to_string` (a torn
-  character loses the file). A file written whole goes through `nypi_vault::atomic` (a draft of its own, then a
-  rename; `atomic::update` when read and written back), never a fixed `.tmp` name. A process's file in `run/` is a
+  the file's one write lock for the process; never give a store a write lock of its own, or open a log by hand: the
+  audit log, which may not wait for the disk on every record, appends through `jsonl::append_unsynced`, under the
+  same lock and as private (decision D150). A change decided from what a log holds (a next number, an upsert) is
+  `Folded::append_with`. A fold's reducer is its state's `LogFold`; a log whose meaning is its lines is
+  `jsonl::records` (shared snapshots); never read a log with `read_to_string` (a torn character loses the file). A
+  file written whole goes through `nypi_vault::atomic` (a draft of its own, then a rename; `atomic::update` when read
+  and written back), never a fixed `.tmp` name. A text whose versions are kept (`goals.md`, `self.md`) is changed
+  through `atomic::replace_with_history` alone (decision D150): the file's write lock, the version before set aside
+  first under the names and header its history already has, both writes private, and a file that does not read left
+  as it is. Async code calls it inside `spawn_blocking`, holding no lock of its own across it; never write such a
+  file with `std::fs::write` or keep a second copy of the version code. A process's file in `run/` is a
   `nypi_vault::process_status::ProcessStatus` (`pid`, `started`, its own fields), changed in memory and written whole.
   Never take a recorded pid for alive, or signal it, by the number alone: use `process_status::Process` (decision D133).
   What NyPi writes in its home is 0600, its folders 0700.

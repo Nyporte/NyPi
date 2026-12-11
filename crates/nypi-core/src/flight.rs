@@ -189,10 +189,6 @@ impl FlightTracker {
         &self.flight
     }
 
-    pub fn meta_mut(&mut self) -> &mut FlightMeta {
-        &mut self.flight.meta
-    }
-
     /// Start over as a new flight of the same kind (a task's next run on the same runtime).
     pub fn restart(&mut self, meta: FlightMeta) {
         *self = FlightTracker::new(meta, self.keeping);

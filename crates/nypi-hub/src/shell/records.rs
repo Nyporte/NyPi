@@ -5,14 +5,17 @@
 
 use nypi_ai::{Message, StopReason};
 use nypi_core::inspector::{Alert, ApprovalRequest};
+use nypi_core::principal::Decision;
 use nypi_core::pulse::{Pulse, PulsePayload};
 use nypi_core::runtime::{RunOutcome, RuntimeEvent};
+use nypi_core::task_pool::Working;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::protocol::Sourced;
 use crate::records::{
-    AlertLevel, AlertRecord, ApprovalAsked, FromHub, HubRecord, MemoryHint, RunEvent, Settled, SourcedPrompt, Status,
-    Usage,
+    ActivationFinished, AlertLevel, AlertRecord, ApprovalAsked, FromHub, HubRecord, LaneSummary, MemoryHint, RunEvent,
+    Settled, SourcedPrompt, Status, Usage,
 };
 
 /// A prompt that is not the user's own words is about to run: where it came from, and its text.
@@ -23,6 +26,37 @@ pub(crate) fn sourced_record(sourced: &Sourced) -> HubRecord {
         text: sourced.text.clone(),
     })
     .record()
+}
+
+/// What `ActivationFinished` names itself of the journal's entry, by the names the entry is kept
+/// under: taken out of the rest, so each is said once.
+const FINISHED_OWN: [&str; 5] = ["activationId", "summary", "disposition", "stimulatedChat", "joinedTrace"];
+
+/// How an activation ended, as the record interfaces read (decision D150): what the record
+/// names is moved from the Principal's decision as it is, and the rest of the journal's entry
+/// goes along as it is kept. Nothing is read back from JSON, so the record an exchange ends on
+/// cannot fail to be made.
+pub(crate) fn activation_finished(decision: Decision, working: Vec<Working>, words: bool) -> ActivationFinished {
+    let mut more = match serde_json::to_value(&decision) {
+        Ok(Value::Object(entry)) => entry,
+        _ => Map::new(),
+    };
+    for own in FINISHED_OWN {
+        more.remove(own);
+    }
+    ActivationFinished {
+        activation_id: decision.activation_id,
+        summary: decision.summary,
+        disposition: decision.disposition,
+        words,
+        tasks_working: working
+            .into_iter()
+            .map(|task| LaneSummary { id: task.task, task: task.name, trace_id: task.trace_id })
+            .collect(),
+        stimulated_chat: decision.stimulated_chat,
+        joined_trace: decision.joined_trace,
+        more,
+    }
 }
 
 /// How a run ended, as every front end and the daemon read it.
@@ -119,5 +153,75 @@ pub async fn recv_alert(alerts: &mut Option<mpsc::UnboundedReceiver<Alert>>) -> 
     match alerts {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// An activation's end is told with every field of the journal's entry, each once, whatever
+    /// the entry holds (decision D150): the record's own fields come typed from the decision,
+    /// the rest go along under the names the journal keeps them by.
+    #[test]
+    fn an_activations_end_carries_the_journals_entry_each_field_once() {
+        let decision = Decision {
+            seq: 7,
+            activation_id: "a-1".into(),
+            at: "2026-12-01T10:00:00Z".into(),
+            priority: "P1 Event".into(),
+            trigger_kind: "task_settled".into(),
+            topic: "the build".into(),
+            summary: "Accepted t-1.".into(),
+            tasks_touched: vec!["t-1".into()],
+            goals_touched: vec!["g-1".into()],
+            stimulated_chat: true,
+            disposition: "stimulated_chat".into(),
+            tokens: 1200,
+            cost: 0.25,
+            model: "faux-1".into(),
+            duration_ms: 900,
+            input_tokens: 1000,
+            cache_read_tokens: 150,
+            cache_write_tokens: 30,
+            output_tokens: 20,
+            trace_id: Some("c-1".into()),
+            joined_trace: Some("c-0".into()),
+        };
+        let working = vec![Working { task: "t-2".into(), name: "count".into(), trace_id: Some("c-1".into()) }];
+        let finished = activation_finished(decision.clone(), working, true);
+        assert_eq!(
+            (finished.activation_id.as_str(), finished.summary.as_str(), finished.disposition.as_str()),
+            ("a-1", "Accepted t-1.", "stimulated_chat")
+        );
+        assert!(finished.stimulated_chat && finished.words);
+        assert_eq!(finished.joined_trace.as_deref(), Some("c-0"));
+        assert!(FINISHED_OWN.iter().all(|own| !finished.more.contains_key(*own)), "{:?}", finished.more);
+
+        // On the wire it is the entry as the journal keeps it, with what the record adds.
+        let record = FromHub::ActivationFinished(finished.clone()).record().in_trace(decision.trace_id.clone());
+        let line = crate::records::Outgoing::new(record).line();
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        let mut expected = serde_json::to_value(&decision).unwrap();
+        expected["type"] = json!("activation_finished");
+        expected["words"] = json!(true);
+        expected["tasksWorking"] = json!([{ "id": "t-2", "task": "count", "trace_id": "c-1" }]);
+        expected["trace_id"] = json!("c-1");
+        assert_eq!(sent, expected);
+        // A name said twice would make the line one a strict reader refuses.
+        for name in ["activationId", "summary", "disposition", "stimulatedChat", "joinedTrace", "seq", "traceId"] {
+            assert_eq!(line.matches(&format!("\"{name}\":")).count(), 1, "{name} in {line}");
+        }
+        // And it reads back as the record it was.
+        let back: HubRecord = serde_json::from_str(&line).unwrap();
+        assert!(matches!(back.body, FromHub::ActivationFinished(read) if read == finished));
+
+        // An activation that never ran (nothing but its id) is told all the same.
+        let bare =
+            activation_finished(Decision { activation_id: "a-2".into(), ..Default::default() }, Vec::new(), false);
+        assert_eq!((bare.activation_id.as_str(), bare.words, bare.tasks_working.len()), ("a-2", false, 0));
+        assert_eq!(bare.more["seq"], 0);
     }
 }

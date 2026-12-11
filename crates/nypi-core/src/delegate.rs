@@ -191,7 +191,7 @@ impl Work {
         activity: &mut Vec<String>,
     ) -> anyhow::Result<Report> {
         let specialist = &self.specialist;
-        let mut options = specialist.native_options(&self.cwd, self.parent.clone())?;
+        let mut options = specialist.native_options(&self.cwd, self.parent.clone());
         options.model = options.model.or_else(|| Some(self.model.clone()));
         options.paths = Some(self.paths.clone());
         options.stream_fn = self.stream_fn.clone();

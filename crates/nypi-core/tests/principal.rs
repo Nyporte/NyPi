@@ -427,8 +427,8 @@ fn tell_the_user() -> FauxResponse {
 fn phrasing_chat() -> FauxProvider {
     FauxProvider::answering(|ctx| {
         let said = last_said(ctx);
-        Some(if said.starts_with("[The Principal asks you") {
-            let mut lines = said.lines();
+        Some(if said.contains("[The Principal asks you") {
+            let mut lines = said.lines().skip_while(|line| !line.starts_with("[The Principal asks you"));
             let headline = lines.nth(1).unwrap_or_default().to_string();
             let fact = said.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
             FauxResponse::text(&format!("{headline} / {}", fact.unwrap_or_default()))
@@ -750,6 +750,68 @@ fn workspace_named(text: &str) -> Option<String> {
 /// D105): no activation but the one that started it, its answer scrubbed of secrets, the task
 /// let go, and a line in the decision journal. A quick instruction gets no workspace and none
 /// of the conversation.
+/// Decision D150: how a settlement ended is a typed fact beside its words, and what decides by
+/// it (a `direct` task's delivery, the hold for its siblings, the dossier) reads the fact. A
+/// story kept before then names none: its kind is the word its status begins with, read once as
+/// the line is read, so an older story decides as it did.
+#[test]
+fn a_settlements_kind_is_typed_and_an_older_story_reads_the_same() {
+    use nypi_core::principal::Settled;
+    use nypi_core::status::StatusKind;
+    let settled = |status_kind: StatusKind, status: &str| Settled {
+        task: "t-1".into(),
+        ledger_task: None,
+        round: 0,
+        workspace: None,
+        brief: Default::default(),
+        status_kind,
+        status: status.into(),
+        answer: "It works.".into(),
+        evidence: String::new(),
+        review_attempts: 0,
+    };
+    // Written now: the kind is on the line, under a name that is not the trigger's own tag.
+    let trigger = Trigger::TaskSettled(Box::new(settled(StatusKind::Done, "Done: it works")));
+    let line = serde_json::to_value(&trigger).unwrap();
+    assert_eq!((line["kind"].as_str(), line["statusKind"].as_str()), (Some("taskSettled"), Some("done")));
+    assert_eq!(serde_json::from_value::<Trigger>(line.clone()).unwrap(), trigger);
+    // The fact decides, whatever the words begin with.
+    let odd = settled(StatusKind::Blocked, "Done with the first half; the rest needs a key");
+    assert!(!odd.done());
+    let read: Settled = serde_json::from_value(serde_json::to_value(&odd).unwrap()).unwrap();
+    assert_eq!(read, odd);
+
+    // An older story: no `statusKind` on the line.
+    let older = |status: &str| {
+        let mut older = line.clone();
+        older.as_object_mut().unwrap().remove("statusKind");
+        older["status"] = json!(status);
+        older
+    };
+    for (status, kind) in [
+        ("Done: it works", StatusKind::Done),
+        ("Done", StatusKind::Done),
+        ("Blocked: which branch?", StatusKind::Blocked),
+        ("Failed: the build broke", StatusKind::Failed),
+        ("Continuing: back at nine", StatusKind::Continuing),
+        ("the build broke", StatusKind::Failed),
+    ] {
+        let Trigger::TaskSettled(read) = serde_json::from_value::<Trigger>(older(status)).unwrap() else {
+            panic!("a settlement reads as one")
+        };
+        assert_eq!((read.status_kind, read.status.as_str()), (kind, status));
+        assert_eq!(read.done(), status.starts_with("Done"), "{status}: as it was decided before");
+    }
+    // A batch kept before then reads the same way, task by task.
+    let mut batch = json!({ "kind": "taskSettledBatch", "tasks": [older("Done: a"), older("Blocked: b")] });
+    for task in batch["tasks"].as_array_mut().unwrap() {
+        task.as_object_mut().unwrap().remove("kind");
+    }
+    let batch: Trigger = serde_json::from_value(batch).unwrap();
+    let done: Vec<bool> = batch.settled_tasks().iter().map(|settled| settled.done()).collect();
+    assert_eq!(done, [true, false]);
+}
+
 #[tokio::test]
 async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

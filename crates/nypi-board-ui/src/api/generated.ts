@@ -914,8 +914,8 @@ export type TaskNode = {
   depth: number,
   /** Where it works: a folder's name, and the device when it is another. */
   place: string,
-  /** What a waiting task waits on, in a few words. */
-  waits?: string,
+  /** The schedules a waiting task counts on to bring the agent back, by id (decision D150). */
+  waits?: Array<string>,
   /** Its workspace in the vault. */
   workspace?: string,
   /** The card of the process working on it now. */

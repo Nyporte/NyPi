@@ -6,6 +6,7 @@ use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_core::config::Paths;
 use nypi_core::ledger::{LedgerEvent, TaskState, now};
+use nypi_core::prompt_book::PromptBook;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use nypi_core::schedule::ScheduleStore;
 use nypi_core::status::{StatusKind, continue_nudge};
@@ -23,6 +24,11 @@ fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider, 
         ..Default::default()
     })
     .unwrap()
+}
+
+/// What a run that promised to go on is told, as `home`'s prompts say it.
+fn nudge(home: &std::path::Path) -> String {
+    continue_nudge(&PromptBook::new(&Paths { home: home.to_path_buf() }), true)
 }
 
 fn user_texts(faux: &FauxProvider, request: usize) -> Vec<String> {
@@ -51,7 +57,7 @@ async fn a_promise_with_no_way_back_is_told_to_go_on_and_then_does() {
     assert!(outcome.answer.contains("half of the logs") && outcome.answer.contains("two errors"), "{}", outcome.answer);
     assert!(outcome.wake.is_empty());
     assert_eq!(faux.requests().len(), 2);
-    assert_eq!(user_texts(&faux, 1).last().unwrap(), &continue_nudge(true), "the agent has the schedule tool");
+    assert_eq!(user_texts(&faux, 1).last().unwrap(), &nudge(home.path()), "the agent has the schedule tool");
     let task = runtime.ledger().get(&outcome.task.unwrap()).unwrap();
     assert_eq!(task.state, TaskState::Done, "one task, ended by the work, not by the promise");
 }
@@ -132,6 +138,6 @@ async fn the_word_is_taken_as_given_when_the_rule_is_off_and_a_resume_then_holds
     let outcome = second.resume_task(&id, &tx).await.unwrap();
 
     assert_eq!(outcome.status.kind, StatusKind::Done);
-    assert_eq!(user_texts(&faux, 0).last().unwrap(), &continue_nudge(true), "the resume asks it to go on");
+    assert_eq!(user_texts(&faux, 0).last().unwrap(), &nudge(home.path()), "the resume asks it to go on");
     assert_eq!(second.ledger().get(&id).unwrap().state, TaskState::Done);
 }

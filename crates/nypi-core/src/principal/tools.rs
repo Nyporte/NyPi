@@ -136,6 +136,13 @@ impl Tool for StimulateChat {
     }
 }
 
+/// The task a `start_task` call began, as its result's `details` name it (decision D150): what
+/// the activation's story keeps of the call (`ActivationEvent::ToolResult::task`), so nobody
+/// reads the id out of the reply's words.
+pub(super) fn started_task(output: &ToolOutput) -> Option<&str> {
+    output.details.as_ref()?.get("task")?.as_str()
+}
+
 /// What `done` on `start_task` and `stimulate_chat` means (decision D113).
 const DONE_DESCRIPTION: &str = "True when this call is the last thing this activation needs: the activation ends as \
                                 soon as it succeeds, with no further reply from you. Default false.";
@@ -575,28 +582,26 @@ impl Tool for Attributing {
         if !crate::introspect::reads_only(&name, &args) {
             current.work.lock().unwrap().stores_changed = true;
         }
-        let text = nypi_ai::text_of(&output.content);
-        let goal = args["goal"].as_str().map(str::trim).filter(|goal| !goal.is_empty()).map(str::to_string);
-        match (name.as_str(), args["action"].as_str()) {
-            ("schedule", Some("add")) => {
-                // "Scheduled s-…: …": the id the store gave it.
-                let id = text.strip_prefix("Scheduled ").and_then(|rest| rest.split(':').next()).map(str::trim);
-                let activation = Some(current.id.clone()).filter(|id| !id.is_empty());
-                if let Some(id) = id
-                    && let Err(error) = self.schedules.attribute(id, goal.clone(), activation)
-                {
-                    return Ok(ToolOutput::text(format!("{text}\n(Its goal could not be recorded: {error:#})")));
-                }
-                if let Some(goal) = goal {
-                    touch_goal(&current, &goal);
+        // What the call set or changed is in its result's `details`, by id (decision D150): the
+        // tool that made the id says it there, and the reply's words are the model's to read.
+        match name.as_str() {
+            "schedule" => {
+                if let Some(schedule) = crate::tools::schedule::ScheduleTool::added(&output) {
+                    let goal = args["goal"].as_str().map(str::trim).filter(|goal| !goal.is_empty());
+                    let activation = Some(current.id.clone()).filter(|id| !id.is_empty());
+                    if let Err(error) = self.schedules.attribute(schedule, goal.map(str::to_string), activation) {
+                        let text = nypi_ai::text_of(&output.content);
+                        let said = format!("{text}\n(Its goal could not be recorded: {error:#})");
+                        return Ok(ToolOutput { content: vec![nypi_ai::ContentBlock::text(said)], ..output });
+                    }
+                    if let Some(goal) = goal {
+                        touch_goal(&current, goal);
+                    }
                 }
             }
-            ("goals", Some("list")) | ("schedule", _) => {}
-            ("goals", _) => {
-                // "Added goal g-…." for a new one, else the id it was given.
-                let added = text.strip_prefix("Added goal ").map(|rest| rest.trim_end_matches('.').trim().to_string());
-                if let Some(goal) = added.or_else(|| args["id"].as_str().map(str::to_string)) {
-                    touch_goal(&current, &goal);
+            "goals" => {
+                if let Some(goal) = crate::tools::GoalsTool::changed(&output) {
+                    touch_goal(&current, goal);
                 }
             }
             _ => {}

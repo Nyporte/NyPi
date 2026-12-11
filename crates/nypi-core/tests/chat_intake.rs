@@ -192,7 +192,7 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     });
     let chat_model = FauxProvider::answering(|ctx| {
         let said = last_said(ctx);
-        Some(if said.starts_with("[The Principal asks you") {
+        Some(if said.contains("[The Principal asks you") {
             FauxResponse::text("The importer is fixed: importing the same file twice passes now.")
         } else if said == "fix it" {
             // One call hands the request up (decision D114): the marker, no tool and no topic.
@@ -244,7 +244,7 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     assert!(note.contains("Done when: the test that imports the same file twice passes"), "{note}");
     // Chat phrased the result from what the Principal said must be conveyed.
     let phrased =
-        chat_model.requests().into_iter().find(|ctx| last_said(ctx).starts_with("[The Principal asks you")).unwrap();
+        chat_model.requests().into_iter().find(|ctx| last_said(ctx).contains("[The Principal asks you")).unwrap();
     // `[tN]` is for the Principal's review; the user opens the evidence beneath the bubble.
     let note = last_said(&phrased);
     assert!(note.contains("Rows are keyed by source id now.") && !note.contains("[t1]"), "{note}");
@@ -509,7 +509,7 @@ async fn the_user_stops_a_stimulus_being_phrased_and_messages_in_a_row_are_one_t
         let (stimuli, held) = (stimuli.clone(), held.clone());
         move |ctx| {
             let said = last_said(ctx);
-            Some(if said.starts_with("[The Principal asks you") {
+            Some(if said.contains("[The Principal asks you") {
                 match stimuli.fetch_add(1, Ordering::SeqCst) {
                     // The first is still being phrased when the user speaks.
                     0 => FauxResponse {
@@ -548,7 +548,7 @@ async fn the_user_stops_a_stimulus_being_phrased_and_messages_in_a_row_are_one_t
     let notes = again
         .messages
         .iter()
-        .filter(|m| matches!(m, Message::User(u) if text_of(&u.content).starts_with("[The Principal asks you")))
+        .filter(|m| matches!(m, Message::User(u) if text_of(&u.content).contains("[The Principal asks you")))
         .count();
     assert_eq!(notes, 1, "the stopped phrasing left nothing in the transcript");
     assert!(!format!("{:?}", again.messages).contains("never seen"));
@@ -691,13 +691,13 @@ async fn a_stimulus_streams_as_it_is_phrased_and_a_skip_shows_nothing() {
             let held = held.clone();
             move |ctx| {
                 let said = last_said(ctx);
-                Some(if said.starts_with("[The Principal asks you") && skip {
+                Some(if said.contains("[The Principal asks you") && skip {
                     FauxResponse {
                         steps: vec![FauxStep::Text("SK".into()), FauxStep::Text("IP".into())],
                         stop_reason: StopReason::Stop,
                         error: None,
                     }
-                } else if said.starts_with("[The Principal asks you") {
+                } else if said.contains("[The Principal asks you") {
                     FauxResponse {
                         steps: vec![
                             FauxStep::Text("The thing ".into()),
@@ -768,7 +768,7 @@ async fn a_stimulus_that_had_begun_to_show_is_cancelled_when_the_user_speaks() {
         let (stimuli, held) = (stimuli.clone(), held.clone());
         move |ctx| {
             let said = last_said(ctx);
-            Some(if said.starts_with("[The Principal asks you") {
+            Some(if said.contains("[The Principal asks you") {
                 match stimuli.fetch_add(1, Ordering::SeqCst) {
                     0 => FauxResponse {
                         steps: vec![FauxStep::Text("Meanwhile, ".into()), FauxStep::Hold(held.clone())],
@@ -1113,7 +1113,7 @@ async fn abort_stops_a_stimulus_being_phrased() {
         let held = held.clone();
         move |ctx| {
             let said = last_said(ctx);
-            Some(if said.starts_with("[The Principal asks you") {
+            Some(if said.contains("[The Principal asks you") {
                 FauxResponse {
                     steps: vec![FauxStep::Text("The thing is half ".into()), FauxStep::Hold(held.clone())],
                     stop_reason: StopReason::Stop,
@@ -1193,7 +1193,7 @@ async fn a_phrasing_that_fails_is_told_in_the_principals_words() {
     let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
     store.set(&nypi_vault::secrets::Handle::parse("cred://shop/key").unwrap(), "tok-4f9a-very-secret").unwrap();
     let chat_model = FauxProvider::answering(|ctx| {
-        Some(if last_said(ctx).starts_with("[The Principal asks you") {
+        Some(if last_said(ctx).contains("[The Principal asks you") {
             FauxResponse {
                 steps: vec![FauxStep::Text("The shop ".into())],
                 stop_reason: StopReason::Error,
@@ -1248,7 +1248,7 @@ async fn a_question_for_the_user_is_never_skipped() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     settings(home.path(), json!({ "sandbox": "off" }));
     let chat_model = FauxProvider::answering(|ctx| {
-        Some(match last_said(ctx).starts_with("[The Principal asks you") {
+        Some(match last_said(ctx).contains("[The Principal asks you") {
             true => FauxResponse::text("SKIP"),
             false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
         })
@@ -1270,7 +1270,7 @@ async fn a_decision_with_choices_is_never_skipped_and_its_turn_keeps_them() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     settings(home.path(), json!({ "sandbox": "off" }));
     let chat_model = FauxProvider::answering(|ctx| {
-        Some(match last_said(ctx).starts_with("[The Principal asks you") {
+        Some(match last_said(ctx).contains("[The Principal asks you") {
             true => FauxResponse::text("SKIP"),
             false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
         })
@@ -1317,7 +1317,7 @@ async fn stimuli_not_told_before_a_stop_are_told_at_the_next_start() {
         let stuck = FauxProvider::answering({
             let held = held.clone();
             move |ctx| {
-                Some(match last_said(ctx).starts_with("[The Principal asks you") {
+                Some(match last_said(ctx).contains("[The Principal asks you") {
                     true => FauxResponse {
                         steps: vec![FauxStep::Text("Half of ".into()), FauxStep::Hold(held.clone())],
                         stop_reason: StopReason::Stop,
@@ -1364,7 +1364,9 @@ async fn stimuli_not_told_before_a_stop_are_told_at_the_next_start() {
         assert_eq!(waiting_stimuli(home.path()), 2, "neither is taken for told");
 
         let phrasing = FauxProvider::answering(|ctx| {
-            let headline = last_said(ctx).lines().nth(1).unwrap_or_default().to_string();
+            let said = last_said(ctx);
+            let mut after_opening = said.lines().skip_while(|line| !line.starts_with("[The Principal asks you"));
+            let headline = after_opening.nth(1).unwrap_or_default().to_string();
             Some(FauxResponse::text(&format!("Told: {headline}")))
         });
         let (_chat, mut events) =
@@ -1527,7 +1529,7 @@ async fn a_reset_has_a_stimulus_phrased_again_in_the_new_session() {
     let chat_model = FauxProvider::answering({
         let (held, phrased, kept_at_home) = (held.clone(), phrased.clone(), home.path().to_path_buf());
         move |ctx| {
-            Some(if !last_said(ctx).starts_with("[The Principal asks you") {
+            Some(if !last_said(ctx).contains("[The Principal asks you") {
                 FauxResponse::text("On it.\n[[PRINCIPAL]]")
             } else if waiting_stimuli(&kept_at_home) != 1 {
                 FauxResponse::text("It is no longer kept on disk, and was not told.")

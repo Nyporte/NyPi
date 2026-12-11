@@ -2,9 +2,9 @@
 //! and derive one from the stop reason when the model's reply cannot supply it.
 
 use nypi_ai::{AssistantMessage, StopReason};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StatusKind {
     Done,
@@ -14,6 +14,17 @@ pub enum StatusKind {
 }
 
 impl StatusKind {
+    const ALL: [StatusKind; 4] = [StatusKind::Done, StatusKind::Blocked, StatusKind::Failed, StatusKind::Continuing];
+
+    /// The kind whose word `text` begins with, as `RunStatus` writes a status (`Done: built`).
+    /// Only for what is kept as a status's words alone: an activation story from before the
+    /// kind was written beside them (decision D150), and a task's note in the ledger, which is
+    /// a status as it is displayed (`note_text` reads the rest of it). None for a text that
+    /// begins with no status word.
+    pub fn leading(text: &str) -> Option<StatusKind> {
+        StatusKind::ALL.into_iter().find(|kind| text.starts_with(kind.label()))
+    }
+
     /// The kind as records name it.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -31,11 +42,6 @@ impl StatusKind {
             StatusKind::Failed => "Failed",
             StatusKind::Continuing => "Continuing",
         }
-    }
-
-    /// Statuses that need the user's attention.
-    pub fn needs_user(self) -> bool {
-        matches!(self, StatusKind::Blocked | StatusKind::Failed)
     }
 }
 
@@ -64,7 +70,7 @@ impl std::fmt::Display for RunStatus {
 /// state is said once (decision D148). A note that begins with no status word is all of it.
 pub fn note_text(note: &str) -> &str {
     let note = note.trim();
-    for kind in [StatusKind::Done, StatusKind::Blocked, StatusKind::Failed, StatusKind::Continuing] {
+    for kind in StatusKind::ALL {
         match note.strip_prefix(kind.label()) {
             Some("") => return "",
             Some(rest) if rest.starts_with(':') => return rest[1..].trim_start(),
@@ -74,34 +80,19 @@ pub fn note_text(note: &str) -> &str {
     note
 }
 
-/// Sent when a reply ends without a status line. One nudge per run, so a model that ignores
-/// it cannot cause a loop. Built-in default; runtime reads `status-nudge` through `PromptBook`.
-pub const STATUS_NUDGE: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/status-nudge.md"));
-
 /// Sent when a run ends `Continuing` with no schedule set to bring the agent back (decision
 /// D59): the turn is over, so "continuing" is a promise nothing will keep. The agent either does
-/// the work now, sets its own way back, or says how things really stand.
-pub fn continue_nudge(can_schedule: bool) -> String {
-    let template = crate::prompt_book::info("continue-nudge").expect("registered").builtin_text();
-    let schedule = crate::prompt_book::info("continue-nudge-schedule").expect("registered").builtin_text();
-    render_continue_nudge(template, schedule, can_schedule)
-}
-
-/// `continue_nudge`, reading `continue-nudge` and `continue-nudge-schedule` through `prompts`
-/// for hot reload.
-pub fn continue_nudge_with(prompts: &crate::prompt_book::PromptBook, can_schedule: bool) -> String {
-    let template = prompts.get("continue-nudge");
-    let schedule = prompts.get("continue-nudge-schedule");
-    render_continue_nudge(&template, &schedule, can_schedule)
-}
-
-fn render_continue_nudge(template: &str, schedule_hint: &str, can_schedule: bool) -> String {
+/// the work now, sets its own way back, or says how things really stand. `continue-nudge` and
+/// `continue-nudge-schedule` are read through `prompts`, so the user's versions apply from the
+/// next run.
+pub fn continue_nudge(prompts: &crate::prompt_book::PromptBook, can_schedule: bool) -> String {
+    let schedule_hint = prompts.get("continue-nudge-schedule");
     let way_back = if can_schedule && !schedule_hint.trim().is_empty() {
         format!("{} ", schedule_hint.trim())
     } else {
         String::new()
     };
-    crate::prompt_book::render_template(template, &[("way_back", &way_back)])
+    prompts.render("continue-nudge", &[("way_back", &way_back)])
 }
 
 /// The status of a run that kept saying `Continuing` without continuing or setting a way back.

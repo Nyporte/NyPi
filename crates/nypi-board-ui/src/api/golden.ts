@@ -1028,7 +1028,9 @@ export const golden = {
           "id": "t4",
           "place": "laptop ~/site",
           "state": "waiting",
-          "waits": "a schedule"
+          "waits": [
+            "s-3"
+          ]
         }
       ],
       "inbox": [

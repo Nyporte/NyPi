@@ -793,8 +793,7 @@ impl Module {
         );
         self.prepare(agent);
         let before = agent.messages.clone();
-        let mut note =
-            Message::user_text(stimulus_note(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus));
+        let mut note = stimulus_message(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus);
         attach_status(&mut note, self.runtime_status());
         let shown = Shown {
             gate: Some(Arc::default()),

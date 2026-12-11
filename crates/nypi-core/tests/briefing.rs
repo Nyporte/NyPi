@@ -121,6 +121,7 @@ fn a_tasks_review_is_briefed_with_its_plan_its_findings_and_the_conversation() {
         round: 0,
         workspace: Some("10-workspaces/261119-checkout".into()),
         brief: TaskBrief { goal: Some("g-a71a50".into()), topic: "Build the checkout".into(), ..Default::default() },
+        status_kind: nypi_core::status::StatusKind::Done,
         status: "Done: built".into(),
         answer: "Built it.".into(),
         evidence: String::new(),

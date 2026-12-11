@@ -32,6 +32,7 @@ import {
   stepWords,
   stuckWords,
   triggerWords,
+  waitsOn,
 } from "./words";
 
 /** Every tag of a fixture list has a word, and the word is never the tag itself. */
@@ -74,6 +75,16 @@ describe("the words for the wire's tags", () => {
     }
     for (const problem of golden.RunnerProblem) expect(RUNNER_PROBLEM[problem]("agy")).toContain("agy");
     for (const item of golden.InboxItem) if (item.kind !== "decision") expect(NEED_KIND[item.kind]).toMatch(/\S/);
+  });
+
+  it("says what a waiting task counts on, from the schedule ids the wire carries", () => {
+    // The wire sent "schedule s-1" and "all of 3" as English (decision D150 sends the ids).
+    const waiting = golden.Now.flatMap((now) => now.graph).filter((task) => task.waits?.length);
+    expect(waiting.length).toBeGreaterThan(0);
+    for (const task of waiting) expect(waitsOn(task.waits ?? [])).toBe(`等待定时任务 ${(task.waits ?? []).join("、")}`);
+    expect(waitsOn(["s-1"])).toBe("等待定时任务 s-1");
+    expect(waitsOn(["s-1", "s-2"])).toBe("等待定时任务 s-1、s-2");
+    expect(waitsOn(["s-1", "s-2"])).not.toMatch(/schedule|all of/i);
   });
 
   it("says the states that were shown raw", () => {

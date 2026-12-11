@@ -158,6 +158,10 @@ pub enum ActivationEvent {
         output: String,
         duration_ms: u64,
         is_error: bool,
+        /// The task a `start_task` call began, as the tool's own result named it (decision D150).
+        /// A story kept before then has none on the line; `read_older` fills it in as that line is read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// A further signal of the user's joined this activation.
     Joined {
@@ -225,6 +229,22 @@ impl ActivationEvent {
             output_tokens: 0,
         }
     }
+
+    /// A line of a story kept before decision D150, made what is written now. A `start_task`
+    /// result named the task it began only in its reply's words then (`Started task t-… (pulse
+    /// …).`); the id is read out of them here, once, as the line is read, so whoever shows the
+    /// call reads `task` and nothing else reads a reply for an id.
+    fn read_older(mut self) -> ActivationEvent {
+        if let ActivationEvent::ToolResult { tool, output, is_error: false, task: task @ None, .. } = &mut self
+            && tool == "start_task"
+        {
+            *task = output
+                .strip_prefix("Started task ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|id| id.trim_end_matches(['.', ',']).to_string());
+        }
+        self
+    }
 }
 
 /// The story of activation `id`, as its log holds it. A line torn by a crash, even inside a
@@ -233,7 +253,8 @@ pub fn read_activation(paths: &Paths, id: &str) -> Vec<ActivationEvent> {
     crate::jsonl::read(&paths.activation_log(id))
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter_map(|line| serde_json::from_str::<ActivationEvent>(line).ok())
+        .map(ActivationEvent::read_older)
         .collect()
 }
 
@@ -416,5 +437,60 @@ mod tests {
         };
         let line = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<ActivationEvent>(&line).unwrap(), event);
+    }
+
+    /// Decision D150: the task a `start_task` call began is on its line of the story by id.
+    /// A story kept before then named it only in the reply's words; those lines read the same
+    /// (the id filled in as the line is read), and a line written now is read by its `task`
+    /// whatever its words say.
+    #[test]
+    fn a_story_names_the_task_a_call_started_and_an_older_story_reads_the_same() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let result = |tool: &str, output: &str, is_error: bool, task: Option<&str>| {
+            let mut line = serde_json::json!({ "event": "toolResult", "at": "2026-12-10T09:00:00Z", "tool": tool,
+                "callId": "c1", "arguments": {}, "output": output, "durationMs": 5, "isError": is_error });
+            if let Some(task) = task {
+                line["task"] = serde_json::json!(task);
+            }
+            line
+        };
+        let lines = [
+            // Kept before: the words alone.
+            result("start_task", "Started task t-old (pulse p-1). You review it when it settles.", false, None),
+            result("start_task", "Started task t-dot.", false, None),
+            // Written now: the id beside the words, and the words are not read.
+            result("start_task", "Started task t-words (pulse p-2).", false, Some("t-typed")),
+            // Never a task: a call that failed, another tool's reply, words that name none.
+            result("start_task", "Started task t-failed (pulse p-3).", true, None),
+            result("task_status", "Started task t-other (pulse p-4).", false, None),
+            result("start_task", "The pool is full.", false, None),
+        ];
+        crate::jsonl::append_all(&paths.activation_log("a-1"), &lines).unwrap();
+        let began: Vec<Option<String>> = read_activation(&paths, "a-1")
+            .into_iter()
+            .map(|event| match event {
+                ActivationEvent::ToolResult { task, .. } => task,
+                other => panic!("a tool result reads as one: {other:?}"),
+            })
+            .collect();
+        assert_eq!(began, [Some("t-old".to_string()), Some("t-dot".into()), Some("t-typed".into()), None, None, None]);
+
+        // What is written now carries the id, and a result that began no task carries no field.
+        let written = |task: Option<&str>| {
+            serde_json::to_value(ActivationEvent::ToolResult {
+                at: "t".into(),
+                tool: "start_task".into(),
+                call_id: "c1".into(),
+                arguments: Value::Null,
+                output: "Started task t-9 (pulse p-9).".into(),
+                duration_ms: 1,
+                is_error: false,
+                task: task.map(str::to_string),
+            })
+            .unwrap()
+        };
+        assert_eq!(written(Some("t-9"))["task"], "t-9");
+        assert!(written(None).get("task").is_none());
     }
 }

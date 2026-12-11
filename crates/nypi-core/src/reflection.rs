@@ -5,7 +5,7 @@
 //! `~/.nypi/reflections/` for the user to review. Most tasks teach nothing new, and the prompt
 //! says so: an empty reflection is the common, correct result.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::bail;
 use nypi_ai::{Message, Model, StreamFn, text_of};
@@ -281,38 +281,35 @@ pub async fn apply(
     let date = chrono::Local::now().format("%Y-%m-%d");
     if !reflection.lessons.is_empty() {
         let path = paths.self_prompt(agent_name);
-        let lock = crate::tools::file_lock(&path);
-        let _guard = lock.lock().await;
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut addition = String::new();
-        if !current.contains("## Lessons") {
-            addition.push_str(if current.trim().is_empty() { "## Lessons\n" } else { "\n## Lessons\n" });
-        }
-        for lesson in &reflection.lessons {
-            addition.push_str(&format!("- {} ({date}, task {task})\n", lesson.trim()));
-        }
-        let separator = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        let updated = format!("{current}{separator}{addition}");
-        if updated.len() > MAX_SELF_PROMPT_BYTES {
-            applied.skipped = Some("lessons not saved: the self-prompt is full; condense it with self_prompt".into());
-        } else {
-            save_version(&path, &current, &format!("reflection on task {task}"))?;
-            nypi_vault::atomic::write_private(&path, updated.as_bytes())?;
+        let lessons: Vec<String> =
+            reflection.lessons.iter().map(|lesson| format!("- {} ({date}, task {task})\n", lesson.trim())).collect();
+        let reason = format!("reflection on task {task}");
+        // Read and written back as the `self_prompt` tool does it (decision D150): one step under
+        // the file's write lock, off the async threads, so a change the agent makes meanwhile is
+        // seen and never written over.
+        let (kept, ()) = tokio::task::spawn_blocking(move || {
+            nypi_vault::atomic::replace_with_history(&path, &path.with_file_name("history"), &reason, |current| {
+                let mut addition = String::new();
+                if !current.contains("## Lessons") {
+                    addition.push_str(if current.trim().is_empty() { "## Lessons\n" } else { "\n## Lessons\n" });
+                }
+                addition.extend(lessons);
+                let separator = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+                let updated = format!("{current}{separator}{addition}");
+                // Full: left as it is, and the look back says so.
+                std::io::Result::Ok(((updated.len() <= MAX_SELF_PROMPT_BYTES).then_some(updated), ()))
+            })
+        })
+        .await??;
+        if kept.is_some() {
             applied.lessons_saved = reflection.lessons.len();
+        } else {
+            applied.skipped = Some("lessons not saved: the self-prompt is full; condense it with self_prompt".into());
         }
     }
     applied.proposals = reflection.skill_proposals.len();
     applied.journal = Some(write_journal(paths, agent_name, task, &goal, reflection, &applied).await?);
     Ok(applied)
-}
-
-fn save_version(path: &Path, previous: &str, reason: &str) -> anyhow::Result<()> {
-    let dir = path.with_file_name("history");
-    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-    let file = dir.join(format!("{}-{suffix}.md", chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
-    let text = format!("<!-- replaced at {} | reason: {reason} -->\n{previous}", chrono::Utc::now().to_rfc3339());
-    nypi_vault::atomic::write_private(&file, text.as_bytes())?;
-    Ok(())
 }
 
 /// The look back's page in the journal. A task keeps its id across its rounds, so a later look

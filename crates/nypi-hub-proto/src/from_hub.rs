@@ -365,9 +365,47 @@ pub enum Disposition {
     Activation,
 }
 
+/// A prompt's response data: how it was taken, and what goes with that (decision D150). Whoever
+/// answers a prompt makes one, so the names `Response::disposition` and `Response::output` look
+/// for are written here and nowhere else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub disposition: Disposition,
+    /// A handled prompt's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// The activation a prompt handed to the Principal began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<String>,
+}
+
+impl From<Disposition> for Taken {
+    fn from(disposition: Disposition) -> Taken {
+        Taken { disposition, output: None, activation: None }
+    }
+}
+
+impl Taken {
+    /// Answered at once, with `output`.
+    pub fn handled(output: impl Into<String>) -> Taken {
+        Taken { output: Some(output.into()), ..Disposition::Handled.into() }
+    }
+
+    /// Handed to the Principal as `activation`.
+    pub fn activation(activation: impl Into<String>) -> Taken {
+        Taken { activation: Some(activation.into()), ..Disposition::Activation.into() }
+    }
+}
+
 impl Response {
     pub fn ok(id: Option<Value>, command: &str, data: Option<Value>) -> Response {
         Response { id, command: command.to_string(), success: true, data, error: None }
+    }
+
+    /// A prompt's response that says how it was taken.
+    pub fn taken(id: Option<Value>, command: &str, how: Taken) -> Response {
+        // Two words and a tag: it always has a JSON form.
+        Response::ok(id, command, serde_json::to_value(how).ok())
     }
 
     pub fn failed(id: Option<Value>, command: &str, error: impl Into<String>) -> Response {

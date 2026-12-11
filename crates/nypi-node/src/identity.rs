@@ -152,11 +152,6 @@ impl Identity {
         self.key.public_key().as_ref().to_vec()
     }
 
-    /// The SubjectPublicKeyInfo whose SHA-256 is the fingerprint.
-    pub fn public_key_info(&self) -> Vec<u8> {
-        spki(self.key.public_key().as_ref())
-    }
-
     /// Sign `message` with this key (Ed25519).
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.key.sign(message).as_ref().to_vec()

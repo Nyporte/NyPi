@@ -366,7 +366,7 @@ impl Runtime {
             nudges += 1;
             self.inspector.record("harness", json!({ "continueNudge": nudges, "promise": &promise.text }));
             let prompts = crate::prompt_book::PromptBook::new(&self.paths);
-            let nudge = Message::user_text(status::continue_nudge_with(&prompts, self.can_schedule()));
+            let nudge = Message::user_text(status::continue_nudge(&prompts, self.can_schedule()));
             let continued = self.run_agent(Some(nudge), scope, sink).await;
             let reply = last_assistant(&continued).cloned();
             new_messages.extend(continued);

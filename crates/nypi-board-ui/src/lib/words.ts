@@ -226,6 +226,11 @@ const WEEK: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 const COMMAND_WHEN: Record<CommandWhen, string> = { succeeds: "检查通过时", changes: "输出变化时" };
 
+/** What a waiting task counts on to bring Lucia back: the schedules it named, by id. */
+export function waitsOn(schedules: readonly string[]): string {
+  return `等待${SCHEDULE} ${schedules.join("、")}`;
+}
+
 /** What a schedule does when it fires: tells the user, or asks Lucia. */
 export const SCHEDULE_ACTION: Record<ScheduleAction, string> = { notify: "提醒你", prompt: "交给 Lucia" };
 

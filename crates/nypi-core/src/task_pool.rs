@@ -186,29 +186,17 @@ impl TaskBrief {
         if self.instruction.trim().is_empty() { self.topic.trim() } else { self.instruction.trim() }
     }
 
-    /// The task as the working agent is given it.
-    pub fn for_worker(&self, workspace: Option<&str>) -> String {
-        let conv = crate::prompt_book::info("worker-brief-conversation").expect("registered").builtin_text();
-        let ws = crate::prompt_book::info("worker-brief-workspace").expect("registered").builtin_text();
-        self.render_for_worker(workspace, conv, ws)
-    }
-
-    /// `for_worker`, reading `worker-brief-conversation` and `worker-brief-workspace` through
-    /// `prompts` for hot reload.
-    pub fn for_worker_with(&self, workspace: Option<&str>, prompts: &crate::prompt_book::PromptBook) -> String {
-        let conv = prompts.get("worker-brief-conversation");
-        let ws = prompts.get("worker-brief-workspace");
-        self.render_for_worker(workspace, &conv, &ws)
-    }
-
-    fn render_for_worker(&self, workspace: Option<&str>, conv_template: &str, ws_template: &str) -> String {
+    /// The task as the working agent is given it. `worker-brief-conversation` and
+    /// `worker-brief-workspace` are read through `prompts`, so the user's versions apply from the
+    /// next task.
+    pub fn for_worker(&self, workspace: Option<&str>, prompts: &crate::prompt_book::PromptBook) -> String {
         let mut text = match (self.topic.trim(), self.instruction.trim()) {
             (topic, "") => format!("Topic: {topic}"),
             ("", instruction) => instruction.to_string(),
             (topic, instruction) => format!("Topic: {topic}\n\n{instruction}"),
         };
         if let Some(conversation) = self.conversation.as_deref().filter(|c| !c.trim().is_empty()) {
-            let block = crate::prompt_book::render_template(conv_template, &[("conversation", conversation.trim())]);
+            let block = prompts.render("worker-brief-conversation", &[("conversation", conversation.trim())]);
             text.push_str(&format!("\n\n{block}"));
         }
         if !self.done_when.trim().is_empty() {
@@ -218,7 +206,7 @@ impl TaskBrief {
             text.push_str(&format!("\nStop before: {bounds}"));
         }
         if let Some(workspace) = workspace {
-            let block = crate::prompt_book::render_template(ws_template, &[("workspace", workspace)]);
+            let block = prompts.render("worker-brief-workspace", &[("workspace", workspace)]);
             text.push_str(&format!("\n\n{block}"));
         }
         text
@@ -539,7 +527,7 @@ impl TaskPool {
         let workspace = if worth { self.provision(&brief, &task) } else { None };
         let text = match &runner {
             WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
-            _ => brief.for_worker_with(workspace.as_deref(), &prompts),
+            _ => brief.for_worker(workspace.as_deref(), &prompts),
         };
         let request = self.request(&brief, task.clone(), workspace.clone(), 0);
         // The task is known before its run can settle (decision D131): its settlement takes the
@@ -580,10 +568,7 @@ impl TaskPool {
     /// The native specialist named `name` (principle B2), as the conversation's folder knows it.
     fn specialist(&self, name: &str) -> Result<crate::specialist::Specialist, String> {
         let paths = self.0.own.paths();
-        let specialist =
-            crate::specialist::find(&paths, &self.0.own.cwd(), name).map_err(|error| format!("{error:#}"))?;
-        specialist.native().map_err(|error| format!("{error:#}"))?;
-        Ok(specialist)
+        crate::specialist::find(&paths, &self.0.own.cwd(), name).map_err(|error| format!("{error:#}"))
     }
 
     /// What carries a task out (decision D109): NyPi's own worker for another device, else the
@@ -654,7 +639,7 @@ impl TaskPool {
         fabric_note: Option<&str>,
         prompts: &crate::prompt_book::PromptBook,
     ) -> String {
-        let text = brief.for_worker_with(None, prompts);
+        let text = brief.for_worker(None, prompts);
         let workspace_note = workspace
             .map(|w| {
                 format!(
@@ -720,7 +705,7 @@ impl TaskPool {
         let own = self.0.own.beside(&format!("task:{task}"));
         let (options, owner) = match specialist {
             Some(specialist) => {
-                let options = specialist.native_options(&own.cwd, None).map_err(|error| format!("{error:#}"))?;
+                let options = specialist.native_options(&own.cwd, None);
                 let options = crate::runtime::RuntimeOptions {
                     paths: own.paths.clone(),
                     pulses: own.pulses.clone(),
@@ -885,6 +870,12 @@ impl TaskPool {
             lines.insert(0, format!("{}{on}", self.0.own.describe()));
         }
         if lines.is_empty() { "Idle.".into() } else { lines.join("\n\n") }
+    }
+
+    /// What the pool's task `task` is doing now; None when the pool holds no such task, so
+    /// nobody has to read `describe`'s words to learn that (decision D150).
+    pub fn doing(&self, task: &str) -> Option<String> {
+        self.0.runs.lock().unwrap().get(&TaskId(task.to_string())).map(|run| describe(task, run))
     }
 
     pub fn views(&self) -> Vec<TaskView> {
@@ -1247,6 +1238,11 @@ mod tests {
         pool.settled(&started.task, &outcome).unwrap();
         let settled = pool.describe(Some(&started.task.0));
         assert!(settled.contains("(on faux/faux-1, thinking ") && settled.contains("Settled ("), "{settled}");
+        // Whether the pool holds a task is an answer of its own (decision D150): nobody reads
+        // the sentence `describe` has for a task it does not hold.
+        assert!(pool.doing(&started.task.0).is_some_and(|doing| doing.contains("Settled (")));
+        assert_eq!(pool.doing("t-00000000"), None);
+        assert!(pool.describe(Some("t-00000000")).starts_with("No task t-00000000 here."));
     }
 
     /// A send-back whose round cannot start leaves the task as it was: settled, with its report

@@ -122,7 +122,8 @@ impl TurnRecord {
                         name: tool_name.clone(),
                         arguments: started.remove(call_id).unwrap_or(Value::Null),
                         duration_ms: duration_ms.unwrap_or(0),
-                        timed_out: text.contains("Read timed out"),
+                        // A fact of the result (decision D150), never looked for in its words.
+                        timed_out: output.ran_over(),
                         output_excerpt: clip(&text, LOGGED_OUTPUT_CHARS),
                         is_error: output.is_error,
                     });
@@ -172,6 +173,29 @@ pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secret
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision D150: that a read ran over its time is a fact of its result, kept with the
+    /// step; the words the model was told are never looked through for it.
+    #[test]
+    fn a_step_that_ran_over_is_told_by_its_result_not_its_words() {
+        use nypi_agent::ToolOutput;
+        let end = |call: &str, output: ToolOutput| AgentEvent::ToolExecutionEnd {
+            call_id: call.into(),
+            tool_name: "read".into(),
+            output,
+            duration_ms: Some(1500),
+        };
+        let seen = [
+            end("c1", ToolOutput::timed_out("Stopped: the read took too long.")),
+            end("c2", ToolOutput::error("No such file: notes/Read timed out.md")),
+            end("c3", ToolOutput::text("The log says: Read timed out (>1.5s)")),
+        ];
+        let mut record = TurnRecord::default();
+        record.take_steps(&[], &seen);
+        let steps: Vec<(bool, bool)> = record.tool_calls.iter().map(|step| (step.timed_out, step.is_error)).collect();
+        assert_eq!(steps, [(true, true), (false, true), (false, false)]);
+        assert_eq!(record.tool_calls[0].output_excerpt, "Stopped: the read took too long.");
+    }
 
     /// A secret that JSON text escapes (a newline, a quote, a backslash, a tab) is still taken
     /// out of a turn, and the line still reads.

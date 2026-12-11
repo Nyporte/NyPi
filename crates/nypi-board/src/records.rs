@@ -185,11 +185,8 @@ pub fn graph(
             Some(remote) => format!("{} on {}", folder(std::path::Path::new(&remote.folder)), remote.device),
             None => folder(&task.cwd),
         },
-        waits: task.waits.as_ref().map(|waits| match waits {
-            nypi_core::ledger::WaitPredicate::AllOf { tokens } => format!("all of {}", tokens.len()),
-            nypi_core::ledger::WaitPredicate::Schedule { id } => format!("schedule {id}"),
-            nypi_core::ledger::WaitPredicate::Approval { .. } => "an approval".to_string(),
-        }),
+        // Only a waiting task names any: a later state clears them (`ledger::apply`).
+        waits: task.wake.clone(),
         workspace: task.workspace.clone(),
         process: running(&task.id.0),
         goal_id: task.goal_id.clone(),
@@ -650,12 +647,7 @@ mod tests {
         let at = |minutes: i64| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
         let mut parent = task("t-parent", TaskState::Waiting, None, "s1");
         parent.heartbeat_at = at(5);
-        parent.waits = Some(nypi_core::ledger::WaitPredicate::AllOf {
-            tokens: vec![
-                nypi_core::ledger::WaitToken::Delegation("d-1".into()),
-                nypi_core::ledger::WaitToken::Delegation("d-2".into()),
-            ],
-        });
+        parent.wake = vec!["s-1".into(), "s-2".into()];
         parent.workspace = Some("10-workspaces/261119-deploy".into());
         let mut child = task("t-child", TaskState::Running, Some("t-parent"), "s2");
         child.heartbeat_at = at(1);
@@ -673,7 +665,8 @@ mod tests {
         // Newest first, a task under the one it works for; what ended long ago is gone, and a
         // task whose parent is gone stands on its own.
         assert_eq!(shape, [("t-orphan", 0), ("t-parent", 0), ("t-child", 1), ("t-done", 0)]);
-        assert_eq!(tree[1].waits.as_deref(), Some("all of 2"));
+        assert_eq!(tree[1].waits, ["s-1", "s-2"], "the schedules it waits on, by id");
+        assert!(tree[0].waits.is_empty() && tree[2].waits.is_empty(), "only a waiting task names any");
         assert_eq!(tree[1].workspace.as_deref(), Some("10-workspaces/261119-deploy"));
         assert_eq!((tree[2].place.as_str(), tree[2].process.as_deref()), ("app on mini", Some("p2")));
 

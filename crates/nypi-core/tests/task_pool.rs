@@ -74,7 +74,7 @@ fn first_said(ctx: &Context) -> String {
 fn relaying_chat() -> FauxProvider {
     FauxProvider::answering(|ctx| {
         let said = last_said(ctx);
-        Some(if said.starts_with("[The Principal asks you") {
+        Some(if said.contains("[The Principal asks you") {
             let fact = said.split("What they must hear:\n- ").nth(1).and_then(|rest| rest.lines().next());
             FauxResponse::text(fact.unwrap_or("Something happened."))
         } else {
@@ -147,12 +147,36 @@ async fn a_task_with_a_brief_gets_a_workspace_that_stays_in_view() {
     let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model)).unwrap();
     chat.say("The importer duplicates rows when it runs twice. Fix it.");
     // The Principal's task runs in a runtime of its own beside the conversation's (D104).
-    let outcome = loop {
-        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(_), outcome, .. }) = next(&mut events).await {
-            break outcome.unwrap();
+    let (task, outcome) = loop {
+        if let ModuleEvent::Worker(WorkerEvent::Settled { task: Some(task), outcome, .. }) = next(&mut events).await {
+            break (task, outcome.unwrap());
         }
     };
     assert_eq!(outcome.status.kind, StatusKind::Done);
+
+    // The activation's story names the task its `start_task` call began, by the id the tool
+    // gave in its result (decision D150): nobody reads it out of the reply's words.
+    let paths = Paths { home: home.path().to_path_buf() };
+    let started = Instant::now();
+    let began = loop {
+        let named = nypi_core::principal::activation_lines(&paths).iter().find_map(|line| {
+            nypi_core::principal::read_activation(&paths, &line.id).into_iter().find_map(|event| match event {
+                nypi_core::principal::ActivationEvent::ToolResult { tool, task, output, .. }
+                    if tool == "start_task" =>
+                {
+                    Some((task, output))
+                }
+                _ => None,
+            })
+        });
+        match named {
+            Some(named) => break named,
+            None if started.elapsed() > Duration::from_secs(10) => panic!("the story holds no start_task result"),
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    assert_eq!(began.0.as_deref(), Some(task.0.as_str()), "{began:?}");
+    assert!(began.1.starts_with(&format!("Started task {task}")), "the words still say it to the model: {began:?}");
 
     // The workspace is in the vault, with the brief as the principal wrote it.
     let workspaces = home.path().join("vault/10-workspaces");

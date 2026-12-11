@@ -141,7 +141,9 @@
           "state": "waiting",
           "depth": 1,
           "place": "laptop ~/site",
-          "waits": "a schedule"
+          "waits": [
+            "s-3"
+          ]
         }
       ],
       "devices": [

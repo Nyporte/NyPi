@@ -24,6 +24,12 @@ pub struct ScheduleTool {
 }
 
 impl ScheduleTool {
+    /// The schedule an `add` set, as its result's `details` name it (decision D150): what
+    /// whoever needs the id reads, never the reply's words.
+    pub fn added(output: &ToolOutput) -> Option<&str> {
+        output.details.as_ref()?.get("schedule")?.as_str()
+    }
+
     /// Where a schedule set by a run at `focus` belongs: the focus, else the tool's own place.
     fn at(&self, focus: Option<&crate::place::Focus>) -> (PathBuf, Option<crate::place::DeviceFolder>) {
         let focus = self.place.as_ref().and_then(|place| place.focus_of(focus.cloned()));
@@ -102,7 +108,8 @@ impl Tool for ScheduleTool {
                 let note = cost_note(&trigger, &action, repeat).map(|n| format!("\n{n}")).unwrap_or_default();
                 let (cwd, remote) = self.at(ctx.focus.as_ref());
                 match self.store.add_at(trigger.clone(), action, &self.agent, &cwd, remote.as_ref(), repeat) {
-                    Ok(id) => ToolOutput::text(format!("Scheduled {id}: {}.{note}", trigger.describe())),
+                    Ok(id) => ToolOutput::text(format!("Scheduled {id}: {}.{note}", trigger.describe()))
+                        .with_details(json!({ "schedule": id })),
                     Err(error) => ToolOutput::error(format!("Not scheduled: {error:#}")),
                 }
             }

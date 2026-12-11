@@ -1,14 +1,15 @@
 //! The audit log's writer (principle A1, docs/architecture.md §3.5): every record appended to
 //! `audit/<date>.jsonl` with the session, a sequence number, and the pulse that caused it, each
-//! line written whole in one call. Inspectors of one process that write the same folder (the
-//! conversation's, a task's beside it) share one lock while any of them lives, so their lines
-//! never mix (decision D104); the lock goes with the last of them (decision D124). Every
-//! payload goes through the home's secret scrubber before it is written, whoever recorded it.
-//! A run's own records also name its task, round, and trace as they are written (decision D135),
-//! so a reader never works out from times and sessions which task a record was of.
+//! line written whole in one call, through the vault's append for a log that is not synced line
+//! by line (`nypi_vault::jsonl::append_unsynced`, decision D150). So it is written as every log
+//! is: under the day's file's one write lock, which the Inspectors of one process that write the
+//! same folder (the conversation's, a task's beside it) share however each spells it, so their
+//! lines never mix (decision D104); the user's alone; and on a fresh line after one a crash
+//! tore. Every payload goes through the home's secret scrubber before it is written, whoever
+//! recorded it. A run's own records also name its task, round, and trace as they are written
+//! (decision D135), so a reader never works out from times and sessions which task a record
+//! was of.
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +22,6 @@ use tokio::sync::mpsc;
 use super::alerts::{Alert, AlertLevel};
 use crate::ledger::TaskId;
 use crate::pulse::{Delivery, Pulse, PulseId, PulsePayload};
-use crate::shared::SharedByKey;
-
-/// The lock of each audit folder written in this process, while an Inspector writes it.
-static LOCKS: SharedByKey<PathBuf, Mutex<()>> = SharedByKey::new();
 
 /// What a run works on, as its records name it (decision D135).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,8 +70,6 @@ pub(super) struct AuditWriter {
     session_id: Mutex<String>,
     moment: Mutex<Moment>,
     seq: AtomicU64,
-    /// Shared by every writer of the process on the same folder.
-    file_lock: Arc<Mutex<()>>,
     /// Where a failed write is told: losing the audit trail is itself worth an alert.
     failures: mpsc::UnboundedSender<Alert>,
     scrubber: Arc<LiveScrubber>,
@@ -87,14 +82,11 @@ impl AuditWriter {
         failures: mpsc::UnboundedSender<Alert>,
         scrubber: Arc<LiveScrubber>,
     ) -> AuditWriter {
-        // By the folder's real path: two spellings of one folder take one lock.
-        let file_lock = LOCKS.get_or_insert_with(nypi_vault::home::real_path(&dir), Mutex::default);
         AuditWriter {
             dir,
             session_id: Mutex::new(session_id.to_string()),
             moment: Mutex::default(),
             seq: AtomicU64::new(0),
-            file_lock,
             failures,
             scrubber,
         }
@@ -159,25 +151,14 @@ impl AuditWriter {
                 record["traceId"] = json!(trace_id);
             }
         }
-        // One write of the whole line: with the file opened to append, another process's line
-        // lands before or after it, never inside.
-        let mut line = serde_json::to_vec(&record).unwrap_or_default();
-        line.push(b'\n');
-        let _guard = self.file_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Not synced: a line for every message and call of every run, each sync a few
+        // milliseconds. The line is one write to a file opened to append, so another process's
+        // line lands before or after it, never inside.
         let file = self.dir.join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
-        let written = std::fs::create_dir_all(&self.dir)
-            .and_then(|_| OpenOptions::new().create(true).append(true).open(&file))
-            .and_then(|mut f| f.write_all(&line));
-        if let Err(error) = written {
+        if let Err(error) = nypi_vault::jsonl::append_unsynced(&file, &record) {
             let _ = self.failures.send(Alert::new(AlertLevel::Error, format!("Audit log write failed: {error}")));
         }
     }
-}
-
-/// Whether an Inspector of this process writes the audit folder `dir` now.
-#[cfg(test)]
-pub(super) fn locked(dir: &std::path::Path) -> bool {
-    LOCKS.holds(&nypi_vault::home::real_path(dir))
 }
 
 /// An agent event as the audit log keeps it, or None when another record holds it whole
@@ -307,30 +288,55 @@ mod tests {
         assert_eq!((raw_cause(first), raw_source(first), raw_ts(first)), (Some("p-1"), Some("agent"), Some(ts)));
     }
 
-    /// Writers of one folder share its lock while any of them lives; the last one to go takes
-    /// it away, so temporary homes leave nothing behind (decision D124).
+    /// Decisions D104, D150: the Inspectors of one process that write one audit folder, however
+    /// each spells it, never mix their lines: every line is whole, each writer's are in its own
+    /// order, and none is lost. The log is the user's alone, and a line a crash tore is closed
+    /// before the next record.
     #[test]
-    fn a_folders_lock_is_shared_while_written_and_reclaimed_after() {
-        let homes: Vec<tempfile::TempDir> = (0..20).map(|_| tempfile::tempdir().unwrap()).collect();
-        for home in &homes {
-            let (a, b) = (writer(home.path(), "a"), writer(home.path(), "b"));
-            assert!(Arc::ptr_eq(&a.file_lock, &b.file_lock), "one lock per folder");
-            std::fs::create_dir_all(home.path().join("sub")).unwrap();
-            let spelled = writer(&home.path().join("sub").join(".."), "c");
-            assert!(Arc::ptr_eq(&a.file_lock, &spelled.file_lock), "one lock however the folder is spelled");
-            drop(spelled);
-            assert!(locked(home.path()));
-            drop(a);
-            assert!(locked(home.path()), "still written by the other");
-            drop(b);
-            assert!(!locked(home.path()), "nobody writes it any more");
+    fn writers_of_one_folder_never_mix_their_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("audit");
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        // A payload long enough that a line is several pages: a write that could be cut would be.
+        let long = "审计".repeat(4000);
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let dir = if n % 2 == 0 { dir.clone() } else { home.path().join("sub/../audit") };
+                let long = long.clone();
+                std::thread::spawn(move || {
+                    let audit = writer(&dir, &format!("s-{n}"));
+                    for _ in 0..50 {
+                        audit.record("harness", json!({ "text": long }));
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|writer| writer.join().unwrap());
+        let kept = lines(&dir);
+        assert_eq!(kept.len(), 8 * 50, "every line reads, and none is lost");
+        for n in 0..8 {
+            let session = format!("s-{n}");
+            let seqs: Vec<u64> = kept
+                .iter()
+                .filter(|line| line["session"] == session.as_str())
+                .map(|line| line["seq"].as_u64().unwrap())
+                .collect();
+            assert_eq!(seqs, (0..50).collect::<Vec<u64>>(), "{session}'s records, in its order");
         }
-        // Later writers sweep what the earlier ones left: none of these folders is in the table.
-        let last = tempfile::tempdir().unwrap();
-        let _held = writer(last.path(), "c");
-        for home in &homes {
-            assert!(!locked(home.path()));
-        }
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700), "the log and its folder are the user's alone");
+
+        // A crash left half a line: the next record starts a line of its own.
+        let mut torn = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut torn, b"{\"payload\":{\"text\":\"\xe5\xae").unwrap();
+        drop(torn);
+        writer(&dir, "s-after").record("harness", json!({ "after": true }));
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!((last["session"].as_str(), &last["payload"]["after"]), (Some("s-after"), &json!(true)));
+        assert_eq!(text.lines().filter(|line| serde_json::from_str::<Value>(line).is_err()).count(), 1);
     }
 
     #[test]

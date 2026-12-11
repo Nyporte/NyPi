@@ -1,7 +1,9 @@
 //! Append-only JSONL logs (ledger, schedules, memory, portrait, outbox, chat's turns, the
 //! Principal's activations and decisions, the review passes, assets): one event per line, synced
 //! before returning, and a fresh line when a crash left the last one partial, so one torn write
-//! never swallows the next event.
+//! never swallows the next event. The audit log, written many times a second and read to explain
+//! what happened, never to take work up again, is appended the same way without the sync
+//! (`append_unsynced`, decision D150).
 //!
 //! Writes to one log are serialized within the process by a lock per file (`write_lock`), held
 //! by whoever appends, whatever store instance they came through (decision D126): a store is made
@@ -14,7 +16,7 @@
 //! what was appended to the file since the last one. It follows the file, not this process's
 //! own writes, so it stays right when another process appends too (a terminal with a session of
 //! its own, `nypi rate`), and it starts over when the file is not the one it was reading
-//! (`Position`, which the read model's caches and the audit tail use too). How a line folds is the
+//! (`Position`, which the read model's caches use too). How a line folds is the
 //! state type's own (`LogFold`), so two handles on one log can never fold it two ways.
 //!
 //! A fold outlives the handles on it, since stores are made anew where they are used and the
@@ -106,11 +108,22 @@ pub fn append(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()>
 pub fn append_all<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::Result<()> {
     let lock = write_lock(path);
     let _held = hold(&lock);
-    append_unlocked(path, events)
+    append_unlocked(path, events, true)
 }
 
-/// `append_all` for a caller that holds the file's write lock.
-fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::Result<()> {
+/// One event appended and left to the kernel to write out (decision D150): for the audit log,
+/// where a sync for every line would cost more than the line is worth. All else is `append`'s:
+/// the file's write lock, a log that is the user's alone, the whole line in one write, and a
+/// fresh line after a torn one. A process that dies loses nothing of it; a power cut may lose
+/// the last lines, so nothing that work is taken up from is written this way.
+pub fn append_unsynced(path: &Path, event: &impl serde::Serialize) -> std::io::Result<()> {
+    let lock = write_lock(path);
+    let _held = hold(&lock);
+    append_unlocked(path, std::slice::from_ref(event), false)
+}
+
+/// `append_all` for a caller that holds the file's write lock; `synced` waits for the disk.
+fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T], synced: bool) -> std::io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -134,7 +147,10 @@ fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T]) -> std::io::R
         }
     }
     file.write_all(&line)?;
-    file.sync_data()
+    if synced {
+        file.sync_data()?;
+    }
+    Ok(())
 }
 
 /// The whole log as text, or None when it does not exist. A write torn inside a multibyte
@@ -169,12 +185,6 @@ pub struct Appended {
 }
 
 impl Position {
-    /// At `offset` of a file met before, by name alone (an audit mark): its inode is taken at
-    /// the first look, and only its length can show it replaced until then.
-    pub fn at(offset: u64) -> Position {
-        Position { offset, inode: 0, tail: Vec::new() }
-    }
-
     /// Bytes taken in.
     pub fn offset(&self) -> u64 {
         self.offset
@@ -186,7 +196,7 @@ impl Position {
         if self.offset == 0 {
             return true;
         }
-        if (self.inode != 0 && inode != self.inode) || length < self.offset {
+        if inode != self.inode || length < self.offset {
             return false;
         }
         let mut seen = vec![0u8; self.tail.len()];
@@ -354,7 +364,7 @@ impl<S: LogFold> Folded<S> {
         let lock = write_lock(&self.path);
         let _held = hold(&lock);
         let (events, out) = self.read(decide);
-        append_unlocked(&self.path, &events)?;
+        append_unlocked(&self.path, &events, true)?;
         Ok(out)
     }
 }
@@ -511,17 +521,17 @@ mod tests {
         assert_eq!(numbers, (0..200).collect::<Vec<_>>(), "no two writers decided from the same state");
     }
 
-    /// A position started from a mark knows the file by its length until its first look, then by
-    /// its inode and tail as well.
+    /// A position knows its file by its inode and by the last bytes it took in, so what was
+    /// appended is told from a file put in its place, even a longer one.
     #[test]
     fn a_position_tells_an_append_from_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         write(&path, b"a\nb\n");
-        let mut position = Position::at(2);
-        let appended = position.advance(&path).unwrap();
-        assert!(!appended.restarted);
-        assert_eq!(appended.lines, b"b\n");
+        let mut position = Position::default();
+        let first = position.advance(&path).unwrap();
+        assert!(!first.restarted);
+        assert_eq!((first.lines.as_slice(), position.offset()), (&b"a\nb\n"[..], 4));
         write(&path, b"c\nd");
         assert_eq!(position.advance(&path).unwrap().lines, b"c\n", "a line being written waits");
         std::fs::write(&path, b"x\ny\nz\nw\n").unwrap();
@@ -556,5 +566,54 @@ mod tests {
         append(&path, &"one").unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+    }
+
+    /// Decision D150: a line appended without the sync is a line like any other. The log and
+    /// its folder are the user's alone, a line torn by a crash is closed before the next, and
+    /// writers of one file, synced or not, through whatever spelling of its path, never mix
+    /// their lines.
+    #[test]
+    fn an_unsynced_append_keeps_every_rule_but_the_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit/2026-12-10.jsonl");
+        append_unsynced(&path, &serde_json::json!({ "n": 0 })).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+
+        // A crash mid-line, inside a multibyte character.
+        write(&path, b"{\"n\":\"\xe6\x8a");
+        append_unsynced(&path, &serde_json::json!({ "n": 1 })).unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        let whole: Vec<serde_json::Value> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        assert_eq!(whole, [serde_json::json!({ "n": 0 }), serde_json::json!({ "n": 1 })], "{text}");
+        assert_eq!(text.lines().count(), 3, "the torn line stands alone: {text}");
+
+        // Eight writers at once, half of them synced, half spelling the folder another way.
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let spelled = dir.path().join("sub/../audit/2026-12-10.jsonl");
+        let long = "长".repeat(3000);
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = if writer % 2 == 0 { path.clone() } else { spelled.clone() };
+                let long = long.clone();
+                std::thread::spawn(move || {
+                    for n in 0..40 {
+                        let event = serde_json::json!({ "writer": writer, "n": n, "text": long });
+                        if writer < 4 { append_unsynced(&path, &event) } else { append(&path, &event) }.unwrap();
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|writer| writer.join().unwrap());
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        let whole: Vec<serde_json::Value> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        assert_eq!((text.lines().count(), whole.len()), (3 + 320, 2 + 320), "only the torn line does not read");
+        for writer in 0..8 {
+            let own: Vec<u64> =
+                whole.iter().filter(|line| line["writer"] == writer).map(|line| line["n"].as_u64().unwrap()).collect();
+            assert_eq!(own, (0..40).collect::<Vec<u64>>(), "writer {writer}'s lines, whole and in its order");
+        }
+        assert!(!WRITE_LOCKS.holds(&canonical(&path)), "the file's lock went with its last writer");
     }
 }

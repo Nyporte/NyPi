@@ -8,7 +8,6 @@ use nypi_agent::{ExecutionMode, Tool, ToolContext, ToolOutput};
 use nypi_ai::ToolDefinition;
 use serde_json::{Value, json};
 
-use super::file_lock;
 use crate::goals::{Change, GoalsFile, Term};
 
 pub struct GoalsTool {
@@ -16,6 +15,14 @@ pub struct GoalsTool {
     pub path: PathBuf,
     /// Lucia's vault, where a goal's project folder is (`vault`).
     pub vault: Option<PathBuf>,
+}
+
+impl GoalsTool {
+    /// The goal a call added or changed, as its result's `details` name it (decision D150):
+    /// what whoever needs the id reads, never the reply's words.
+    pub fn changed(output: &ToolOutput) -> Option<&str> {
+        output.details.as_ref()?.get("goal")?.as_str()
+    }
 }
 
 #[async_trait]
@@ -52,8 +59,6 @@ impl Tool for GoalsTool {
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
-        let lock = file_lock(&self.path);
-        let _guard = lock.lock().await;
         let file = GoalsFile::new(self.path.clone());
         let field = |k: &str| args[k].as_str().map(str::to_string);
         let vault = match (field("vault"), &self.vault) {
@@ -79,27 +84,44 @@ impl Tool for GoalsTool {
         if let Some(refused) = super::raw_secret_refusal("The goal", written.chain([reason.as_str()])) {
             return Ok(refused);
         }
-        let result = match field("action").as_deref().unwrap_or_default() {
+        let action = field("action").unwrap_or_default();
+        // What an update sets `done` to; an add has no goal to update yet.
+        let done = match action.as_str() {
             "list" => {
                 let text = file.read();
                 return Ok(ToolOutput::text(if text.trim().is_empty() { "(no goals yet)".into() } else { text }));
             }
-            "add" => {
-                let term = field("term").and_then(|t| Term::parse(&t)).unwrap_or(Term::Short);
-                let text = change.text.clone().unwrap_or_default();
-                file.add(term, &text, &Change { text: None, ..change }, &reason).map(|id| format!("Added goal {id}."))
-            }
-            "update" => file.update(&id, &change, &reason).map(|g| format!("Updated goal {}: {}", g.id, g.text)),
-            "done" => file
-                .update(&id, &Change { done: Some(true), ..change }, &reason)
-                .map(|g| format!("Marked goal {} done: {}", g.id, g.text)),
-            "reopen" => file
-                .update(&id, &Change { done: Some(false), ..change }, &reason)
-                .map(|g| format!("Reopened goal {}: {}", g.id, g.text)),
+            "add" | "update" => None,
+            "done" => Some(true),
+            "reopen" => Some(false),
             other => return Ok(ToolOutput::error(format!("Unknown action: {other}"))),
         };
-        Ok(match result {
-            Ok(text) => ToolOutput::text(text).with_details(json!({ "path": self.path, "reason": reason })),
+        let term = field("term").and_then(|t| Term::parse(&t)).unwrap_or(Term::Short);
+        // The change reads the file and writes it back, synced, under the file's write lock
+        // (`GoalsFile::change`): a lock of threads, taken and let go off the async threads, so
+        // none of them waits on it or on the disk and no guard of it is held across an await.
+        let changed = tokio::task::spawn_blocking({
+            let reason = reason.clone();
+            move || -> anyhow::Result<(String, String)> {
+                if action == "add" {
+                    let text = change.text.clone().unwrap_or_default();
+                    let id = file.add(term, &text, &Change { text: None, ..change }, &reason)?;
+                    return Ok((format!("Added goal {id}."), id));
+                }
+                let goal = file.update(&id, &Change { done, ..change }, &reason)?;
+                let said = match done {
+                    None => format!("Updated goal {}: {}", goal.id, goal.text),
+                    Some(true) => format!("Marked goal {} done: {}", goal.id, goal.text),
+                    Some(false) => format!("Reopened goal {}: {}", goal.id, goal.text),
+                };
+                Ok((said, goal.id))
+            }
+        })
+        .await?;
+        Ok(match changed {
+            Ok((text, goal)) => {
+                ToolOutput::text(text).with_details(json!({ "path": self.path, "reason": reason, "goal": goal }))
+            }
             Err(error) => ToolOutput::error(format!("{error:#}")),
         })
     }

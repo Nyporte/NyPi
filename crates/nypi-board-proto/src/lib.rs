@@ -59,10 +59,10 @@ pub struct TaskNode {
     pub depth: u32,
     /// Where it works: a folder's name, and the device when it is another.
     pub place: String,
-    /// What a waiting task waits on, in a few words.
-    #[cfg_attr(test, ts(optional))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waits: Option<String>,
+    /// The schedules a waiting task counts on to bring the agent back, by id (decision D150).
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<String>,
     /// Its workspace in the vault.
     #[cfg_attr(test, ts(optional))]
     #[serde(skip_serializing_if = "Option::is_none")]

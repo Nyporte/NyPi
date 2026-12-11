@@ -50,6 +50,18 @@ impl ToolOutput {
         self.details = Some(details);
         self
     }
+
+    /// An error result for a call that was stopped because it ran over its time. `text` is what
+    /// the model reads; that it ran over is a fact in `details` (`ran_over`), for whoever logs
+    /// the call, so nobody looks for it in the words.
+    pub fn timed_out(text: impl Into<String>) -> Self {
+        ToolOutput::error(text).with_details(serde_json::json!({ "timedOut": true }))
+    }
+
+    /// Whether the call was stopped for running over its time, as `timed_out` marks it.
+    pub fn ran_over(&self) -> bool {
+        self.details.as_ref().and_then(|details| details.get("timedOut")).and_then(Value::as_bool).unwrap_or(false)
+    }
 }
 
 /// Per-call context handed to `Tool::execute`.

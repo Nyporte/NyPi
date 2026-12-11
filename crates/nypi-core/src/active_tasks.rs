@@ -70,14 +70,7 @@ pub fn section(
             TaskState::Running | TaskState::Stalled | TaskState::Planned if alive(task.pid) => {
                 format!("- working now in {at} ({origin}): {goal}{notes}")
             }
-            TaskState::Waiting => {
-                let on = match &task.waits {
-                    Some(crate::ledger::WaitPredicate::AllOf { tokens }) => format!("{} to finish", tokens.len()),
-                    Some(crate::ledger::WaitPredicate::Approval { .. }) => "an approval".to_string(),
-                    _ => "a schedule".to_string(),
-                };
-                format!("- waiting on {on} in {at}: {goal}{notes}")
-            }
+            TaskState::Waiting => format!("- waiting on a schedule in {at}: {goal}{notes}"),
             TaskState::BlockedOnUser if age_hours(&task.heartbeat_at) < 24 => {
                 format!("- waiting for the user in {at}: {goal} ({})", one_line(&task.note))
             }
@@ -127,16 +120,11 @@ mod tests {
         let mut joined = task("t-join", "s-phone", "/srv/app", TaskState::Waiting, 0, now);
         joined.remote = Some(crate::place::DeviceFolder { device: "mini".into(), folder: "/srv/app".into() });
         joined.workspace = Some("10-workspaces/261119-deploy".into());
-        joined.waits = Some(crate::ledger::WaitPredicate::AllOf {
-            tokens: vec![
-                crate::ledger::WaitToken::Delegation("d-1".into()),
-                crate::ledger::WaitToken::Delegation("d-2".into()),
-            ],
-        });
+        joined.wake = vec!["s-1".into()];
         let text = section(std::slice::from_ref(&joined), "s-here", now, |_| true).unwrap();
         assert_eq!(
             text.lines().nth(1).unwrap(),
-            "- waiting on 2 to finish in app on mini: goal of t-join [10-workspaces/261119-deploy/]",
+            "- waiting on a schedule in app on mini: goal of t-join [10-workspaces/261119-deploy/]",
             "where it works, what it waits on, and where its notes are"
         );
         let tasks = vec![

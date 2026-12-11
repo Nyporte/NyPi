@@ -364,13 +364,12 @@ fn activation_row(row: activations::Row) -> ActivationRow {
     }
 }
 
-/// The task a Principal's tool call started or acted on, for a link.
-pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, output: &str) -> Option<String> {
+/// The task a Principal's tool call started or acted on, for a link: the one a `start_task`
+/// call began, as its line of the story names it (`started`, decision D150), or the `task_id`
+/// the call was given.
+pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, started: Option<&str>) -> Option<String> {
     match tool {
-        "start_task" => output
-            .strip_prefix("Started task ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .map(|id| id.trim_end_matches(['.', ',']).to_string()),
+        "start_task" => started.map(str::to_string),
         "steer_task" | "cancel_task" | "task_status" | "continue_task" => {
             arguments["task_id"].as_str().map(str::to_string)
         }
@@ -451,8 +450,8 @@ fn activation_detail_of(row: activations::Row, act: &Act) -> ActivationDetail {
                     cost,
                 },
             },
-            ActivationEvent::ToolResult { at, tool, arguments, output, duration_ms, is_error, .. } => {
-                let task = task_of(&tool, &arguments, &output);
+            ActivationEvent::ToolResult { at, tool, arguments, output, duration_ms, is_error, task, .. } => {
+                let task = task_of(&tool, &arguments, task.as_deref());
                 ActivationStep::Tool {
                     at,
                     arguments: serde_json::to_string_pretty(&arguments).unwrap_or_default(),
@@ -938,5 +937,54 @@ mod tests {
         };
         assert_eq!(review("t-a"), (Some(true), 0), "the sibling was accepted");
         assert_eq!(review("t-b"), (Some(false), 1), "the one it named was sent back");
+    }
+
+    /// Decision D150: the step of a `start_task` call links to the task the call began by the id
+    /// its line of the story carries, never by its reply's words; a story kept before then,
+    /// which named the task only in those words, links the same.
+    #[test]
+    fn a_start_task_step_links_to_its_task_by_the_storys_id() {
+        use super::super::fixture::{created, finished, started, tool, user_signal};
+        let home = Home::new();
+        home.activation(
+            "a-new",
+            &[
+                created(&home, 100, principal::Priority::P0, "Build it", user_signal("Build it")),
+                started(&home, 95, json!({ "instruction": "Build it" }), "t-new", "p-new"),
+                tool(&home, 94, "steer_task", json!({ "task_id": "t-new", "message": "faster" }), "Steered."),
+                tool(&home, 93, "goals", json!({ "action": "list" }), "Started task t-not (pulse p-x)."),
+                finished(&home, 90, "Started the build.", 0.001),
+            ],
+        );
+        let old = [
+            json!({ "event": "created", "at": home.ago(80), "priority": "P0", "topic": "Run it",
+                "trigger": { "kind": "userSignal", "topic": "Run it", "urgency": "normal", "conversation": "",
+                    "gathered": "", "focus": null } }),
+            json!({ "event": "toolResult", "at": home.ago(75), "tool": "start_task", "callId": "c1",
+                "arguments": { "instruction": "Run it" }, "output": "Started task t-old (pulse p-old). You review it when it settles.",
+                "durationMs": 40, "isError": false }),
+            json!({ "event": "finished", "at": home.ago(70), "summary": "Started it.", "tokens": 5, "cost": 0.001 }),
+        ];
+        home.activation_lines("a-old", &old.iter().map(serde_json::Value::to_string).collect::<Vec<_>>());
+        let links = |id: &str| -> Vec<(String, Option<String>)> {
+            activation_detail(&ReadCache::new(), &home.paths, id)
+                .unwrap()
+                .steps
+                .into_iter()
+                .filter_map(|step| match step {
+                    ActivationStep::Tool { name, task, .. } => Some((name, task)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            links("a-new"),
+            [
+                ("start_task".to_string(), Some("t-new".to_string())),
+                ("steer_task".into(), Some("t-new".into())),
+                ("goals".into(), None),
+            ]
+        );
+        assert_eq!(links("a-old"), [("start_task".to_string(), Some("t-old".to_string()))]);
     }
 }

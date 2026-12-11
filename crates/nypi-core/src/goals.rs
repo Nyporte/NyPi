@@ -8,7 +8,10 @@
 //!
 //! The agent sees the open goals in its prompt and changes them only through the `goals` tool,
 //! which edits single lines (everything else in the file is left as the user wrote it) and
-//! saves the previous version with a reason, as `self_prompt` does.
+//! saves the previous version with a reason, as `self_prompt` does. Whoever changes the file
+//! (the tool, `nypi goals`) reads it and writes it back through the vault's one way of doing
+//! that (`atomic::replace_with_history`, decision D150): whole, the user's alone, and under the
+//! file's write lock, so two changes at once never lose one.
 
 use std::path::{Path, PathBuf};
 
@@ -31,10 +34,6 @@ Format: - [ ] goal · next: next step · due: YYYY-MM-DD · dir: project folder 
 
 ## Long term (a year or more)
 ";
-
-/// What `nypi goals review` adds to a Global Duty Review (decision D145): the goals first.
-/// Built-in default; runtime callers read `goal-review` through `PromptBook` for hot reload.
-pub const REVIEW_PROMPT: &str = crate::prompt_book::trim_end_newlines(include_str!("../prompts/goal-review.md"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,8 +179,6 @@ impl GoalsFile {
         if text.is_empty() {
             bail!("a goal needs text");
         }
-        let current = self.read();
-        let base = if current.trim().is_empty() { TEMPLATE.to_string() } else { current.clone() };
         let mut goal = Goal {
             id: format!("g-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
             term,
@@ -195,75 +192,75 @@ impl GoalsFile {
         goal.set("dir", change.dir.as_deref());
         goal.set("vault", change.vault.as_deref());
         goal.set("since", Some(&chrono::Local::now().format("%Y-%m-%d").to_string()));
-        let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
-        let at = insertion_point(&lines, term).unwrap_or_else(|| {
-            lines.push(String::new());
-            lines.push(format!("## {} term", capitalized(term)));
-            lines.len()
-        });
-        lines.insert(at, goal.render());
-        self.save(&current, &lines, reason)?;
+        self.change(reason, |current| {
+            let base = if current.trim().is_empty() { TEMPLATE } else { current };
+            let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
+            let at = insertion_point(&lines, term).unwrap_or_else(|| {
+                lines.push(String::new());
+                lines.push(format!("## {} term", capitalized(term)));
+                lines.len()
+            });
+            lines.insert(at, goal.render());
+            Ok((lines, ()))
+        })?;
         Ok(goal.id)
     }
 
     /// Change one goal's line; returns the goal as it is now.
     pub fn update(&self, id: &str, change: &Change, reason: &str) -> anyhow::Result<Goal> {
-        let current = self.read();
-        let mut goal = parse(&current).into_iter().find(|g| g.id == id).ok_or_else(|| {
-            anyhow!("No goal {id}. The open goals and their ids are in your prompt, or use action list.")
-        })?;
-        if let Some(text) = change.text.as_deref().filter(|t| !t.trim().is_empty()) {
-            goal.text = text.trim().to_string();
-        }
-        if change.next.is_some() {
-            goal.set("next", change.next.as_deref());
-        }
-        if change.due.is_some() {
-            goal.set("due", change.due.as_deref());
-        }
-        if change.dir.is_some() {
-            goal.set("dir", change.dir.as_deref());
-        }
-        if change.vault.is_some() {
-            goal.set("vault", change.vault.as_deref());
-        }
-        if change.note.is_some() {
-            goal.set("note", change.note.as_deref());
-        }
-        if let Some(done) = change.done {
-            goal.done = done;
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-            goal.set("done", done.then_some(today.as_str()));
-            if done {
-                goal.set("next", None);
+        self.change(reason, |current| {
+            let mut goal = parse(current).into_iter().find(|g| g.id == id).ok_or_else(|| {
+                anyhow!("No goal {id}. The open goals and their ids are in your prompt, or use action list.")
+            })?;
+            if let Some(text) = change.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                goal.text = text.trim().to_string();
             }
-        }
-        let mut lines: Vec<String> = current.lines().map(str::to_string).collect();
-        lines[goal.line] = goal.render();
-        self.save(&current, &lines, reason)?;
-        Ok(goal)
+            if change.next.is_some() {
+                goal.set("next", change.next.as_deref());
+            }
+            if change.due.is_some() {
+                goal.set("due", change.due.as_deref());
+            }
+            if change.dir.is_some() {
+                goal.set("dir", change.dir.as_deref());
+            }
+            if change.vault.is_some() {
+                goal.set("vault", change.vault.as_deref());
+            }
+            if change.note.is_some() {
+                goal.set("note", change.note.as_deref());
+            }
+            if let Some(done) = change.done {
+                goal.done = done;
+                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                goal.set("done", done.then_some(today.as_str()));
+                if done {
+                    goal.set("next", None);
+                }
+            }
+            let mut lines: Vec<String> = current.lines().map(str::to_string).collect();
+            lines[goal.line] = goal.render();
+            Ok((lines, goal))
+        })
     }
 
-    fn save(&self, previous: &str, lines: &[String], reason: &str) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if !previous.is_empty() {
-            let history = self.history_dir();
-            std::fs::create_dir_all(&history)?;
-            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-            let name = format!("{}-{suffix}.md", chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
-            let header = format!(
-                "<!-- replaced at {} | reason: {} -->\n",
-                chrono::Utc::now().to_rfc3339(),
-                reason.replace("-->", "")
-            );
-            std::fs::write(history.join(name), format!("{header}{previous}"))?;
-        }
-        let mut text = lines.join("\n");
-        text.push('\n');
-        std::fs::write(&self.path, text)?;
-        Ok(())
+    /// One change to the file: `edit` is given the text as it stands and gives back its lines
+    /// as they are to be, and the version before is kept with `reason`. The reading, the edit,
+    /// and the writing are one step under the file's write lock (decision D150), so a change
+    /// made meanwhile by another writer of this process (the tool beside `nypi goals` carried
+    /// into the hub) is seen, never written over.
+    fn change<T>(
+        &self,
+        reason: &str,
+        edit: impl FnOnce(&str) -> anyhow::Result<(Vec<String>, T)>,
+    ) -> anyhow::Result<T> {
+        let (_, out) = nypi_vault::atomic::replace_with_history(&self.path, &self.history_dir(), reason, |current| {
+            let (lines, out) = edit(current)?;
+            let mut text = lines.join("\n");
+            text.push('\n');
+            anyhow::Ok((Some(text), out))
+        })?;
+        Ok(out)
     }
 
     pub fn history_dir(&self) -> PathBuf {
@@ -423,5 +420,76 @@ mod tests {
         let long = text.find("## Long term").unwrap();
         assert!(text[long..].contains(&id), "{text}");
         assert!(file.update("g-nope", &Change::default(), "x").is_err());
+        // The first change keeps what it replaced too, nothing, under its reason; a change
+        // that was refused keeps nothing.
+        let kept: Vec<_> = std::fs::read_dir(file.history_dir()).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1);
+        let kept = std::fs::read_to_string(kept[0].path()).unwrap();
+        assert!(kept.starts_with("<!-- replaced at ") && kept.ends_with("| reason: first goal -->\n"), "{kept}");
+    }
+
+    /// Decision D150: the goals file has several writers in one process (the Principal's tool, a
+    /// worker's, `nypi goals` carried into the hub). Each change reads the file and writes it
+    /// back as one step, so two at once lose nothing: every goal added is there, every update
+    /// landed, the user's own lines are as they were, and each change kept the version before
+    /// it, under the names history files have always had.
+    #[test]
+    fn two_writers_of_the_goals_file_at_once_lose_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.md");
+        std::fs::write(&path, "# Goals\nMy own notes stay.\n\n## Short term\n- [ ] Ship the release\n").unwrap();
+        let own = GoalsFile::new(path.clone()).goals()[0].id.clone();
+        const WRITERS: usize = 6;
+        const EACH: usize = 8;
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (path, own) = (path.clone(), own.clone());
+                std::thread::spawn(move || {
+                    // A handle of its own, as every writer makes one.
+                    let file = GoalsFile::new(path);
+                    let mut added = Vec::new();
+                    for n in 0..EACH {
+                        let text = format!("goal {writer}-{n}");
+                        added.push((file.add(Term::Medium, &text, &Change::default(), "added").unwrap(), text));
+                        let next = Change { next: Some(format!("step {writer}-{n}")), ..Default::default() };
+                        file.update(&own, &next, "progress").unwrap();
+                    }
+                    added
+                })
+            })
+            .collect();
+        let added: Vec<(String, String)> = writers.into_iter().flat_map(|writer| writer.join().unwrap()).collect();
+        assert_eq!(added.len(), WRITERS * EACH);
+
+        let file = GoalsFile::new(path.clone());
+        let goals = file.goals();
+        assert_eq!(goals.len(), 1 + WRITERS * EACH, "no goal was lost to another writer");
+        for (id, text) in &added {
+            assert!(goals.iter().any(|goal| goal.id == *id && goal.text == *text), "{id} {text}");
+        }
+        let text = file.read();
+        assert!(text.contains("My own notes stay.") && text.ends_with('\n'), "{text}");
+        let shipped = goals.iter().find(|goal| goal.id == own).unwrap();
+        assert!(shipped.attribute("next").is_some_and(|next| next.starts_with("step ")), "{shipped:?}");
+
+        // Each change kept the version it replaced; the file and its history are the user's alone.
+        let history: Vec<_> = std::fs::read_dir(file.history_dir()).unwrap().flatten().collect();
+        assert_eq!(history.len(), 2 * WRITERS * EACH);
+        assert_eq!(file.history_dir().file_name().unwrap(), "goals-history");
+        for kept in &history {
+            let name = kept.file_name().to_string_lossy().into_owned();
+            let (moment, suffix) = name.strip_suffix(".md").unwrap().split_once('-').unwrap();
+            assert!(chrono::NaiveDateTime::parse_from_str(moment, "%Y%m%dT%H%M%S%.3fZ").is_ok(), "{name}");
+            assert_eq!(suffix.len(), 6, "{name}");
+            assert_eq!(kept.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // No version was kept twice: each change started from the one before it.
+        let versions: std::collections::BTreeSet<String> = history
+            .iter()
+            .map(|kept| std::fs::read_to_string(kept.path()).unwrap().split_once('\n').unwrap().1.to_string())
+            .collect();
+        assert_eq!(versions.len(), history.len());
     }
 }

@@ -181,10 +181,6 @@ impl ApprovalGate {
         }
     }
 
-    pub(super) fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
     pub(super) fn set_guardian(&self, guardian: Arc<Guardian>) {
         *self.guardian.write().unwrap() = Some(guardian);
     }

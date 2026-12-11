@@ -194,6 +194,9 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
     assert!(result_of(read, "o14").contains("has no report yet (interrupted)"), "{}", result_of(read, "o14"));
     let summary = result_of(read, "o2");
     assert!(summary.contains("State: done") || summary.contains("State: Done"), "{summary}");
+    // The pool holds none of the ledger's older tasks: no section for what one does now, and
+    // not the pool's sentence for a task it does not know (decision D150).
+    assert!(!summary.contains("## Now") && !summary.contains("No task"), "{summary}");
     assert!(summary.contains("10-workspaces/backup") && summary.contains("the backup ran at 03:00"), "{summary}");
     let report = result_of(read, "o3");
     assert!(report.contains("## report.md") && report.contains("[REDACTED:cred://ops/key]"), "{report}");

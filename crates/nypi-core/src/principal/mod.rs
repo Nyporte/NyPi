@@ -27,6 +27,7 @@ use crate::config::Paths;
 use crate::place::Focus;
 use crate::pulse::PulseId;
 use crate::schedule::ScheduleStore;
+use crate::status::StatusKind;
 use crate::task_pool::{Review, TaskBrief, TaskPool};
 
 mod acp;
@@ -143,28 +144,73 @@ pub enum Trigger {
 
 /// A task that settled, as the Principal reviews it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "StoredSettled")]
 pub struct Settled {
     /// The task, in the pool and the ledger alike (decision D129).
     pub task: String,
     /// The ledger task of the round that settled, when it was another than `task`: what a
     /// record written before decision D129 says, when each round was a ledger task of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_task: Option<String>,
     pub round: u32,
     pub workspace: Option<String>,
     pub brief: TaskBrief,
+    /// How the run ended (decision D150): what decides anything by the status reads this, never
+    /// the words of `status`. `statusKind` on the line, since a trigger's own tag is `kind`.
+    pub status_kind: StatusKind,
+    /// The status in words, as the run gave it (`Done: built`): shown, never read for its kind.
     pub status: String,
     pub answer: String,
     pub evidence: String,
     /// Reviews of this settlement whose model call failed (decision D104): one more is held and
     /// run, after which the user is told what the task reported.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub review_attempts: u8,
 }
 
 fn is_zero(n: &u8) -> bool {
     *n == 0
+}
+
+/// A settlement as a line of an activation's story holds it. One kept before decision D150
+/// names no `statusKind`: its kind is the word its status begins with, read here, once, as the
+/// line is read. A status that begins with none of the four words was never a Done, and reads
+/// as `Failed`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSettled {
+    task: String,
+    #[serde(default)]
+    ledger_task: Option<String>,
+    round: u32,
+    workspace: Option<String>,
+    brief: TaskBrief,
+    #[serde(default)]
+    status_kind: Option<StatusKind>,
+    status: String,
+    answer: String,
+    evidence: String,
+    #[serde(default)]
+    review_attempts: u8,
+}
+
+impl From<StoredSettled> for Settled {
+    fn from(stored: StoredSettled) -> Settled {
+        let StoredSettled {
+            task,
+            ledger_task,
+            round,
+            workspace,
+            brief,
+            status_kind,
+            status,
+            answer,
+            evidence,
+            review_attempts,
+        } = stored;
+        let status_kind = status_kind.or_else(|| StatusKind::leading(&status)).unwrap_or(StatusKind::Failed);
+        Settled { task, ledger_task, round, workspace, brief, status_kind, status, answer, evidence, review_attempts }
+    }
 }
 
 impl Settled {
@@ -175,7 +221,7 @@ impl Settled {
 
     /// The worker reported Done.
     pub fn done(&self) -> bool {
-        self.status.starts_with("Done")
+        self.status_kind == StatusKind::Done
     }
 
     /// Whether `other` is reviewed with it: it serves the same goal, or the same activation
@@ -305,6 +351,7 @@ impl Trigger {
             round: review.round,
             workspace: review.workspace.clone(),
             brief: review.brief.clone(),
+            status_kind: review.settlement.status.kind,
             status: review.settlement.status.to_string(),
             answer: review.settlement.answer.clone(),
             evidence: review.settlement.evidence.clone(),

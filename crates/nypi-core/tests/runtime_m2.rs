@@ -4,9 +4,10 @@
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_core::config::Paths;
+use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::{Delivery, Priority, PulseKind, PulsePayload};
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
-use nypi_core::status::{STATUS_NUDGE, StatusKind};
+use nypi_core::status::StatusKind;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -45,7 +46,8 @@ async fn a_reply_without_status_line_gets_one_nudge() {
     let requests = faux.requests();
     assert_eq!(requests.len(), 2);
     let nudge = requests[1].messages.last().unwrap();
-    assert!(matches!(nudge, Message::User(u) if text_of(&u.content) == STATUS_NUDGE));
+    let asked = PromptBook::new(&Paths { home: home.path().to_path_buf() }).get("status-nudge");
+    assert!(matches!(nudge, Message::User(u) if text_of(&u.content) == asked));
 }
 
 #[tokio::test]

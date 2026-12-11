@@ -185,7 +185,18 @@ pub fn tool(home: &Home, ago: i64, name: &str, arguments: Value, output: &str) -
         output: output.into(),
         duration_ms: 50,
         is_error: false,
+        task: None,
     }
+}
+
+/// A `start_task` call that began `task`, as the Principal's log keeps one: the task by id
+/// beside the reply (decision D150).
+pub fn started(home: &Home, ago: i64, arguments: Value, task: &str, pulse: &str) -> ActivationEvent {
+    let mut event = tool(home, ago, "start_task", arguments, &format!("Started task {task} (pulse {pulse})."));
+    if let ActivationEvent::ToolResult { task: began, .. } = &mut event {
+        *began = Some(task.to_string());
+    }
+    event
 }
 
 pub fn finished(home: &Home, ago: i64, summary: &str, cost: f64) -> ActivationEvent {
@@ -214,6 +225,7 @@ pub fn settled(task: &str) -> Trigger {
         round: 0,
         workspace: None,
         brief: Default::default(),
+        status_kind: nypi_core::status::StatusKind::Done,
         status: "Done: it works".into(),
         answer: "It works.".into(),
         evidence: String::new(),
@@ -257,7 +269,7 @@ pub fn chain_through(home: &Home, secret: &str, lookup: bool) {
             created(home, 305, P0, "Run the tests", user_signal("Run the tests")),
             ActivationEvent::Started { at: home.ago(305) },
             said(home, 303, 1500, usage(200, 800, 50, 30, 0.01), &["start_task"]),
-            tool(home, 302, "start_task", json!({ "instruction": "Run the tests" }), "Started task t-1 (pulse p-1)."),
+            started(home, 302, json!({ "instruction": "Run the tests" }), "t-1", "p-1"),
             finished(home, 301, &format!("Started the tests; {secret}"), 0.01),
         ],
     );
@@ -354,7 +366,6 @@ pub fn task(id: &str, state: TaskState, parent: Option<&str>, session: &str) -> 
         wake: Vec::new(),
         rating: None,
         workspace: None,
-        waits: None,
         goal_id: None,
         spawned_by_activation: None,
         title: None,

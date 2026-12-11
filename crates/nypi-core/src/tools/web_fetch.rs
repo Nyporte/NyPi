@@ -141,7 +141,7 @@ impl Tool for WebFetchTool {
         };
         let fetched = match fetched {
             Err(_) => {
-                return Ok(ToolOutput::error(
+                return Ok(ToolOutput::timed_out(
                     self.scrub(&format!("web_fetch timed out after {} seconds: {raw}", self.timeout.as_secs_f64())),
                 ));
             }

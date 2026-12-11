@@ -194,16 +194,14 @@ pub enum LedgerEvent {
         state: TaskState,
         note: String,
     },
-    /// The run ended `Continuing`; these schedules are its way back (decision D59).
+    /// The run ended `Continuing`; these schedules are its way back (decision D59). A line
+    /// written before decision D150 may also carry `on`, a predicate nothing made but for one
+    /// schedule; it is not read, and the ids here say all there is.
     Waiting {
         task: TaskId,
         at: String,
         schedules: Vec<String>,
         note: String,
-        /// What exactly brings the task back (decision D79). Lines from before it have none
-        /// and are read by the older rule (`watchdog::check_waiting`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        on: Option<WaitPredicate>,
     },
     /// The task's workspace in the vault (`10-workspaces/…`, decision D78).
     Workspace {
@@ -281,137 +279,6 @@ impl LedgerEvent {
     }
 }
 
-/// How the id of a background delegation began, in ledgers written before decision D129.
-pub const LEGACY_DELEGATION_PREFIX: &str = "d-";
-
-/// What a waiting task counts on to bring the agent back, as its wake id names it: a schedule
-/// that fires, or, in a ledger written before decision D129, a specialist that worked in the
-/// background (`d-…`), which no process runs any more. Kept as plain ids in the ledger, read
-/// typed here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Awaited<'a> {
-    Schedule(&'a str),
-    Delegation(&'a str),
-}
-
-impl<'a> Awaited<'a> {
-    pub fn of(id: &'a str) -> Self {
-        if id.starts_with(LEGACY_DELEGATION_PREFIX) { Awaited::Delegation(id) } else { Awaited::Schedule(id) }
-    }
-}
-
-/// One thing a waiting task counts on (decision D79).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
-pub enum WaitToken {
-    /// A schedule that fires.
-    Schedule(String),
-    /// A specialist that worked in the background, by its delegation id (`d-…`): read from
-    /// ledgers written before decision D129, and never coming through now.
-    Delegation(String),
-    /// Another task of the ledger reaching its end.
-    Task(TaskId),
-    /// An approval request being answered.
-    Approval(String),
-}
-
-impl WaitToken {
-    /// The token a plain wake id stands for.
-    pub fn of(id: &str) -> WaitToken {
-        match Awaited::of(id) {
-            Awaited::Delegation(id) => WaitToken::Delegation(id.to_string()),
-            Awaited::Schedule(id) => WaitToken::Schedule(id.to_string()),
-        }
-    }
-
-    pub fn id(&self) -> &str {
-        match self {
-            WaitToken::Schedule(id) | WaitToken::Delegation(id) | WaitToken::Approval(id) => id,
-            WaitToken::Task(task) => &task.0,
-        }
-    }
-}
-
-/// What brings a waiting task back: the tasks of the ledger form a graph through these.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum WaitPredicate {
-    /// A join: every one of them has come through. A race of background delegations, which a
-    /// ledger written before decision D129 may hold (`anyOf`), reads as one: none of them can
-    /// come through any more, so either way the task is through waiting with nothing.
-    #[serde(alias = "anyOf")]
-    AllOf {
-        tokens: Vec<WaitToken>,
-    },
-    Schedule {
-        id: String,
-    },
-    Approval {
-        id: String,
-    },
-}
-
-/// What became of one thing a task waits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wake {
-    Pending,
-    /// It came through: the schedule fired, the specialist reported, the task ended well, the
-    /// approval was answered.
-    Fired,
-    /// It never will: cancelled, failed, or never recorded.
-    Gone,
-}
-
-/// Where a waiting task stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Waited {
-    Pending,
-    /// Through waiting, by these.
-    Met {
-        by: Vec<WaitToken>,
-    },
-    /// Nothing it waits on can still come through.
-    Abandoned,
-}
-
-impl WaitPredicate {
-    /// The predicate plain wake ids stand for, where one predicate says it: a single schedule,
-    /// or a join of specialists (decision D75). None for an empty or a mixed list, which the
-    /// older rule still reads.
-    pub fn of_wakes(ids: &[String]) -> Option<WaitPredicate> {
-        let tokens: Vec<WaitToken> = ids.iter().map(|id| WaitToken::of(id)).collect();
-        match tokens.as_slice() {
-            [] => None,
-            [WaitToken::Schedule(id)] => Some(WaitPredicate::Schedule { id: id.clone() }),
-            all if all.iter().all(|token| matches!(token, WaitToken::Delegation(_))) => {
-                Some(WaitPredicate::AllOf { tokens })
-            }
-            _ => None,
-        }
-    }
-
-    pub fn tokens(&self) -> Vec<WaitToken> {
-        match self {
-            WaitPredicate::AllOf { tokens } => tokens.clone(),
-            WaitPredicate::Schedule { id } => vec![WaitToken::Schedule(id.clone())],
-            WaitPredicate::Approval { id } => vec![WaitToken::Approval(id.clone())],
-        }
-    }
-
-    /// Where the task stands, given what became of each token.
-    pub fn judge(&self, state: impl Fn(&WaitToken) -> Wake) -> Waited {
-        let tokens = self.tokens();
-        let states: Vec<Wake> = tokens.iter().map(&state).collect();
-        if states.contains(&Wake::Pending) {
-            Waited::Pending
-        } else if !states.is_empty() && states.iter().all(|state| *state == Wake::Fired) {
-            Waited::Met { by: tokens }
-        } else {
-            Waited::Abandoned
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenTool {
@@ -465,8 +332,6 @@ pub struct TaskRecord {
     pub rating: Option<Rating>,
     /// The task's workspace in the vault, when it has one (decision D78).
     pub workspace: Option<String>,
-    /// What exactly a waiting task waits on, when its line said (decision D79).
-    pub waits: Option<WaitPredicate>,
     /// The goal (`g-…`) the task serves, when it serves one (decision D85).
     pub goal_id: Option<String>,
     /// The Principal's activation (`a-…`) that started it.
@@ -853,7 +718,6 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 wake: Vec::new(),
                 rating: None,
                 workspace: None,
-                waits: None,
                 goal_id: None,
                 spawned_by_activation: None,
                 title: None,
@@ -880,7 +744,6 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.dispatched_at = None;
             record.open_tools.clear();
             record.wake.clear();
-            record.waits = None;
         }
         LedgerEvent::Resumed { at, pid, pulse, .. } => {
             record.began(pulse.as_ref());
@@ -897,14 +760,12 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.state = state;
             record.note = note;
             record.wake.clear();
-            record.waits = None;
         }
-        LedgerEvent::Waiting { at, schedules, note, on, .. } => {
+        LedgerEvent::Waiting { at, schedules, note, .. } => {
             record.heartbeat_at = at;
             record.state = TaskState::Waiting;
             record.note = note;
             record.wake = schedules;
-            record.waits = on;
         }
         LedgerEvent::Workspace { workspace, .. } => record.workspace = Some(workspace),
         LedgerEvent::Titled { title, .. } => record.title = Some(title),
@@ -971,7 +832,6 @@ pub(crate) mod testing {
             wake: Vec::new(),
             rating: None,
             workspace: None,
-            waits: None,
             goal_id: None,
             spawned_by_activation: None,
             title: None,
@@ -1208,7 +1068,6 @@ mod tests {
                 at: now(),
                 schedules: vec!["s-1".into()],
                 note: "Continuing: the build runs until 18:00".into(),
-                on: None,
             })
             .unwrap();
         let record = ledger.get(&waiting).unwrap();
@@ -1227,6 +1086,47 @@ mod tests {
             .append(&LedgerEvent::Resumed { task: lost.clone(), at: now(), pid: std::process::id(), pulse: None })
             .unwrap();
         assert_eq!(ledger.get(&lost).unwrap().dispatches, 0, "a process took it over");
+    }
+
+    /// Decision D150: a `Waiting` line written while the ledger kept a predicate beside the ids
+    /// (`on`: one schedule, a join of specialists, a race, an approval) still folds, by the ids
+    /// it names; the predicate is not read, and what is written now has none.
+    #[test]
+    fn a_waiting_line_that_names_a_predicate_folds_by_its_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().join("tasks/ledger.jsonl"));
+        let older = [
+            (r#"{"type":"schedule","id":"s-1"}"#, vec!["s-1"]),
+            (
+                r#"{"type":"allOf","tokens":[{"kind":"delegation","id":"d-1"},{"kind":"task","id":"t-9"}]}"#,
+                vec!["d-1", "t-9"],
+            ),
+            (r#"{"type":"anyOf","tokens":[{"kind":"delegation","id":"d-1"}]}"#, vec!["d-1"]),
+            (r#"{"type":"approval","id":"a1"}"#, vec!["a1"]),
+            (r#"{"type":"somethingLater","with":[1,2]}"#, vec!["s-2"]),
+        ];
+        for (on, ids) in older {
+            let task = created(&ledger, i32::MAX as u32 - 1);
+            let line = serde_json::json!({
+                "event": "waiting", "task": task.0, "at": now(), "schedules": ids, "note": "Continuing: later",
+                "on": serde_json::from_str::<serde_json::Value>(on).unwrap(),
+            });
+            crate::jsonl::append(ledger.path(), &line).unwrap();
+            let record = ledger.get(&task).unwrap();
+            assert_eq!(record.state, TaskState::Waiting, "{on}");
+            assert_eq!(record.wake, ids, "{on}");
+            assert_eq!(record.note, "Continuing: later");
+        }
+        assert_eq!(ledger.load().len(), 5, "no line was dropped for what it carries");
+
+        let written = serde_json::to_value(LedgerEvent::Waiting {
+            task: TaskId("t-1".into()),
+            at: now(),
+            schedules: vec!["s-1".into()],
+            note: String::new(),
+        })
+        .unwrap();
+        assert!(written.get("on").is_none(), "{written}");
     }
 
     #[test]

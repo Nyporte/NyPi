@@ -92,11 +92,11 @@ impl Tool for Unasked {
         let name = self.inner.definition().name;
         match self.inspector.allowed_unasked(&name, &arguments, ctx.focus.as_ref()) {
             Ok(()) => self.inner.execute(arguments, ctx).await,
-            Err(why) if why.contains("requires approval") => Ok(ToolOutput::error(format!(
+            Err(crate::inspector::Unasked::NeedsApproval) => Ok(ToolOutput::error(format!(
                 "{name} would need the user's approval here; to have a worker do it, escalate to the Principal (end \
                  your reply with [[PRINCIPAL]])"
             ))),
-            Err(why) => Ok(ToolOutput::error(why)),
+            Err(refused) => Ok(ToolOutput::error(refused.to_string())),
         }
     }
 }
@@ -155,7 +155,7 @@ impl Tool for TimeBoxed {
         let focus = self.place.focus_of(ctx.focus.clone().or_else(|| (self.focus)()));
         // Judged before the call where it goes, never asked about: a read never waits on the user.
         if let Err(why) = self.inspector.allowed_unasked(&name, &arguments, focus.as_ref()) {
-            return Ok(ToolOutput::error(why));
+            return Ok(ToolOutput::error(why.to_string()));
         }
         // Its own stop, so a read that runs over ends without ending chat's turn; and it works
         // where the user is.
@@ -176,7 +176,7 @@ impl Tool for TimeBoxed {
                 // given a moment to do so.
                 cancel.cancel();
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut run).await;
-                Ok(ToolOutput::error(
+                Ok(ToolOutput::timed_out(
                     "Read timed out (>1.5s); tell the user, and escalate to the Principal (end your reply with \
                      [[PRINCIPAL]]) for a background scan",
                 ))
@@ -341,6 +341,7 @@ mod tests {
         assert!(took >= DEVICE_READ_TIMEOUT && took < Duration::from_secs(3), "{took:?}");
         assert!(output.is_error);
         assert!(nypi_ai::text_of(&output.content).contains("Read timed out (>1.5s)"));
+        assert!(output.ran_over(), "that it ran over is a fact of the result, beside the words (decision D150)");
         // The read itself was stopped, not left running.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));

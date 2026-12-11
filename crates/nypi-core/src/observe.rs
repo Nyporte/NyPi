@@ -224,9 +224,8 @@ fn one_task(sources: &Sources, task: &str, section: &str, refs: &[String]) -> Re
             if !record.note.trim().is_empty() {
                 let _ = write!(text, "\nIts last word: {}", one_line(&record.note, 600));
             }
-            let live = sources.pool.describe(Some(&id.0));
-            if !live.starts_with("No task") {
-                let _ = write!(text, "\n\n## Now\n{live}");
+            if let Some(doing) = sources.pool.doing(&id.0) {
+                let _ = write!(text, "\n\n## Now\n{doing}");
             }
             if let Some(steps) = crate::evidence::task_steps(&sources.reads, &sources.paths, &id) {
                 let report = record

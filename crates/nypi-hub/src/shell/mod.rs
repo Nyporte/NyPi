@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::commands::{self, CommandResult};
 use crate::protocol::{self, Behavior, HubCommand, RuntimeCommand, Sourced};
-use crate::records::{FromHub, Outgoing, Response};
+use crate::records::{Disposition, FromHub, Outgoing, Response, Taken};
 
 pub mod records;
 pub(crate) mod three_planes;
@@ -74,6 +74,16 @@ impl Records {
         self.emit(FromHub::Response(response).record().in_trace(trace));
     }
 
+    /// The response to a prompt: how it was taken (decision D150), or why it was not; `trace`
+    /// as in `respond_in`.
+    pub(crate) fn taken(&self, id: &CommandId, command: &str, how: Result<Taken, String>, trace: Option<String>) {
+        let response = match how {
+            Ok(how) => Response::taken(id.clone(), command, how),
+            Err(error) => Response::failed(id.clone(), command, error),
+        };
+        self.emit(FromHub::Response(response).record().in_trace(trace));
+    }
+
     pub(crate) fn success(&self, id: &CommandId, command: &str, data: Option<Value>) {
         self.respond(id, command, Ok(data));
     }
@@ -84,11 +94,11 @@ impl Records {
 
     /// A prompt answered without a run: a join answer, a slash command's output.
     pub(crate) fn handled(&self, id: &CommandId, output: impl Into<String>) {
-        self.success(id, "prompt", Some(json!({ "disposition": "handled", "output": output.into() })));
+        self.taken(id, "prompt", Ok(Taken::handled(output)), None);
     }
 
     pub(crate) fn started(&self, id: &CommandId, command: &str, trace: Option<String>) {
-        self.respond_in(id, command, Ok(Some(json!({ "disposition": "started" }))), trace);
+        self.taken(id, command, Ok(Disposition::Started.into()), trace);
     }
 }
 
@@ -160,8 +170,8 @@ pub(crate) trait Planes: Send {
         false
     }
 
-    /// Hand such a prompt to the Principal as an activation; the response's data, and the trace.
-    fn wake(&mut self, _shell: &mut Shell, _sourced: Sourced) -> Result<(Value, String), String> {
+    /// Hand such a prompt to the Principal as an activation; how it was taken, and the trace.
+    fn wake(&mut self, _shell: &mut Shell, _sourced: Sourced) -> Result<(Taken, String), String> {
         Err("nothing here decides a sourced prompt".into())
     }
 
@@ -376,10 +386,10 @@ impl Shell {
             HubCommand::Sourced(Err(error)) => self.records.error(&id, "prompt", error),
             HubCommand::Sourced(Ok(sourced)) if planes.decides(&sourced) => {
                 let (woken, trace) = match planes.wake(self, sourced) {
-                    Ok((data, trace)) => (Ok(Some(data)), Some(trace)),
+                    Ok((taken, trace)) => (Ok(taken), Some(trace)),
                     Err(error) => (Err(error), None),
                 };
-                self.records.respond_in(&id, "prompt", woken, trace);
+                self.records.taken(&id, "prompt", woken, trace);
             }
             // A Global Duty Review is the Principal's alone (decisions D145, D149): where there is
             // none, none runs. Whoever asked is told why, and the words handed in never run as a task.
@@ -391,7 +401,7 @@ impl Shell {
             // Not the user's words: it waits its turn and never steers their run.
             HubCommand::Sourced(Ok(sourced)) if planes.working() => {
                 self.later.push_back(sourced);
-                self.records.success(&id, "prompt", Some(json!({ "disposition": "scheduled" })));
+                self.records.taken(&id, "prompt", Ok(Disposition::Scheduled.into()), None);
             }
             HubCommand::Sourced(Ok(sourced)) => planes.start_sourced(self, Some(id), sourced).await,
             HubCommand::Prompt { text, behavior: Some(behavior), .. } if planes.occupied() => {

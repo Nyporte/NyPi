@@ -49,7 +49,8 @@ async fn the_agent_sees_and_advances_goals_through_the_tool_only() {
     let prompt = runtime.agent.config.system_prompt.clone();
     assert!(prompt.contains(&format!("- {id} [short] Publish the newsletter; next: draft the intro")), "{prompt}");
     let (tx, _rx) = mpsc::unbounded_channel();
-    let outcome = runtime.prompt(nypi_core::goals::REVIEW_PROMPT, &tx).await.unwrap();
+    let goals_first = nypi_core::prompt_book::PromptBook::new(&paths).get("goal-review");
+    let outcome = runtime.prompt(&goals_first, &tx).await.unwrap();
 
     let results: Vec<(String, bool)> = outcome
         .new_messages

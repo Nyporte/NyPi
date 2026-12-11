@@ -331,17 +331,6 @@ impl<'p> Store<'p> {
         self.act(id).map(|_| Node::Act(id.to_string()))
     }
 
-    /// When the thing an id names began, for how far back to read.
-    pub fn time_of(&self, id: &str) -> Option<i64> {
-        if let Some(index) = self.turn_index.get(id) {
-            return Some(turn_start(&self.turns[*index]));
-        }
-        if let Some(task) = self.task(id) {
-            return ms_of(&task.created);
-        }
-        self.lines.iter().find(|line| line.id == id).and_then(|line| ms_of(&line.at))
-    }
-
     pub fn start(&self, node: &Node) -> i64 {
         match node {
             Node::Turn(index) => turn_start(&self.turns[*index]),

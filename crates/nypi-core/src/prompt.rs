@@ -112,11 +112,6 @@ impl PromptParts {
     }
 }
 
-/// Render the full system prompt.
-pub fn build_system_prompt(inputs: &PromptInputs) -> String {
-    build_prompt_parts(inputs).render()
-}
-
 pub fn build_prompt_parts(inputs: &PromptInputs) -> PromptParts {
     let settings = inputs.settings;
     let prompts = PromptBook::new(inputs.paths);
@@ -299,7 +294,7 @@ mod tests {
         std::fs::write(&self_path, "I prefer terse answers.").unwrap();
         let tools: Vec<String> = vec!["read".into(), "bash".into()];
         let files = vec![ContextFile { path: "/p/AGENTS.md".into(), content: "Use tabs.".into() }];
-        let prompt = build_system_prompt(&PromptInputs {
+        let prompt = build_prompt_parts(&PromptInputs {
             settings: &settings,
             paths: &paths,
             cwd: Path::new("/p"),
@@ -312,7 +307,8 @@ mod tests {
             device: None,
             workspace: None,
             project_plan: None,
-        });
+        })
+        .render();
         assert!(prompt.starts_with("You are Ada, the user's chief of staff"));
         assert!(prompt.contains("<conduct>"));
         assert!(prompt.contains("<partnership>") && prompt.contains("Inquire before you escalate"));

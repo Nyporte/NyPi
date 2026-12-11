@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::bail;
 use async_trait::async_trait;
@@ -119,23 +118,6 @@ impl Tool for CommandTool {
         output.is_error = result.is_error;
         Ok(output)
     }
-}
-
-/// Build the enabled command tools. Returns them plus one message per invalid entry.
-pub fn create_command_tools(
-    configs: &BTreeMap<String, CommandToolConfig>,
-    cwd: &Path,
-    sandbox: &crate::sandbox::Sandbox,
-) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
-    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-    let mut errors = Vec::new();
-    for (name, config) in configs.iter().filter(|(_, c)| !c.disabled) {
-        match CommandTool::new(name, config, cwd) {
-            Ok(tool) => tools.push(Arc::new(tool.sandboxed(sandbox))),
-            Err(error) => errors.push(format!("Command tool {name}: {error:#}")),
-        }
-    }
-    (tools, errors)
 }
 
 pub fn render_argv(template: &[String], args: &Value) -> Result<Vec<String>, String> {

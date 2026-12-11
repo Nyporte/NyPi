@@ -749,7 +749,7 @@ impl<'s, 'p> Built<'s, 'p> {
                     call.at = rfc(start);
                     steps.push(Draft { start, end: at, span: call });
                 }
-                ActivationEvent::ToolResult { at, tool, call_id, arguments, output, duration_ms, is_error } => {
+                ActivationEvent::ToolResult { at, tool, call_id, arguments, output, duration_ms, is_error, task } => {
                     let at = ms_of(at).unwrap_or(act.created);
                     let start = at - *duration_ms as i64;
                     let summary = nypi_core::flight::argument_summary(arguments);
@@ -766,7 +766,8 @@ impl<'s, 'p> Built<'s, 'p> {
                     span.is_error = *is_error;
                     span.status = if *is_error { TraceStatus::Error } else { TraceStatus::Ok };
                     span.at = rfc(start);
-                    span.ref_id = super::planes::task_of(tool, arguments, output).or_else(|| Some(call_id.clone()));
+                    span.ref_id =
+                        super::planes::task_of(tool, arguments, task.as_deref()).or_else(|| Some(call_id.clone()));
                     if self.full {
                         span.detail = SpanPayload::Tool {
                             name: tool.clone(),
@@ -1626,7 +1627,7 @@ mod tests {
             &[
                 created(&home, 62, P0, "Build it", user_signal("Build it")),
                 ActivationEvent::Started { at: home.ago(62) },
-                tool(&home, 50, "start_task", json!({}), "Started task t-run (pulse p-run)."),
+                started(&home, 50, json!({}), "t-run", "p-run"),
             ],
         );
         home.task(TaskSpec {

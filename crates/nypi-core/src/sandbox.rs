@@ -127,17 +127,12 @@ pub fn profile(protected: &Protected) -> String {
     )
 }
 
-/// Bubblewrap's arguments for these protected paths: the system as it is (`--dev-bind / /`),
-/// then, over it, what may not be written mounted read-only and what may not be read masked (an
-/// empty folder over a folder, `/dev/null` over a file). Later mounts lie over earlier ones, so
-/// the run folder and the key files inside NyPi's home are masked after the home is made
-/// read-only. Only what exists can be mounted over; the rest is the guard's.
-pub fn bubblewrap_args(protected: &Protected) -> Vec<OsString> {
-    let (mut args, masks) = bubblewrap_parts(protected);
-    args.extend(masks);
-    args
-}
-
+/// Bubblewrap's arguments for these protected paths, in the two parts a command is given them
+/// in: the system as it is (`--dev-bind / /`) with what may not be written mounted read-only
+/// over it, then what may not be read masked (an empty folder over a folder, `/dev/null` over a
+/// file). Later mounts lie over earlier ones, so the run folder and the key files inside NyPi's
+/// home are masked after the home is made read-only. Only what exists can be mounted over; the
+/// rest is the guard's.
 fn bubblewrap_parts(protected: &Protected) -> (Vec<OsString>, Vec<OsString>) {
     // A session of its own, so a program cannot push keystrokes into the terminal NyPi was
     // started from (TIOCSTI).
@@ -679,7 +674,9 @@ mod tests {
         let secrets = vec![home.join("auth.json"), user_home.join(".env"), home.join("never-made.key")];
         let mut protected = Protected::from_parts(&home, Some(user_home.clone()), Vec::new(), secrets);
         protected.folders = vec![user_home.join(".agents/skills")];
-        let args: Vec<String> = bubblewrap_args(&protected).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let (mut args, masks) = bubblewrap_parts(&protected);
+        args.extend(masks);
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..5], ["--dev-bind", "/", "/", "--die-with-parent", "--new-session"]);
         let place = |needle: &[String]| args.windows(needle.len()).position(|w| w == needle);
         let text = |path: &Path| path.display().to_string();

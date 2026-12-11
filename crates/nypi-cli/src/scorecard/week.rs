@@ -379,7 +379,6 @@ mod tests {
             wake: Vec::new(),
             rating: verdict.map(|verdict| Rating { verdict, note: String::new(), at: at(10, "13:00") }),
             workspace: None,
-            waits: None,
             goal_id: None,
             spawned_by_activation: None,
             title: None,

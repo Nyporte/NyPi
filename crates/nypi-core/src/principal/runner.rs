@@ -1671,6 +1671,10 @@ pub(super) async fn log_steps(
                     logs.event(&id, &ActivationEvent::StimulatedChat { at: now(), stimulus });
                 }
                 let text: String = nypi_ai::text_of(&output.content).chars().take(LOGGED_OUTPUT_CHARS).collect();
+                // The task a `start_task` began is kept as the tool named it (decision D150).
+                let task = (tool_name == "start_task" && !output.is_error)
+                    .then(|| super::tools::started_task(&output).map(str::to_string))
+                    .flatten();
                 logs.event(
                     &id,
                     &ActivationEvent::ToolResult {
@@ -1681,6 +1685,7 @@ pub(super) async fn log_steps(
                         output: text,
                         duration_ms: duration_ms.unwrap_or(0),
                         is_error: output.is_error,
+                        task,
                     },
                 );
                 counted(steps.fetch_add(1, Ordering::SeqCst) + 1);

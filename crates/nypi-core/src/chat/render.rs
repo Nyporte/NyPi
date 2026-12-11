@@ -125,11 +125,20 @@ pub(super) fn attach_status(message: &mut Message, status: String) {
     }
 }
 
-/// What chat is asked to tell the user, as its turn begins.
+/// What chat is asked to tell the user, as the note its turn begins with.
+pub(super) fn stimulus_message(
+    prompts: &crate::prompt_book::PromptBook,
+    agent_name: &str,
+    stimulus: &Stimulus,
+) -> Message {
+    super::history::harness_note(&stimulus_note(prompts, agent_name, stimulus))
+}
+
+/// The words of that note, from the `chat-stimulus` prompt.
 /// `[tN]` citations are for the Principal's review of a worker's report (decision D87); the
 /// user opens the report and its evidence beneath the bubble instead (decision D114), so chat
 /// is never shown them.
-pub(super) fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
+fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, stimulus: &Stimulus) -> String {
     let facts: String =
         stimulus.must_convey.iter().map(|fact| format!("- {}", without_citations(fact))).collect::<Vec<_>>().join("\n");
     let headline = without_citations(&stimulus.headline);
@@ -280,7 +289,7 @@ pub(super) fn settled_note(status: &crate::status::RunStatus, answer: &str) -> M
         answer =
             format!("{}… [cut; the user saw all of it]", answer.chars().take(RESULT_CONTEXT_CHARS).collect::<String>());
     }
-    Message::user_text(format!(
+    super::history::harness_note(&format!(
         "[task result, already shown to the user · {}: {}]\n{answer}",
         status.kind.label(),
         status.text

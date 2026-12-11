@@ -84,19 +84,9 @@ pub struct ObserverOptions {
 /// Tool calls of a run the observer keeps in view.
 const DIGEST_LINES: usize = 40;
 
-/// The observer's question for one look.
-pub fn observer_prompt(instructions: &str, task: &ObservedTask, digest: &[String], compacted: bool) -> String {
-    let compacted_note =
-        compacted.then(|| crate::prompt_book::info("observer-compacted").expect("registered").builtin_text());
-    observer_prompt_with(instructions, task, digest, compacted_note)
-}
-
-fn observer_prompt_with(
-    instructions: &str,
-    task: &ObservedTask,
-    digest: &[String],
-    compacted_note: Option<&str>,
-) -> String {
+/// The observer's question for one look. `compacted_note` is what it is told when the run's
+/// context was just compacted (`observer-compacted`).
+fn observer_prompt(instructions: &str, task: &ObservedTask, digest: &[String], compacted_note: Option<&str>) -> String {
     let mut prompt = format!("{instructions}\n\nThe task:\n{}", clip(&task.goal));
     if let Some(brief) = task.brief.as_deref().filter(|b| !b.trim().is_empty()) {
         prompt.push_str(&format!("\n\nIts brief (brief.md):\n{}", brief.trim()));
@@ -164,12 +154,8 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
             let cancel = CancellationToken::new();
             let lines: Vec<String> = digest.iter().cloned().collect();
             let compacted_note = compacted.then(|| options.prompts.get("observer-compacted"));
-            let prompt = observer_prompt_with(
-                &options.prompts.get("observer"),
-                &(options.task)(),
-                &lines,
-                compacted_note.as_deref(),
-            );
+            let prompt =
+                observer_prompt(&options.prompts.get("observer"), &(options.task)(), &lines, compacted_note.as_deref());
             let system = options.prompts.get("observer-system");
             let prompts = options.prompts.clone();
             let (model, api_key) = options

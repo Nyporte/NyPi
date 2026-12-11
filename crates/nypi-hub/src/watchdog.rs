@@ -16,9 +16,9 @@ use std::time::Duration;
 use nypi_core::awake::AwakeClock;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
-use nypi_core::ledger::{self, Ledger, LedgerEvent, RESTART_LIMIT, TaskRecord, TaskState, process_alive};
+use nypi_core::ledger::{self, Ledger, LedgerEvent, RESTART_LIMIT, TaskRecord, TaskState};
 use nypi_core::schedule::ScheduleStore;
-use nypi_core::watchdog::{Finding, Wake, WatchdogSettings, check, check_waiting};
+use nypi_core::watchdog::{Finding, WatchdogSettings, check, check_waiting};
 
 use crate::jobs::{Jobs, Order};
 use crate::notify::{self, Notice, Notifier};
@@ -82,34 +82,7 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeC
     for task in tasks.values() {
         let finding = if task.state == TaskState::Waiting {
             let all = schedules.get_or_insert_with(|| ScheduleStore::new(paths.schedules()).load_all());
-            // What a line names exactly is read as named (decision D79); a plain id is a
-            // schedule's, or a background specialist's of a ledger written before decision D129.
-            let named = task.waits.as_ref().map(|predicate| predicate.tokens()).unwrap_or_default();
-            let wake = |id: &String| {
-                let token = named.iter().find(|token| token.id() == id).cloned();
-                match token.unwrap_or_else(|| nypi_core::ledger::WaitToken::of(id)) {
-                    // No process runs background delegations any more (decision D129).
-                    nypi_core::ledger::WaitToken::Delegation(_) => Wake::Gone,
-                    nypi_core::ledger::WaitToken::Schedule(id) => Wake::of(all.iter().find(|s| s.id == id)),
-                    nypi_core::ledger::WaitToken::Task(id) => match tasks.get(&id).map(|other| other.state) {
-                        Some(TaskState::Done) => Wake::Fired,
-                        Some(state) if !state.is_terminal() => Wake::Pending,
-                        // Failed, cancelled, or never recorded: it will not come through.
-                        _ => Wake::Gone,
-                    },
-                    // An approval is asked by a live process; with that process gone, nobody
-                    // can answer it any more.
-                    nypi_core::ledger::WaitToken::Approval(_) => {
-                        if process_alive(task.pid) {
-                            Wake::Pending
-                        } else {
-                            Wake::Gone
-                        }
-                    }
-                }
-            };
-            let wakes: Vec<Wake> = task.wake.iter().map(wake).collect();
-            check_waiting(task, &wakes)
+            check_waiting(task, all)
         } else {
             check(task, now, settings, awake)
         };
@@ -147,52 +120,22 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
     let state = |state, note: String| LedgerEvent::State { task: task.id.clone(), at: ledger::now(), state, note };
     Ok(Some(match finding {
         Finding::Continued { schedule } => {
-            // The work went on as a task of its own (the schedule's, or the review of the
-            // specialist's report), which reports for itself.
-            let note = match nypi_core::ledger::Awaited::of(&schedule) {
-                nypi_core::ledger::Awaited::Delegation(_) => {
-                    format!("continued when its specialists reported ({schedule})")
-                }
-                nypi_core::ledger::Awaited::Schedule(_) => format!("continued by schedule {schedule}, which fired"),
-            };
-            ledger.append(&state(TaskState::Done, note))?;
+            // The work went on as a task of its own, the schedule's, which reports for itself.
+            ledger.append(&state(TaskState::Done, format!("continued by schedule {schedule}, which fired")))?;
             return Ok(None);
-        }
-        Finding::Abandoned
-            if task
-                .wake
-                .iter()
-                .all(|id| matches!(nypi_core::ledger::Awaited::of(id), nypi_core::ledger::Awaited::Delegation(_))) =>
-        {
-            ledger.append(&state(
-                TaskState::BlockedOnUser,
-                "NyPi stopped before its specialist's report was reviewed".to_string(),
-            ))?;
-            (
-                AlertLevel::Warning,
-                format!(
-                    "Blocked: task {} handed work to a specialist in the background ({}) and waited for the report, \
-                     but NyPi stopped before Lucia reviewed it, so nothing will bring it back. Goal: {goal}. The \
-                     specialist's own task is in nypi tasks --all; ask Lucia to look at its result, or close this \
-                     with nypi tasks cancel {}.",
-                    task.id,
-                    task.note.trim_start_matches("Continuing:").trim(),
-                    task.id
-                ),
-            )
         }
         Finding::Abandoned => {
             let waited_on = task.wake.join(", ");
             ledger.append(&state(
                 TaskState::BlockedOnUser,
-                format!("its way back (schedule {waited_on}) was cancelled before it fired"),
+                format!("its way back (schedule {waited_on}) is gone without having fired"),
             ))?;
             (
                 AlertLevel::Warning,
                 format!(
-                    "Blocked: task {} said it would continue ({}) and waited on schedule {waited_on}, which was \
-                     cancelled before it fired, so nothing will bring it back. Goal: {goal}. Ask Lucia to pick it up, \
-                     or close it with nypi tasks cancel {}.",
+                    "Blocked: task {} said it would continue ({}) and waited on schedule {waited_on}, which is gone \
+                     without having fired, so nothing will bring it back. Goal: {goal}. Ask Lucia to pick it up, or \
+                     close it with nypi tasks cancel {}.",
                     task.id,
                     task.note.trim_start_matches("Continuing:").trim(),
                     task.id
@@ -288,53 +231,54 @@ mod tests {
         task
     }
 
-    /// A task that waits on a join of tasks goes on once every one of them came through, and
-    /// a race left by a ledger from before decision D129 is read as one.
+    /// Decision D150: a `Waiting` line of an older ledger that names more than schedules (a join
+    /// of tasks, a race of specialists in the background, each with its predicate in `on`) still
+    /// reads, and is judged by the one rule: none of what it names is a schedule left to fire, so
+    /// it goes to the user, once.
     #[tokio::test]
-    async fn a_join_of_tasks_is_waited_through_and_an_old_race_reads_as_one() {
-        use nypi_core::ledger::{WaitPredicate, WaitToken};
+    async fn an_older_ledgers_wait_on_more_than_schedules_reads_and_goes_to_the_user() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
         let ledger = Ledger::new(paths.ledger());
         let me = std::process::id();
         let dead = i32::MAX as u32 - 7;
         let (first, second) = (add(&ledger, me, 0, None), add(&ledger, me, 0, None));
-        let parent = add(&ledger, dead, 1, None);
-        let tokens: Vec<WaitToken> = [&first, &second].map(|task| WaitToken::Task(task.clone())).to_vec();
-        ledger
-            .append(&LedgerEvent::Waiting {
-                task: parent.clone(),
-                at: ledger::now(),
-                schedules: tokens.iter().map(|token| token.id().to_string()).collect(),
-                note: "Continuing: two parts are being done".into(),
-                on: Some(WaitPredicate::AllOf { tokens }),
-            })
-            .unwrap();
-        let end = |task: &TaskId, state| {
-            ledger.append(&LedgerEvent::State { task: task.clone(), at: ledger::now(), state, note: String::new() })
-        };
-        let settings = WatchdogSettings::default();
-        end(&first, TaskState::Done).unwrap();
-        run_once(&paths, &settings, &AwakeClock::default()).await;
-        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Waiting, "one of two is not through");
-        end(&second, TaskState::Done).unwrap();
-        run_once(&paths, &settings, &AwakeClock::default()).await;
-        assert_eq!(ledger.get(&parent).unwrap().state, TaskState::Done);
-
-        // An old line's race of background delegations: nobody runs them now.
-        let old = add(&ledger, dead, 1, None);
-        let line = format!(
-            r#"{{"event":"waiting","task":"{}","at":"{}","schedules":["d-1","d-2"],"note":"Continuing: racing","on":{{"type":"anyOf","tokens":[{{"kind":"delegation","id":"d-1"}},{{"kind":"delegation","id":"d-2"}}]}}}}"#,
-            old.0,
-            ledger::now()
-        );
+        let joined = add(&ledger, dead, 1, None);
+        let raced = add(&ledger, dead, 1, None);
+        let older = [
+            format!(
+                r#"{{"event":"waiting","task":"{}","at":"{}","schedules":["{}","{}"],"note":"Continuing: two parts are being done","on":{{"type":"allOf","tokens":[{{"kind":"task","id":"{}"}},{{"kind":"task","id":"{}"}}]}}}}"#,
+                joined.0,
+                ledger::now(),
+                first.0,
+                second.0,
+                first.0,
+                second.0
+            ),
+            format!(
+                r#"{{"event":"waiting","task":"{}","at":"{}","schedules":["d-1","d-2"],"note":"Continuing: racing","on":{{"type":"anyOf","tokens":[{{"kind":"delegation","id":"d-1"}},{{"kind":"delegation","id":"d-2"}}]}}}}"#,
+                raced.0,
+                ledger::now()
+            ),
+        ];
         let mut file = std::fs::OpenOptions::new().append(true).open(paths.ledger()).unwrap();
-        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        for line in older {
+            std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        }
         drop(file);
-        assert_eq!(ledger.get(&old).unwrap().state, TaskState::Waiting, "the old line reads");
+        for task in [&joined, &raced] {
+            assert_eq!(ledger.get(task).unwrap().state, TaskState::Waiting, "the old line reads");
+        }
+        assert_eq!(ledger.get(&joined).unwrap().wake, [first.0.clone(), second.0.clone()]);
+
+        let settings = WatchdogSettings::default();
         let reports = run_once(&paths, &settings, &AwakeClock::default()).await.reports;
-        assert!(reports.iter().any(|(_, m)| m.contains(&old.0) && m.starts_with("Blocked:")), "{reports:?}");
-        assert_eq!(ledger.get(&old).unwrap().state, TaskState::BlockedOnUser);
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        for task in [&joined, &raced] {
+            assert!(reports.iter().any(|(_, m)| m.contains(&task.0) && m.starts_with("Blocked:")), "{reports:?}");
+            assert_eq!(ledger.get(task).unwrap().state, TaskState::BlockedOnUser);
+        }
+        assert!(run_once(&paths, &settings, &AwakeClock::default()).await.reports.is_empty(), "said once");
     }
 
     #[tokio::test]
@@ -460,7 +404,6 @@ mod tests {
                 at: ledger::now(),
                 schedules: vec![schedule.clone()],
                 note: note.into(),
-                on: None,
             };
             ledger.append(&waiting).unwrap();
             (task, schedule)
@@ -498,7 +441,7 @@ mod tests {
     }
 
     /// A task of a ledger from before decision D129 that waits on a specialist working in the
-    /// background goes to the user: no process runs one any more.
+    /// background goes to the user: its id names no schedule, so nothing is left to fire.
     #[tokio::test]
     async fn a_task_waiting_on_a_background_specialist_goes_to_the_user() {
         let home = tempfile::tempdir().unwrap();
@@ -510,7 +453,6 @@ mod tests {
             at: ledger::now(),
             schedules: vec!["d-builder".into()],
             note: "Continuing: the builder is building the site".into(),
-            on: None,
         };
         ledger.append(&waiting).unwrap();
         let settings = WatchdogSettings::default();

@@ -54,8 +54,9 @@ fn last_said(ctx: &Context) -> String {
 fn chat_model() -> FauxProvider {
     FauxProvider::answering(|ctx| {
         let said = last_said(ctx);
-        Some(if said.starts_with("[The Principal asks you") {
-            FauxResponse::text(said.lines().nth(1).unwrap_or("Done."))
+        Some(if said.contains("[The Principal asks you") {
+            let mut after_opening = said.lines().skip_while(|line| !line.starts_with("[The Principal asks you"));
+            FauxResponse::text(after_opening.nth(1).unwrap_or("Done."))
         } else if ctx.tools.is_empty() {
             FauxResponse::text("Let me look first.\n[[LOOKUP]]")
         } else {

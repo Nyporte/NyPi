@@ -92,18 +92,10 @@ impl Specialist {
         text
     }
 
-    /// Whether it can run: a native profile, or why not.
-    pub fn native(&self) -> anyhow::Result<()> {
-        match self.profile.kind {
-            SpecialistKind::Native => Ok(()),
-            SpecialistKind::External => bail!("{} is not run: {EXTERNAL_RETIRED}", self.name),
-        }
-    }
-
-    /// Runtime options for a run in `cwd`, as a child of `parent` when delegated.
-    pub fn native_options(&self, cwd: &Path, parent: Option<TaskId>) -> anyhow::Result<RuntimeOptions> {
-        self.native()?;
-        Ok(RuntimeOptions {
+    /// Runtime options for a run in `cwd`, as a child of `parent` when delegated. Every
+    /// specialist there is, is native: a profile of the retired kind never loads (`load`).
+    pub fn native_options(&self, cwd: &Path, parent: Option<TaskId>) -> RuntimeOptions {
+        RuntimeOptions {
             cwd: cwd.to_path_buf(),
             model: self.profile.model.clone(),
             thinking: self.profile.thinking.as_deref().and_then(nypi_ai::ThinkingLevel::parse),
@@ -115,7 +107,7 @@ impl Specialist {
             // Delegation is one level deep.
             no_delegation: true,
             ..Default::default()
-        })
+        }
     }
 
     /// Append one line about a finished run; the next run reads it. Scrubbed before it is cut,
@@ -251,7 +243,8 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let dir = create(&paths, "analyst").unwrap();
         let analyst = find(&paths, work.path(), "analyst").unwrap();
-        assert!(analyst.native_options(work.path(), None).is_ok());
+        let options = analyst.native_options(work.path(), None);
+        assert_eq!((options.agent_name.as_deref(), options.no_delegation), (Some("analyst"), true));
         let status =
             RunStatus { kind: crate::status::StatusKind::Done, text: "checked the numbers".into(), synthesized: false };
         let scrubber = LiveScrubber::fixed(nypi_vault::secrets::SecretScrubber::new([(

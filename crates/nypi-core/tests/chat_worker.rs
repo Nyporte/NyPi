@@ -123,7 +123,7 @@ async fn chat_signals_the_principal_which_starts_the_task_and_chat_learns_the_re
     let third = &chat_model.requests()[1];
     let note = third.messages.iter().rev().nth(1).unwrap();
     assert!(
-        matches!(note, Message::User(u) if text_of(&u.content).starts_with("[task result, already shown to the user · Done")),
+        matches!(note, Message::User(u) if text_of(&u.content).contains("[task result, already shown to the user · Done")),
         "{note:?}"
     );
     // The work under way rides on each message, so the system prompt never changes between

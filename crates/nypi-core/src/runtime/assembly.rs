@@ -883,7 +883,6 @@ impl Runtime {
             owner,
             ledger,
             task,
-            // Started by an external-specialist run: file this runtime's tasks under it.
             specialists: fitting.specialists,
             vault: fitting.vault,
             roster: fitting.roster,
