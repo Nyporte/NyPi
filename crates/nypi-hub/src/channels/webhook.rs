@@ -24,6 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nypi_core::config::{Paths, WebhookSettings};
 use nypi_core::pulse::PulseSource;
+use nypi_hub_proto::{Command, Origin, Prompt};
 use nypi_vault::secrets::{Handle, Secret, SecretStore};
 use nypi_vault::vault::{INBOX, Vault, WriteMode};
 use serde::{Deserialize, Serialize};
@@ -243,13 +244,13 @@ impl IngestWebhookChannel {
         };
         log(&format!("webhook: filed {} ({} attachment(s))", saved.note, saved.attachments.len()));
         // Saved first, so it is kept whatever becomes of the task; the task is nobody's words.
-        let taken = port.send(json!({
-            "type": "prompt",
-            "message": filing_task(&self.prompts, &saved, &envelope),
-            "source": PulseSource::module(NAME),
-            "origin": "inbox",
-            "note": saved.note,
-        }));
+        let prompt = Prompt {
+            source: serde_json::to_value(PulseSource::module(NAME)).ok(),
+            origin: Some(Origin::Inbox),
+            note: Some(saved.note.clone()),
+            ..Prompt::said(filing_task(&self.prompts, &saved, &envelope))
+        };
+        let taken = port.send(nypi_hub_proto::Request::new(None, Command::Prompt(prompt)));
         (StatusCode::OK, json!({ "saved": saved.note, "attachments": saved.attachments, "taskStarted": taken }))
     }
 

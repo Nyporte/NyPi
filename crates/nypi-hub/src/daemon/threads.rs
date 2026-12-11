@@ -22,7 +22,7 @@ pub(crate) enum Role {
 pub(crate) struct Thread {
     pub(super) hub: Arc<Hub>,
     /// The only strong sender of the thread's input: taking it away closes the input.
-    pub(super) commands: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    pub(super) commands: Mutex<Option<mpsc::UnboundedSender<Request>>>,
     /// When an interface last attached or sent something.
     pub(super) used: Mutex<Instant>,
     /// The protocol loop; it hands back what its last reflections had to say.
@@ -73,7 +73,7 @@ impl Thread {
         if conversation && let Some(link) = runtime.board_link() {
             let _ = hub.board_viewed.set(link.viewers());
         }
-        let (commands, inbox) = mpsc::unbounded_channel::<String>();
+        let (commands, inbox) = mpsc::unbounded_channel::<Request>();
         let teller = Teller {
             paths: runtime.paths.clone(),
             notifier,
@@ -139,9 +139,9 @@ impl Thread {
         self.hub.works()
     }
 
-    /// Give the runtime a command line. False when the thread is closed.
-    pub(crate) fn send(&self, line: String) -> bool {
-        self.commands.lock().unwrap().as_ref().is_some_and(|commands| commands.send(line).is_ok())
+    /// Give the runtime a command, typed as it is (decision D155). False when the thread is closed.
+    pub(crate) fn send(&self, request: Request) -> bool {
+        self.commands.lock().unwrap().as_ref().is_some_and(|commands| commands.send(request).is_ok())
     }
 
     pub(crate) fn port(&self) -> Port {

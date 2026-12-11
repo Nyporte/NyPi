@@ -13,7 +13,7 @@ use std::time::Duration;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use nypi_core::config::Paths;
-use serde_json::json;
+use nypi_hub_proto::{Command, Request};
 
 use self::app::{App, Level};
 use crate::client::{Link, message, new_id};
@@ -91,7 +91,7 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
     let mut lost = false;
     while !app.quit {
         for command in app.out.drain(..) {
-            link.send(command).await?;
+            link.send(&command).await?;
         }
         terminal.draw(|frame| view::draw(frame, &app))?;
         tokio::select! {
@@ -142,7 +142,7 @@ fn on_key(app: &mut App, key: KeyEvent) {
             if app.busy() || app.approval.is_some() {
                 // Stopping the run denies what it was waiting for; each question goes by its own
                 // close, which the hub sends.
-                app.send(json!({ "id": new_id(), "type": "abort" }));
+                app.send(Request::new(Some(new_id()), Command::Abort));
                 app.notice(Level::Warn, "Aborting");
             } else {
                 app.quit = true;
@@ -191,20 +191,19 @@ fn submit(app: &mut App) {
         Typed::Leave => app.quit = true,
         Typed::Local(note) => app.notice(Level::Info, note),
         Typed::Command(command) => {
-            match command["type"].as_str() {
-                Some("approval_response") => {
-                    let approved = command["approved"] == true;
-                    app.notice(Level::Info, if approved { "Approved" } else { "Denied" });
+            match &command.command {
+                Command::ApprovalResponse { approved, .. } => {
+                    app.notice(Level::Info, if *approved { "Approved" } else { "Denied" });
                 }
-                Some("abort") => {
+                Command::Abort => {
                     app.notice(Level::Warn, if app.busy() { "Stopping what runs" } else { "Nothing is running" });
                 }
-                Some("follow_up") => {
-                    app.user(command["message"].as_str().unwrap_or_default());
+                Command::FollowUp { message } => {
+                    app.user(message);
                     app.notice(Level::Info, "Queued for when the task ends");
                 }
-                Some("prompt") => {
-                    let said = command["message"].as_str().unwrap_or_default().to_string();
+                Command::Prompt(prompt) => {
+                    let said = prompt.message.clone();
                     match said.starts_with(['/', '!']) {
                         // A command's answer comes back as a notice; it is not something said.
                         true => {
@@ -220,7 +219,7 @@ fn submit(app: &mut App) {
                 }
                 _ => {}
             }
-            app.send(command);
+            app.send(*command);
         }
     }
 }
@@ -264,7 +263,7 @@ impl Typing {
             return;
         }
         self.sent = draft.clone();
-        app.out.push(json!({ "type": "typing", "text": draft }));
+        app.out.push(Request::new(None, Command::Typing { text: draft }));
     }
 }
 
@@ -272,6 +271,7 @@ impl Typing {
 mod tests {
     use super::*;
     use nypi_hub::records::{Hello, LaneSummary};
+    use serde_json::json;
 
     /// The terminal closing ends the loop, which puts the terminal back, rather than the process
     /// (decision D136).
@@ -301,7 +301,7 @@ mod tests {
             app.entries
         );
         on_key(&mut app, ctrl_c);
-        assert_eq!((app.out.pop().unwrap()["type"].clone(), app.quit), (json!("abort"), false));
+        assert_eq!((app.out.pop().unwrap().command, app.quit), (Command::Abort, false));
 
         let settled = json!({ "type": "agent_settled", "lane": "t-1", "task": "t-1", "aborted": true });
         app.on_record(&serde_json::from_value(settled).unwrap());

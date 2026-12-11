@@ -27,17 +27,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nypi_agent::AgentEvent;
-use nypi_ai::StreamEvent;
+use nypi_ai::{Message, StreamEvent};
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::retry::RetryNotice;
-use nypi_hub_proto::ExchangeTracker;
+use nypi_hub_proto::{Command, ExchangeTracker};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::{CHANNEL_ID, Port, log};
-use crate::records::{Disposition, FromHub, HubRecord, Response, RunEvent};
+use crate::records::{Disposition, FromHub, HubRecord, Response, RunEvent, said_of};
 use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, spawn_poller};
 use live::LiveReply;
 use nypi_core::attachments::{self, UserAttachment};
@@ -272,9 +272,8 @@ impl Channel {
             };
         };
         let (id, ask) = self.asks.remove(index);
-        let delivered = self.port.send(json!({
-            "type": "approval_response", "id": ask, "approved": answer.approve, "reason": answer.reason,
-        }));
+        let answer_is = Command::ApprovalResponse { id: ask, approved: answer.approve, reason: answer.reason };
+        let delivered = self.port.send(nypi_hub_proto::Request::new(None, answer_is));
         match (delivered, answer.approve) {
             (false, _) => format!("#{id} stopped waiting before your answer arrived."),
             (true, true) => format!("Approved #{id}."),
@@ -350,8 +349,8 @@ impl Channel {
             "" => return,
             "/start" => format!("Hi, I'm {}. Send me a task or a question. /help lists commands.", self.agent_name),
             "/abort" | "/stop" if self.works() => {
-                self.port
-                    .send(json!({ "id": format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple()), "type": "abort" }));
+                let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
+                self.port.send(nypi_hub_proto::Request::new(Some(id), Command::Abort));
                 "Stopping.".into()
             }
             "/abort" | "/stop" => "Nothing is running.".into(),
@@ -459,20 +458,24 @@ impl Channel {
             self.to_each(chats, sources).await;
         }
         if let Some(note) = crate::records::settled_note(settled) {
-            self.to_each(chats, &note).await;
+            self.to_each(chats, &note.sentence()).await;
         }
     }
 
-    /// The hub's answer to a message `chat` sent as a command.
+    /// The hub's answer to a message `chat` sent as a command, when the record does not say it in
+    /// the shared wording.
     async fn response(&mut self, chat: i64, response: &Response) {
-        if !response.success {
-            let why = response.error.as_deref().unwrap_or("the hub gave no reason");
-            return self.send(chat, &format!("Not taken: {why}")).await;
-        }
         // A command's output; a message's answer is chat's reply, which follows.
         if response.disposition() == Some(Disposition::Handled) {
             let output = response.output().unwrap_or_default();
             self.send(chat, if output.trim().is_empty() { "Done." } else { output }).await;
+        }
+    }
+
+    /// What `record` says, in the wording every front end shares, to `chats`.
+    async fn say_to(&mut self, chats: &[i64], record: &HubRecord) {
+        if let Some(wording) = said_of(record) {
+            self.to_each(chats, &wording.sentence()).await;
         }
     }
 
@@ -481,6 +484,8 @@ impl Channel {
         // The chats it is for: those whose own messages it came of.
         let chats = self.exchanges.observe(record).of;
         match &record.body {
+            FromHub::Response(response) if !response.success => self.say_to(&chats, record).await,
+            FromHub::ChatFailed(_) => self.say_to(&chats, record).await,
             FromHub::Response(response) => {
                 for chat in chats {
                     self.response(chat, response).await;
@@ -511,10 +516,6 @@ impl Channel {
             FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if chat_said && !self.live.is_empty() => {
                 self.finish_live().await;
             }
-            FromHub::ChatFailed(failed) => {
-                let next = if failed.delegated { " Your message went on to the Principal as you said it." } else { "" };
-                self.to_each(&chats, &format!("The chat model did not answer ({}).{next}", failed.error)).await;
-            }
             FromHub::ApprovalRequest(asked) => {
                 let body = format!(".\n{}: {}\nWhy approval is needed: {}", asked.tool, asked.summary, asked.reason);
                 self.ask(asked.id.clone(), body).await;
@@ -532,13 +533,15 @@ impl Channel {
             FromHub::TaskReport(settled) => self.report(&chats, settled).await,
             // What a worker does and writes on the way waits for its report.
             _ if !chat_said => {}
-            // A reply of chat's that did not stream, and a retry that holds one up.
-            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. }))
-            | FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. })) => {
-                if let (false, Some(text)) = (chats.is_empty(), crate::records::show(record, true)) {
-                    self.to_each(&chats, &text).await;
+            // A reply of chat's that did not stream.
+            FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { message: Message::Assistant(reply) })) => {
+                let text = reply.text();
+                if !text.trim().is_empty() {
+                    self.to_each(&chats, text.trim()).await;
                 }
             }
+            // A retry that holds one up.
+            FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. })) => self.say_to(&chats, record).await,
             _ => {}
         }
     }
@@ -1060,7 +1063,7 @@ mod tests {
             .await;
         assert_eq!(channel.exchanges.keys(), [7], "under review: the Principal's words come later");
         let sent = sent.lock().unwrap().clone();
-        assert_eq!(sent, [(42, "error: the model went away".to_string())]);
+        assert_eq!(sent, [(42, "Error: the model went away".to_string())]);
     }
 
     /// Chat's reply streams into the chat it answers, and no other (decision D136).
@@ -1185,9 +1188,11 @@ mod tests {
             mime_type: "image/png".into(),
             bytes: 26,
         };
-        let line = crate::link::message_with("tg-1", "", std::slice::from_ref(&attachment));
+        let line =
+            serde_json::to_value(crate::link::message_with("tg-1", "", std::slice::from_ref(&attachment))).unwrap();
         assert_eq!((line["type"].as_str(), line["message"].as_str()), (Some("prompt"), Some("")));
         assert_eq!(line["attachments"][0]["path"], "attachments/photo-big.jpg");
-        assert!(crate::link::message_with("tg-2", "hi", &[]).get("attachments").is_none());
+        let words = serde_json::to_value(crate::link::message_with("tg-2", "hi", &[])).unwrap();
+        assert!(words.get("attachments").is_none());
     }
 }

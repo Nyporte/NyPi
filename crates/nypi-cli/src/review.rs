@@ -14,6 +14,7 @@ use nypi_core::global_review::cadence;
 use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::PulseSource;
 use nypi_core::review_log::{Outcome, PassLog};
+use nypi_hub_proto::Origin;
 
 /// Which review was asked for by hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +28,10 @@ pub enum Review {
 impl Review {
     /// Where it came from, as the hub's protocol names it and every ledger and trace kept since
     /// the command was `nypi dmn` holds it.
-    fn origin(self) -> &'static str {
+    fn origin(self) -> Origin {
         match self {
-            Review::Whole => "dmn",
-            Review::GoalsFirst => "goals",
+            Review::Whole => Origin::Review,
+            Review::GoalsFirst => Origin::GoalsReview,
         }
     }
 
@@ -98,8 +99,7 @@ fn came_to(outcome: Outcome) -> &'static str {
 /// hub runs here): no review runs then (`no_principal`). A hub that has a review under way
 /// already refuses a second, which is the error handed back.
 pub async fn asked(paths: &Paths, review: Review) -> anyhow::Result<Option<i32>> {
-    let source = serde_json::to_value(review.source())?;
-    let taken = crate::client::ask_review(paths, &review.words(paths), &source, review.origin()).await?;
+    let taken = crate::client::ask_review(paths, &review.words(paths), &review.source(), review.origin()).await?;
     if taken {
         println!("The review was handed to the hub's Principal; what it has to tell you comes through chat.");
     }

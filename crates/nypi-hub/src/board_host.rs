@@ -9,8 +9,7 @@
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use nypi_hub_proto::AmbientFocus;
-use serde_json::json;
+use nypi_hub_proto::{AmbientFocus, Command, Request};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::daemon::PrimaryStream;
@@ -99,7 +98,7 @@ impl Voice {
     /// The draft the user is writing (decision D120), for the hub to get ready on.
     pub fn typing(&self, text: &str) {
         if let Some(primary) = self.primary.upgrade() {
-            primary.say(json!({ "type": "typing", "text": text }), None);
+            primary.say(Request::new(None, Command::Typing { text: text.to_string() }), None);
         }
     }
 }

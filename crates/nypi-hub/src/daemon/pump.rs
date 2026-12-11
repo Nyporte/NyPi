@@ -120,10 +120,8 @@ impl Hub {
     }
 
     /// A command on its way to the runtime: an answered approval is no longer waiting.
-    pub(super) fn note_command(&self, command: &Value) {
-        if command["type"] == "approval_response"
-            && let Some(id) = command["id"].as_str()
-        {
+    pub(super) fn note_command(&self, command: &Command) {
+        if let Command::ApprovalResponse { id, .. } = command {
             self.approvals.lock().unwrap().remove(id);
         }
     }
@@ -143,18 +141,18 @@ impl Hub {
 pub struct Port {
     pub(super) hub: Arc<Hub>,
     /// Weak, so that closing a thread closes its input whoever still holds a port.
-    pub(super) commands: mpsc::WeakUnboundedSender<String>,
+    pub(super) commands: mpsc::WeakUnboundedSender<Request>,
 }
 
 impl Port {
     /// Send a command to the runtime. False when the daemon is stopping. A command with an id
     /// is the channel's: what it starts or steers, the channel relays to the owner itself.
-    pub fn send(&self, command: Value) -> bool {
-        self.hub.note_command(&command);
-        if let Some(id) = command["id"].as_str() {
+    pub fn send(&self, request: Request) -> bool {
+        self.hub.note_command(&request.command);
+        if let Some(id) = request.id.as_ref().and_then(Value::as_str) {
             self.hub.relayed.lock().unwrap().insert(id.to_string());
         }
-        self.commands.upgrade().is_some_and(|commands| commands.send(command.to_string()).is_ok())
+        self.commands.upgrade().is_some_and(|commands| commands.send(request).is_ok())
     }
 
     pub fn records(&self) -> broadcast::Receiver<Arc<Outgoing>> {
@@ -197,7 +195,7 @@ pub(super) struct Teller {
     pub(super) notifier: Notifier,
     pub(super) notify: nypi_core::config::NotifySettings,
     /// The thread's own input: a question denied for want of anyone to answer is answered here.
-    pub(super) commands: mpsc::WeakUnboundedSender<String>,
+    pub(super) commands: mpsc::WeakUnboundedSender<Request>,
 }
 
 impl Teller {
@@ -220,9 +218,9 @@ impl Teller {
 
     /// Answer a question in the thread, as an interface would.
     fn answer(&self, id: &str, approved: bool, reason: Option<String>) {
-        let answer = json!({ "type": "approval_response", "id": id, "approved": approved, "reason": reason });
+        let answer = Command::ApprovalResponse { id: id.to_string(), approved, reason };
         if let Some(commands) = self.commands.upgrade() {
-            let _ = commands.send(answer.to_string());
+            let _ = commands.send(Request::new(None, answer));
         }
     }
 }

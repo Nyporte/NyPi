@@ -4,17 +4,19 @@
 //! done there; every record of the conversation comes back, whoever asked. Serde only, like
 //! `nypi-node-proto`: an interface on a phone needs nothing else of NyPi to speak it.
 //!
-//! The framing is one JSON object per line, as before. `ToHub` names the lines that are NyPi's
-//! own (the first line of a connection, a change of focus); every other line an interface sends
-//! is an RPC command record (`prompt`, `steer`, `abort`, `get_state`, ...), which `Command` reads
-//! the common part of. A line of an older interface that does not say where it is still reads:
-//! its focus is the one its connection attached with. What the hub sends back is a `Record`
-//! (`from_hub.rs`): every record the hub makes, typed, and a run's own events as the run said them.
+//! The framing is one JSON object per line, as before. `ToHub` names the lines that are about the
+//! connection (its first line, a change of focus); every other line an interface sends is a
+//! `Request` (`command.rs`, decision D155): Pi's RPC command records and NyPi's own, typed. A
+//! line of an older interface that does not say where it is still reads: its focus is the one its
+//! connection attached with. What the hub sends back is a `Record` (`from_hub.rs`): every record
+//! the hub makes, typed, and a run's own events as the run said them.
 
 use std::path::PathBuf;
 
+mod command;
 mod exchange;
 mod from_hub;
+pub use command::*;
 pub use exchange::{ExchangeTracker, Observed};
 pub use from_hub::*;
 
@@ -126,28 +128,6 @@ impl ToHub {
     }
 }
 
-/// The part of an RPC command record the hub reads for every command: its name, and where the
-/// owner was when they sent it, when the line says.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Command {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub focus: Option<AmbientFocus>,
-}
-
-/// The commands that ask for work, which is done where their sender is.
-pub const FOCUSED_COMMANDS: [&str; 4] = ["prompt", "steer", "follow_up", "bash"];
-
-/// Put `focus` on a command record that asks for work and does not say where from.
-pub fn with_focus(mut command: Value, focus: &AmbientFocus) -> Value {
-    let asks = command["type"].as_str().is_some_and(|kind| FOCUSED_COMMANDS.contains(&kind));
-    if asks && command.get("focus").is_none_or(Value::is_null) {
-        command["focus"] = serde_json::to_value(focus).unwrap_or(Value::Null);
-    }
-    command
-}
-
 /// A task of the conversation, as the hub lists it for an interface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -216,14 +196,8 @@ mod tests {
             serde_json::to_value(ToHub::attach(Some(&focus), true)).unwrap(),
             json!({ "type": "attach", "cwd": "/srv/app", "node": "mini", "answers": true, "role": "interface" })
         );
-        // An RPC command is not one of NyPi's own lines; its focus rides along when it has one.
-        let prompt = json!({ "type": "prompt", "message": "hi" });
-        assert_eq!(ToHub::read(&prompt), None);
-        let stamped = with_focus(prompt, &focus);
-        let command: Command = serde_json::from_value(stamped.clone()).unwrap();
-        assert_eq!((command.kind.as_str(), command.focus.as_ref()), ("prompt", Some(&focus)));
-        assert_eq!(with_focus(stamped.clone(), &AmbientFocus { device: None, cwd: "/x".into() }), stamped, "kept");
-        assert!(with_focus(json!({ "type": "get_state" }), &focus).get("focus").is_none(), "only what asks for work");
+        // A command is not a line about the connection.
+        assert_eq!(ToHub::read(&json!({ "type": "prompt", "message": "hi" })), None);
     }
 
     #[test]

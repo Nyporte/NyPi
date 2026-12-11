@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{AmbientFocus, LaneSummary, TaskSummary};
+use crate::{AmbientFocus, LaneSummary, Origin, TaskSummary};
 
 /// Which part of the conversation a record comes from, when it is not the protocol's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -165,7 +165,7 @@ pub enum FromHub<E = PlainEvent> {
     ActivationQueued {
         activation: String,
         #[serde(default)]
-        origin: Option<String>,
+        origin: Option<Origin>,
     },
     /// An activation of the Principal ended: its entry of the decision journal.
     ActivationFinished(ActivationFinished),
@@ -427,9 +427,9 @@ impl Response {
 /// A prompt that is not the user's words, as interfaces are told of it before it runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourcedPrompt {
-    /// Where it came from (`timer`, `goals`, `report`, `inbox`, `dmn`).
+    /// Where it came from.
     #[serde(default)]
-    pub origin: Option<String>,
+    pub origin: Option<Origin>,
     /// The pulse source it runs as.
     #[serde(default)]
     pub source: Value,

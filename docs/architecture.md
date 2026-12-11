@@ -93,7 +93,7 @@ Notable module folders:
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes, and a text replaced with the version before it kept), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
 | `nypi-ai/src/providers/` | One adapter per wire, each keeping only what its wire says differently; `common.rs` is what they share (reading an event stream, failing a reply, safe tool ids, the temperature rule; decision D126) |
 | `nypi-core/prompts/` | Every built-in prompt as `<name>.md` (`chat.md`, `principal.md`, `worker.md`, rules, framing, passes, nudges; all registered in `prompt_book.rs`, decision D108) |
-| `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: lines, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `three_planes.rs` (chat, the Principal, and the workers: every conversation, decision D152), `worker_only.rs` (the worker alone: the RPC mode and a job's thread); `rpc.rs` is its stdio |
+| `nypi-hub/src/shell/` | The protocol shell every thread speaks (decision D123): `mod.rs` (the one loop: typed commands, responses, approvals, alerts and hints, drafts, join answers, slash commands' outcome, the queue of sourced prompts; the `Planes` trait), `records.rs` (the records built from the runtime's values), `three_planes.rs` (chat, the Principal, and the workers: every conversation, decision D152), `worker_only.rs` (the worker alone: the RPC mode and a job's thread); `rpc.rs` is its stdio |
 | `nypi-hub/src/daemon/` | `mod.rs` (the socket, the process, the hub's service and what stops with it), `network.rs` (how machines and browsers reach the hub: the direct listeners and addresses, mDNS, the entry, browsers' requests; one task the service drops, decision D130), `primary.rs` (the one conversation), `threads.rs`, `pump.rs`, `hosted.rs` (the hub a terminal holds, decision D153), `remote.rs` (what a machine's link may do), `door.rs` (how many unrecognized connections are served at once, decision D134), `entry.rs` (the hub at the relay), `handover.rs` (a move), `peer.rs`, `heartbeat.rs`; the tests in `tests.rs`, `network_tests.rs`, `handover_tests.rs` |
 | `nypi-hub/src/nodes/` | The register of nodes (§4.9, decision D130): `mod.rs` (what is known of each device, which link each is on, `DeviceLookup`), `link.rs` (one node's link from its hello to its end, the node socket), `routing.rs` (calls, cancels, questions, and updates over the device's current link; a device by its name), `acp.rs` (ACP sessions and their Fabric requests), `tests/` |
 | `nypi-node/src/` | The node (§4.9): `lib.rs`, `link.rs`, `journal.rs`, `frame.rs` (what it says, kept to a line), `lines.rs` (the one bounded line reader, decision D134), `accept.rs` (taking connections past a passing error), `harness.rs`, `fabric_mcp.rs`, `identity.rs` |
@@ -684,9 +684,23 @@ goes through the home's one hub. A model, thinking level, tool set, session (`--
 so, when a hub runs already; `-c` goes on with the hub's conversation, which is the one there is. `--on <device>
 --at <folder>` works through a running hub only.
 
-**One command language** (decision D72, `nypi-hub/src/protocol.rs`). A command record becomes a typed `HubCommand`
-once, where it arrives, and one protocol shell handles it (`nypi-hub/src/shell/`, decision D123), whatever runs
-behind it: parsing a line and the response envelope (`data` only when there is some), the approvals waiting on the
+**One command language** (decisions D72, D155). Every command is a `nypi_hub_proto::Command` (`command.rs`), with
+Pi's field names and an `id` beside them (`Request`): Pi's `prompt`, `steer`, `follow_up`, `clear_queue`, `abort`,
+`abort_retry`, `abort_bash`, `bash`, and `get_state`, NyPi's `approval_response`, `typing`, and `admin` (whose `input`
+is a `Hidden`, never shown by `Debug`), and Pi's runtime commands as the line came (`Command::Runtime`), which
+`protocol::RuntimeCommand` reads by Pi's names, a value that does not read taken as none so the command says what it
+needs. A prompt carries its `focus`, its `attachments`, and, when it is not the user's words, its `source`, `origin`
+(`Origin`: `timer`, `inbox`, `dmn` for a review, `goals` for one with the goals first, or a word kept as it came),
+`cause`, and `note`. The hub's senders in process (the jobs, the handover, the board's voice, Telegram, the webhook,
+the pump's answer for nobody) and the terminals build it typed and hand it over as it is (`Thread::send`,
+`Port::send`, `PrimaryStream::say`); a line from the hub's socket, a talk link, or `nypi rpc`'s stdin is read into it
+once (`Request::read`), and one that is no command is refused, to whoever sent it only, under its id and type with
+what does not read. The daemon looks for its own lines first (`ToHub`) and puts a connection's focus on a prompt or
+`bash` that names none (`Command::from_focus`). A sourced prompt's origin is read once, in `protocol::Sourced::handed`,
+into what it is to the Principal (`principal::handed::Kind`: a schedule, material, or a review), which decides
+whether the Principal takes it and what it wakes with. One protocol shell handles every command
+(`nypi-hub/src/shell/`, decision D123), whatever runs behind it: the response envelope (`data` only when there is
+some), the approvals waiting on the
 user (shown and resolved under the Inspector's id), alerts and memory hints, drafts (`typing`, published as the
 thread's front end), what is answered at once whatever runs (join answers, `/abort` and `/stop`, `/task`, and `/quit`,
 decision D136), the commands that run beside the loop and what a slash or `!` command came to, what
@@ -720,7 +734,8 @@ protocol record it cannot parse is still `Unknown`, never taken for a run's even
 is what it always was, a record without a trace included. The shell builds records typed (`shell/records.rs`), the pump, the jobs, and the Telegram
 channel match on them in the process, and each is serialized once, where it leaves for an interface
 (`records::Outgoing`, whose line is made at most once however many read it). `link.rs` reads each line once into the same
-types and says NyPi's own lines as `ToHub`. Nothing is turned into JSON and read back on the way (decision D150): a
+types, says a connection's lines as `ToHub`, and writes each command once from its `Request`. Nothing is turned into
+JSON and read back on the way (decisions D150, D155): a
 prompt's `response` says how it was taken as a `Taken` (the `Disposition`, a handled prompt's output, the activation
 a prompt handed to the Principal began), made typed by whoever answers, and an activation's end is made from the
 Principal's decision field by field (`shell/records.rs`, `activation_finished`), the rest of the journal's entry
@@ -747,6 +762,17 @@ from their records; `Hello::busy` is the conversation's own run or any of them. 
 its session's that is resumed, a prompt nobody typed that the Principal does not decide) is the task whose records
 name no lane, and the tracker says whether one is under way (`own_run`), from the greeting on (`busy` with no lane at
 work): nothing keeps a flag for it beside the tracker.
+
+**One wording of what a record says** (decision D155, `nypi-hub/src/records.rs`). `said_of` words a record once, for
+the line-based terminal, `nypi send`, the full-screen UI, and Telegram: a tool step, an approval or join request, an
+alert, a retry, a summary of older context, a reflection, a prompt nobody typed (by its `Origin`), records lost to a
+slow reader, a task's start and a pool task's end, a review that sent a report back, a reply set aside, chat's
+failure, and a refused or queued prompt. It is a `Wording`: a `Tone` (a step, an aside, something that asks the
+user, a warning, a failure) and the words with no brackets and a small first letter; `settled_note` is the same for a
+run's error or derived status, and `Observed::notes` for what one interface saw (a question answered elsewhere, a join
+request gone). Each front end adds only its frame: the terminal brackets and colours it, `nypi send` marks a step
+with `·` and brackets the rest, the full-screen UI and Telegram write it as a sentence. A reply, a run's report, and
+the terminal's own frame of a run's end are drawn by each front end as it likes.
 
 **One conversation state for both terminals** (decision D128, `nypi-cli/src/conversation.rs`). The line-based
 terminal and the full-screen UI read the records through one `Conversation`: what was asked here and what the pool
@@ -2503,7 +2529,7 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
 - **The hub's commands from a personal machine** (decision D96). The stores are the hub's, so on a personal node
   `tasks`, `goals`, `memory`, `portrait`, `schedule`, `specialists`, `reflections`, `review`,
   `notices`, `trace`, `eval --list`, `devices`, and `secrets` go to the hub: a `talk` link whose first line is
-  `{"type": "admin", "argv": [...]}` (`HubCommand::Admin`). `daemon/remote.rs` runs it before anything reaches the
+  `{"type": "admin", "argv": [...]}` (`Command::Admin`). `daemon/remote.rs` runs it before anything reaches the
   conversation, for a personal peer only, and only when `protocol::admin_allowed` names it (`ADMIN_COMMANDS`; not what
   starts a run or asks for a review, such as `goals review`, `specialists run`, `review run`,
   `tasks resume`, or a benchmark run). A command's older name is read as the one it has now before the table is

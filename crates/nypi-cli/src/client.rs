@@ -14,17 +14,16 @@ use std::io::BufRead;
 
 use nypi_agent::AgentEvent;
 use nypi_core::config::Paths;
-use nypi_core::inspector::{Alert, AlertLevel, call_summary};
+use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::runtime::RuntimeEvent;
 use nypi_hub::link::MAX_RECORD;
-use nypi_hub::records::{Disposition, FromHub, Hello, HubRecord, Response, RunEvent, Settled};
-use nypi_hub_proto::ExchangeTracker;
+use nypi_hub::records::{Disposition, FromHub, Hello, HubRecord, Response, RunEvent, Settled, Tone, Wording, said_of};
+use nypi_hub_proto::{Command, ExchangeTracker, Hidden, Request};
 use nypi_node::lines::read_line;
-use serde_json::json;
 use tokio::sync::mpsc;
 
 pub use nypi_hub::link::{Left, Link, ask_review, hub_session, message, new_id, to_daemon};
-pub use nypi_hub::records::{settled_note, show};
+pub use nypi_hub::records::settled_note;
 
 use crate::conversation::{Answering, Conversation, Typed};
 use crate::render::Renderer;
@@ -125,7 +124,7 @@ async fn send_over(link: &mut Link, text: &str, wait: bool) -> anyhow::Result<i3
     let mut answer = Answer::new(&link.hello);
     let id = new_id();
     answer.exchange.sent(id.clone(), ());
-    link.send(message(&id, text)).await?;
+    link.send(&message(&id, text)).await?;
     while let Some(record) = link.next().await? {
         for said in answer.take(&record, wait || hosts) {
             match said {
@@ -176,17 +175,17 @@ impl Answer {
         match &record.body {
             // Not of any one exchange: shown to whoever is there once the message was taken.
             FromHub::ApprovalRequest(_) | FromHub::Alert(_) if self.exchange.following() => {
-                said.extend(show(record, false).map(Said::Note));
+                said.extend(said_of(record).map(noted));
             }
             FromHub::DaemonLagged { .. } if !self.exchange.following() => {
-                said.extend(show(record, false).map(Said::Note));
+                said.extend(said_of(record).map(noted));
                 said.push(Said::Note("The result may be among them. Check: nypi tasks".into()));
                 self.code = Some(1);
                 return said;
             }
             _ if observed.of.is_empty() => return said,
             FromHub::Response(response) => {
-                self.taken(response, wait, &mut said);
+                self.taken(record, response, wait, &mut said);
                 return said;
             }
             FromHub::ChatSettled(settled) => {
@@ -199,14 +198,11 @@ impl Answer {
                     said.push(if result { Said::Result(text) } else { Said::Note(text) });
                 }
             }
-            FromHub::ChatFailed(failed) => {
-                said.push(Said::Note(format!("The chat model did not answer: {}", failed.error)));
+            FromHub::ChatFailed(_) => {
+                said.extend(said_of(record).map(noted));
                 self.failed = true;
             }
-            FromHub::TaskReviewed(reviewed) if !reviewed.accepted => {
-                let round = reviewed.round;
-                said.push(Said::Note(format!("[the report fell short; sent back to the worker (round {round})]")));
-            }
+            FromHub::TaskReviewed(reviewed) if !reviewed.accepted => said.extend(said_of(record).map(noted)),
             // The Principal reviews this settlement first: its words, or the report it lets
             // stand, are the result.
             FromHub::AgentSettled(settled) if settled.under_review() => {}
@@ -214,9 +210,11 @@ impl Answer {
                 said.extend(settled_lines(settled));
                 self.failed = settled.failed();
             }
-            // Chat's own steps only answer, or hand work on; the worker's are the work.
+            // Chat's own steps only answer, or hand work on; the worker's are the work. A task's
+            // start and a review that let a report stand lead to the result, which is said itself.
             _ if record.is_chat() => {}
-            _ => said.extend(show(record, false).map(Said::Note)),
+            FromHub::TaskStarted { .. } | FromHub::TaskReviewed(_) => {}
+            _ => said.extend(said_of(record).map(noted)),
         }
         if over {
             self.code = Some(i32::from(self.failed));
@@ -224,10 +222,9 @@ impl Answer {
         said
     }
 
-    fn taken(&mut self, response: &Response, wait: bool, said: &mut Vec<Said>) {
+    fn taken(&mut self, record: &HubRecord, response: &Response, wait: bool, said: &mut Vec<Said>) {
         if !response.success {
-            let why = response.error.as_deref().unwrap_or("no reason was given");
-            said.push(Said::Note(format!("Not taken: {why}")));
+            said.extend(said_of(record).map(noted));
             self.code = Some(1);
             return;
         }
@@ -249,13 +246,38 @@ impl Answer {
 fn settled_lines(settled: &Settled) -> Vec<Said> {
     let answer = settled.answer().map(|answer| Said::Result(answer.trim_end().to_string()));
     let sources = settled.sources.as_ref().map(|sources| Said::Result(format!("\n{sources}")));
-    let note = settled_note(settled).map(Said::Note);
+    let note = settled_note(settled).map(noted);
     answer.into_iter().chain(sources).chain(note).collect()
 }
 
-pub(crate) fn excerpt(text: &str, limit: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > limit { format!("{}…", line.chars().take(limit).collect::<String>()) } else { line }
+/// A record's words as `nypi send` prints them on the way: a step marked, the rest in brackets.
+fn noted(wording: Wording) -> Said {
+    Said::Note(match wording.tone {
+        Tone::Step => format!("· {}", wording.text),
+        _ => format!("[{}]", wording.text),
+    })
+}
+
+/// The colour the line-based terminal gives words of each weight.
+fn colour(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Step | Tone::Aside => "2",
+        Tone::Asks => "1;33",
+        Tone::Warns => "33",
+        Tone::Fails => "31",
+    }
+}
+
+/// Words in the line-based terminal's frame: in brackets, coloured by their weight.
+fn bracketed(renderer: &mut Renderer, wording: &Wording) {
+    renderer.note(colour(wording.tone), &format!("[{}]", wording.text));
+}
+
+/// What `record` says, in the line-based terminal's frame, when it says anything.
+fn say(renderer: &mut Renderer, record: &HubRecord) {
+    if let Some(wording) = said_of(record) {
+        bracketed(renderer, &wording);
+    }
 }
 
 /// Draw a record of the chat module: her reply as it is written. Chat's own tool calls only
@@ -283,16 +305,12 @@ fn draw_chat(renderer: &mut Renderer, record: &HubRecord) {
 /// stays back until its report, which is shown whole when the task settles.
 fn draw_worker(renderer: &mut Renderer, record: &HubRecord) {
     match runtime_event(record) {
-        Some(RuntimeEvent::Agent { event: AgentEvent::ToolExecutionStart { tool_name, arguments, .. } }) => {
-            let summary = excerpt(&call_summary(&tool_name, &arguments), 140);
-            renderer.note("2", &format!("  · task: {tool_name} {summary}"));
-        }
-        Some(RuntimeEvent::Agent { event: AgentEvent::ToolExecutionEnd { tool_name, output, .. } })
-            if output.is_error =>
-        {
-            renderer.note("33", &format!("  ✗ task: {tool_name} failed"));
-        }
-        Some(RuntimeEvent::Agent { .. }) | None => {}
+        Some(RuntimeEvent::Agent { .. }) => match said_of(record) {
+            Some(Wording { tone: Tone::Step, text }) => renderer.note("2", &format!("  · task: {text}")),
+            Some(Wording { tone, text }) => renderer.note(colour(tone), &format!("  ✗ task: {text}")),
+            None => {}
+        },
+        None => {}
         Some(other) => renderer.handle(&other),
     }
 }
@@ -349,7 +367,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
     if let Some(text) = first.filter(|text| !text.trim().is_empty()) {
         let command = message(&new_id(), &text);
         conversation.sending(&command);
-        link.send(command).await?;
+        link.send(&command).await?;
     } else if conversation.ready() {
         prompt(&renderer);
     }
@@ -384,7 +402,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     Typed::Local(text) => renderer.note("2", &text),
                     Typed::Command(command) => {
                         conversation.sending(&command);
-                        link.send(command).await?;
+                        link.send(&command).await?;
                     }
                 }
             }
@@ -395,7 +413,7 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     break 0;
                 }
                 renderer.note("33", "[stopping what runs; Ctrl-C again when idle leaves]");
-                link.send(json!({ "id": new_id(), "type": "abort" })).await?;
+                link.send(&Request::new(Some(new_id()), Command::Abort)).await?;
             }
         }
     };
@@ -406,19 +424,19 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
 }
 
 /// Draw one record in the line-based terminal. True when it ends something, so the prompt is
-/// shown again once nothing more is coming.
+/// shown again once nothing more is coming. What a record says is worded once, by the hub
+/// (`said_of`); this adds the brackets and the colour.
 fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversation::Observed) -> bool {
     // A task of the pool: its start and its end are said; what several do on the way would only
     // interleave. True at its end, as below.
-    if let Some(lane) = &record.lane {
+    if record.lane.is_some() {
         match &record.body {
-            FromHub::TaskStarted { task, .. } => {
-                renderer.note("2", &format!("[task {lane} started] {}", excerpt(task, 120)));
-            }
+            FromHub::TaskStarted { .. } => say(renderer, record),
             FromHub::AgentSettled(settled) => {
-                let review = if settled.under_review() { " · under review" } else { "" };
-                renderer.note("1;36", &format!("── task {lane} {}{review} ──", settled.kind()));
-                if let Some(answer) = settled.answer().filter(|_| review.is_empty()) {
+                if let Some(wording) = said_of(record) {
+                    renderer.note("1;36", &format!("── {} ──", wording.text));
+                }
+                if let Some(answer) = settled.answer().filter(|_| !settled.under_review()) {
                     println!("{}", answer.trim_end());
                 }
                 return true;
@@ -431,16 +449,10 @@ fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversat
         // Somebody else's words (another terminal, a chat) are shown; one's own are not echoed.
         renderer.note("2", &format!("‹ {text}"));
     }
+    for wording in observed.notes() {
+        bracketed(renderer, &wording);
+    }
     match &record.body {
-        FromHub::TaskReviewed(reviewed) => {
-            if !reviewed.accepted {
-                let round = reviewed.round;
-                renderer.note("2", &format!("[the report fell short; sent back to the worker (round {round})]"));
-            } else if let Some(task) = reviewed.task.as_ref().filter(|_| reviewed.said) {
-                renderer.note("2", &format!("[full report: nypi tasks show {task}]"));
-            }
-            true
-        }
         FromHub::TaskReport(settled) => {
             // Accepted without words of chat's own: the worker's report, whole (D19).
             if let Some(answer) = settled.answer() {
@@ -451,10 +463,6 @@ fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversat
             }
             true
         }
-        FromHub::TaskStarted { task, .. } => {
-            renderer.note("2", &format!("[task started] {}", excerpt(task, 160)));
-            false
-        }
         FromHub::ChatSettled(_) => {
             renderer.end_block();
             true
@@ -463,31 +471,12 @@ fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversat
         // they stopped it, or because it failed half way and is told anew (D133).
         FromHub::ChatCancelled => {
             renderer.end_block();
-            renderer.note("2", "[that reply was set aside]");
+            say(renderer, record);
             false
-        }
-        FromHub::ChatFailed(failed) => {
-            renderer.note("31", &format!("[chat model failed: {}]", failed.error));
-            let next = if failed.delegated {
-                "[passed your message straight to the worker]"
-            } else {
-                "[the worker is busy; say it again once the chat model is back, or /abort the task]"
-            };
-            renderer.note("33", next);
-            true
         }
         FromHub::ApprovalRequest(_) => {
-            if let Some(line) = show(record, true) {
-                renderer.note("1;33", &line);
-                renderer.note("1;33", "  y approves, n denies (or /deny why not)");
-            }
-            false
-        }
-        FromHub::ApprovalResolved { .. } => {
-            if let Some(approved) = observed.elsewhere {
-                let verdict = if approved { "approved" } else { "denied" };
-                renderer.note("33", &format!("[{verdict} elsewhere]"));
-            }
+            say(renderer, record);
+            renderer.note("1;33", "  y approves, n denies (or /deny why not)");
             false
         }
         // The questions still waiting stay: a task beside this run may have asked them, and
@@ -507,42 +496,31 @@ fn draw(renderer: &mut Renderer, record: &HubRecord, observed: &crate::conversat
                 renderer.note("2", sources);
             }
             if let Some(note) = settled_note(settled) {
-                renderer.note("33", &note);
+                bracketed(renderer, &note);
             }
             true
         }
-        FromHub::Response(response) if !response.success => {
-            renderer.note("33", &format!("[{}]", response.error.as_deref().unwrap_or("refused")));
+        FromHub::Response(response) if response.success && response.disposition() == Some(Disposition::Handled) => {
+            renderer.note("2", response.output().unwrap_or_default());
             true
         }
-        FromHub::Response(response) => match response.disposition() {
-            Some(nypi_hub::records::Disposition::Handled) => {
-                renderer.note("2", response.output().unwrap_or_default());
-                true
-            }
-            Some(nypi_hub::records::Disposition::Queued) => {
-                renderer.note("2", "[queued for when the task ends]");
-                false
-            }
-            _ => false,
-        },
+        FromHub::Response(response) => {
+            say(renderer, record);
+            !response.success
+        }
+        FromHub::TaskReviewed(_) | FromHub::ChatFailed(_) => {
+            say(renderer, record);
+            true
+        }
         // A machine or a browser asks to join (decision D93): answered here as anywhere.
-        FromHub::JoinRequest(_) => {
-            if let Some(line) = show(record, true) {
-                renderer.note("1;33", &line);
-            }
-            false
-        }
-        FromHub::JoinResolved { .. } => {
-            if let Some(name) = &observed.join_gone {
-                renderer.note("2", &format!("[the join request of {name} was answered, or expired]"));
-            }
-            false
-        }
-        FromHub::DaemonLagged { .. } | FromHub::Reflection { .. } | FromHub::SourcedPrompt(_) => {
-            if let Some(line) = show(record, true) {
-                renderer.note("2", &line);
-            }
+        FromHub::TaskStarted { .. }
+        | FromHub::JoinRequest(_)
+        | FromHub::DaemonLagged { .. }
+        | FromHub::Reflection { .. }
+        | FromHub::SourcedPrompt(_)
+        | FromHub::ApprovalResolved { .. }
+        | FromHub::JoinResolved { .. } => {
+            say(renderer, record);
             false
         }
         _ => {
@@ -575,7 +553,7 @@ pub async fn admin(
 ) -> anyhow::Result<(String, i32)> {
     let settings = nypi_hub::mesh::read(paths);
     let linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, reach).await?;
-    carry(linked.read, linked.write, json!({ "type": "admin", "argv": argv, "input": input })).await
+    carry(linked.read, linked.write, Command::Admin { argv, input: input.map(Hidden), cwd: None }).await
 }
 
 /// Run `argv` on the hub of this machine over its socket (decision D153), as typed in `cwd`.
@@ -586,17 +564,18 @@ pub async fn admin_over(
     cwd: Option<&std::path::Path>,
 ) -> anyhow::Result<(String, i32)> {
     let (read, write) = socket.into_split();
-    let line = json!({ "type": "admin", "argv": argv, "input": input, "cwd": cwd });
-    carry(tokio::io::BufReader::new(read), write, line).await
+    let command = Command::Admin { argv, input: input.map(Hidden), cwd: cwd.map(std::path::Path::to_path_buf) };
+    carry(tokio::io::BufReader::new(read), write, command).await
 }
 
-/// Say `line` and read until the hub's answer: its text and exit code.
+/// Say `command` and read until the hub's answer: its text and exit code.
 async fn carry(
     mut read: impl tokio::io::AsyncBufRead + Unpin,
     mut write: impl tokio::io::AsyncWrite + Unpin,
-    line: serde_json::Value,
+    command: Command,
 ) -> anyhow::Result<(String, i32)> {
     use tokio::io::AsyncWriteExt;
+    let line = serde_json::to_string(&Request::new(None, command))?;
     write.write_all(format!("{line}\n").as_bytes()).await?;
     write.flush().await?;
     loop {
@@ -621,6 +600,7 @@ fn admin_result(line: &str) -> Option<(String, i32)> {
 mod tests {
     use super::*;
     use nypi_ai::providers::faux::{FauxProvider, FauxResponse};
+    use serde_json::json;
 
     #[test]
     fn the_greeting_says_where_and_what() {
@@ -819,12 +799,13 @@ mod tests {
 
         // The protocol is the daemon's: chat answers a message and hands the work on, the task's
         // question is put to this interface, and the answer is told to everyone showing it.
-        link.send(message("m1", "push it")).await.unwrap();
+        link.send(&message("m1", "push it")).await.unwrap();
         assert_eq!(next_of(&mut link, "response").await["data"]["disposition"], "started");
         assert_eq!(next_of(&mut link, "chat_settled").await["reply"], "On it.");
         let asked = next_of(&mut link, "approval_request").await;
         assert_eq!(asked["summary"], "echo would git push");
-        link.send(json!({ "type": "approval_response", "id": asked["id"], "approved": true })).await.unwrap();
+        let id = asked["id"].as_str().unwrap().to_string();
+        link.send(&Request::new(None, Command::ApprovalResponse { id, approved: true, reason: None })).await.unwrap();
         let resolved = next_of(&mut link, "approval_resolved").await;
         assert_eq!((resolved["id"].clone(), resolved["approved"].clone()), (asked["id"].clone(), json!(true)));
         assert_eq!(next_of(&mut link, "agent_settled").await["status"]["text"], "pushed.");

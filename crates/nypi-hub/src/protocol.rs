@@ -1,129 +1,84 @@
-//! The commands a thread of the hub takes, typed once where they arrive (decision D72). An
-//! interface sends one JSON object per line (Pi's RPC command records, plus NyPi's own); `parse`
-//! turns it into a `HubCommand`, and the hub's one protocol shell (`shell`, decision D123)
-//! handles it, whatever planes are behind it. The runtime's own commands (models, the session
-//! tree, compaction, statistics) are carried out by one function, `RuntimeCommand::run`, on
-//! whichever runtime the planes hold: directly between runs, or on the worker once it is idle.
-//! JSON stays at the edge: records going out are built, typed, in `shell` (decision D128).
+//! What the hub makes of the commands a thread takes (decisions D72, D155). Every command comes
+//! typed (`nypi_hub_proto::Command`): built so by the hub's senders in process, read once where a
+//! line arrives. The shell (`shell`, decision D123) matches on it, whatever planes are behind it;
+//! here is what it needs beyond the wire: a prompt that is not the user's words as the hub takes
+//! it (`Sourced`), the runtime's own commands read from Pi's lines and carried out by one
+//! function, `RuntimeCommand::run`, on whichever runtime the planes hold, and the hub's own
+//! commands for the user's machines (`Admin`). JSON stays at the edge: records going out are
+//! built, typed, in `shell` (decision D128).
 
 use std::path::Path;
 
 use nypi_agent::QueueMode;
 use nypi_ai::{Message, ThinkingLevel};
+use nypi_core::attachments::UserAttachment;
 use nypi_core::place::Focus;
+use nypi_core::principal::handed::Kind;
+use nypi_core::pulse::{PulseId, PulseSource};
 use nypi_core::runtime::Runtime;
+pub use nypi_hub_proto::Hidden;
+use nypi_hub_proto::{AmbientFocus, Attachment, Origin, Prompt};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// How a prompt sent while a run is under way joins it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Behavior {
-    /// Into the next turn.
-    Steer,
-    /// When the run would otherwise end.
-    FollowUp,
-}
-
-/// A prompt that is not the user's own words: a fired schedule, a review asked for by hand, a
-/// module's (`"source"` on a `prompt` command). It runs as a task of its own, named for where it
-/// came from, after whatever is running, unless it is the Principal's to decide.
+/// A prompt that is not the user's words (`source` on a `prompt`): a fired schedule, a review
+/// asked for by hand, material handed in. It runs as a task of its own, named for where it came
+/// from, after whatever is running, unless it is the Principal's to decide (`handed`).
 #[derive(Debug)]
 pub(crate) struct Sourced {
     /// Its words. Only a Global Duty Review may come without any (decision D145): the review has
     /// instructions of its own, and what is handed in follows them.
     pub(crate) text: String,
-    pub(crate) source: nypi_core::pulse::PulseSource,
-    /// The task's origin in the ledger (`timer`, `goals`), when it differs from the front end's.
-    pub(crate) origin: Option<String>,
-    /// The pulse that led to it (`"cause"`): the timer firing in the hub, for the causal chain.
-    pub(crate) cause: Option<nypi_core::pulse::PulseId>,
-    /// Where it works (`"focus"`): the place its schedule or task recorded.
+    pub(crate) source: PulseSource,
+    /// Where it came from, as the ledger and the records name it.
+    pub(crate) origin: Option<Origin>,
+    /// The pulse that led to it: the timer firing in the hub, for the causal chain.
+    pub(crate) cause: Option<PulseId>,
+    /// Where it works: the place its schedule or task recorded.
     pub(crate) focus: Option<Focus>,
-    /// The vault note material handed in was saved as (`"note"`, the inbound webhook's).
+    /// The vault note material handed in was saved as (the inbound webhook's).
     pub(crate) note: Option<String>,
 }
 
 impl Sourced {
-    pub(crate) fn read(command: &Value) -> Result<Self, String> {
-        use nypi_core::pulse::PulseSource;
-        let source = serde_json::from_value::<PulseSource>(command["source"].clone())
+    /// The prompt, as from `source`; why not, when it may not run.
+    pub(crate) fn read(prompt: Prompt, source: Value) -> Result<Self, String> {
+        let source = serde_json::from_value::<PulseSource>(source)
             .map_err(|error| format!("source is not a pulse source: {error}"))?;
         if matches!(source, PulseSource::UserInput { .. } | PulseSource::UserTyping { .. }) {
             return Err("a sourced prompt cannot claim to be the user's".into());
         }
-        let text = command["message"].as_str().unwrap_or_default().to_string();
-        let origin = command["origin"].as_str().map(str::to_string);
-        if text.trim().is_empty() && !nypi_core::principal::handed::asks_review(origin.as_deref()) {
+        let Prompt { message, focus, origin, cause, note, .. } = prompt;
+        let sourced =
+            Sourced { text: message, source, origin, cause: cause.map(PulseId), focus: focus.map(place), note };
+        if sourced.text.trim().is_empty() && sourced.handed() != Some(Kind::Review) {
             return Err("message is required".into());
         }
-        let cause = command["cause"].as_str().map(|id| nypi_core::pulse::PulseId(id.to_string()));
-        Ok(Sourced {
-            text,
-            source,
-            origin,
-            cause,
-            focus: focus_of(command),
-            note: command["note"].as_str().map(str::to_string),
-        })
+        Ok(sourced)
+    }
+
+    /// What it is to the Principal when it is the Principal's to decide (decision D85): a fired
+    /// schedule, material handed in, a Global Duty Review asked for by hand. None for anything
+    /// else, which runs as a task.
+    pub(crate) fn handed(&self) -> Option<Kind> {
+        match self.origin.as_ref()? {
+            Origin::Timer => Some(Kind::Schedule),
+            Origin::Inbox => Some(Kind::Material),
+            Origin::Review | Origin::GoalsReview => Some(Kind::Review),
+            Origin::Other(_) => None,
+        }
     }
 }
 
-/// One command, as the shell handles it.
-#[derive(Debug)]
-pub(crate) enum HubCommand {
-    /// The owner's words, and where they were when they said them (decision D79).
-    Prompt {
-        text: String,
-        behavior: Option<Behavior>,
-        focus: Option<Focus>,
-        /// What the user attached (decision D141), by vault path; why not, when the line's list
-        /// does not read. The shell checks each against the vault before anything is said.
-        attachments: Result<Vec<nypi_core::attachments::UserAttachment>, String>,
-    },
-    /// A prompt that is not the owner's words (`"source"`): a fired schedule, a review asked for.
-    Sourced(Result<Sourced, String>),
-    Steer(String),
-    FollowUp(String),
-    ClearQueue,
-    Abort,
-    AbortRetry,
-    AbortBash,
-    /// The user's own shell command (`bash`), shown to the model unless excluded.
-    Bash {
-        command: Option<String>,
-        exclude: bool,
-        /// Where its sender is: the command runs there.
-        focus: Option<Focus>,
-    },
-    Answer {
-        id: String,
-        approved: bool,
-        reason: Option<String>,
-    },
-    /// The draft being typed, for recall.
-    Typing(String),
-    GetState,
-    Runtime(RuntimeCommand),
-    /// One of the hub's own commands (decision D96), on a connection of its own: from a personal
-    /// machine's talk link (`daemon/remote.rs`) or this machine's socket (decision D153), run
-    /// before anything reaches the conversation; a loop that gets one refuses it. `cwd` is the
-    /// folder it was typed in, read only from this machine's socket.
-    Admin {
-        argv: Vec<String>,
-        input: Option<Hidden>,
-        cwd: Option<std::path::PathBuf>,
-    },
-    Unknown,
+/// Where a command was sent from, as the place a run works at.
+pub(crate) fn place(focus: AmbientFocus) -> Focus {
+    Focus { device: focus.device, folder: focus.cwd.display().to_string() }
 }
 
-/// What an admin command reads in place of a terminal (the value of `secrets set`): never shown,
-/// not even by `Debug`.
-#[derive(Clone)]
-pub struct Hidden(pub String);
-
-impl std::fmt::Debug for Hidden {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Hidden(..)")
-    }
+/// A file the user attached, as the stores name it; the shell checks it against the vault.
+pub(crate) fn attachment(attached: Attachment) -> UserAttachment {
+    let Attachment { path, name, mime_type, bytes } = attached;
+    UserAttachment { path, name, mime_type, bytes }
 }
 
 /// The hub's commands a personal machine may have run on the hub (decision D96), by the name
@@ -287,32 +242,81 @@ impl Admin {
     }
 }
 
-/// A command the runtime itself carries out, with nothing running.
-#[derive(Debug)]
+/// One of Pi's runtime commands, carried out with nothing running: read from the line as it came
+/// (`Command::Runtime`), by Pi's names. A value that does not read is kept as none, for the
+/// command to say what it needs.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum RuntimeCommand {
     NewSession,
-    SetModel { provider: String, model_id: String },
+    SetModel {
+        #[serde(default)]
+        provider: String,
+        #[serde(default, rename = "modelId")]
+        model_id: String,
+    },
     GetAvailableModels,
-    SetThinkingLevel(Option<ThinkingLevel>),
+    SetThinkingLevel {
+        #[serde(default, deserialize_with = "lenient")]
+        level: Option<ThinkingLevel>,
+    },
     GetAvailableThinkingLevels,
     Compact,
-    SetAutoRetry(Option<bool>),
-    SetAutoCompaction(Option<bool>),
-    SetQueueMode { follow_up: bool, mode: Option<QueueMode> },
+    SetAutoRetry {
+        #[serde(default, deserialize_with = "lenient")]
+        enabled: Option<bool>,
+    },
+    SetAutoCompaction {
+        #[serde(default, deserialize_with = "lenient")]
+        enabled: Option<bool>,
+    },
+    SetSteeringMode {
+        #[serde(default, deserialize_with = "lenient")]
+        mode: Option<QueueMode>,
+    },
+    SetFollowUpMode {
+        #[serde(default, deserialize_with = "lenient")]
+        mode: Option<QueueMode>,
+    },
     CycleModel,
     CycleThinkingLevel,
     GetSessionStats,
-    ExportHtml(Option<String>),
-    SwitchSession(Option<String>),
-    Fork(Option<String>),
+    ExportHtml {
+        #[serde(default, rename = "outputPath", deserialize_with = "lenient")]
+        output_path: Option<String>,
+    },
+    SwitchSession {
+        #[serde(default, rename = "sessionPath", deserialize_with = "lenient")]
+        session_path: Option<String>,
+    },
+    Fork {
+        #[serde(default, rename = "entryId", deserialize_with = "lenient")]
+        entry_id: Option<String>,
+    },
     Clone,
     GetForkMessages,
-    GetEntries(Option<String>),
+    GetEntries {
+        #[serde(default, deserialize_with = "lenient")]
+        since: Option<String>,
+    },
     GetTree,
-    SetSessionName(String),
+    SetSessionName {
+        #[serde(default, deserialize_with = "lenient")]
+        name: Option<String>,
+    },
     GetMessages,
     GetLastAssistantText,
     GetCommands,
+    /// None of Pi's: the shell answers that it does not know it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A field read as what it should be, or as none (as the hub always read Pi's fields).
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 impl RuntimeCommand {
@@ -322,8 +326,8 @@ impl RuntimeCommand {
         matches!(
             self,
             RuntimeCommand::NewSession
-                | RuntimeCommand::SwitchSession(_)
-                | RuntimeCommand::Fork(_)
+                | RuntimeCommand::SwitchSession { .. }
+                | RuntimeCommand::Fork { .. }
                 | RuntimeCommand::Clone
         )
     }
@@ -348,8 +352,11 @@ impl RuntimeCommand {
                 let models: Vec<_> = runtime.registry.all().iter().filter(|m| auth.model_key(m).is_some()).collect();
                 Ok(Some(json!({ "models": models })))
             }
-            RuntimeCommand::SetThinkingLevel(Some(level)) => runtime.set_thinking(level).map(|_| None).map_err(failed),
-            RuntimeCommand::SetThinkingLevel(None) => Err("Unknown thinking level".into()),
+            RuntimeCommand::SetThinkingLevel { level: Some(level) } => {
+                runtime.set_thinking(level).map(|_| None).map_err(failed)
+            }
+            RuntimeCommand::SetThinkingLevel { level: None } => Err("Unknown thinking level".into()),
+            RuntimeCommand::Unknown => Err("Unknown command".into()),
             RuntimeCommand::GetAvailableThinkingLevels => {
                 let levels: Vec<&str> =
                     runtime.model().supported_thinking_levels().iter().map(|l| l.as_str()).collect();
@@ -360,19 +367,24 @@ impl RuntimeCommand {
                 runtime.compact("rpc", &tx).await.map_err(failed)?;
                 Ok(Some(json!({ "messageCount": runtime.agent.messages.len() })))
             }
-            RuntimeCommand::SetAutoRetry(Some(enabled)) => {
+            RuntimeCommand::SetAutoRetry { enabled: Some(enabled) } => {
                 runtime.set_auto_retry(enabled).map(|()| None).map_err(failed)
             }
-            RuntimeCommand::SetAutoCompaction(Some(enabled)) => {
+            RuntimeCommand::SetAutoCompaction { enabled: Some(enabled) } => {
                 runtime.set_auto_compaction(enabled).map(|()| None).map_err(failed)
             }
-            RuntimeCommand::SetAutoRetry(None) | RuntimeCommand::SetAutoCompaction(None) => {
+            RuntimeCommand::SetAutoRetry { enabled: None } | RuntimeCommand::SetAutoCompaction { enabled: None } => {
                 Err("enabled must be true or false".into())
             }
-            RuntimeCommand::SetQueueMode { follow_up, mode: Some(mode) } => {
-                runtime.set_queue_mode(follow_up, mode).map(|()| None).map_err(failed)
+            RuntimeCommand::SetSteeringMode { mode: Some(mode) } => {
+                runtime.set_queue_mode(false, mode).map(|()| None).map_err(failed)
             }
-            RuntimeCommand::SetQueueMode { mode: None, .. } => Err("mode must be \"all\" or \"one-at-a-time\"".into()),
+            RuntimeCommand::SetFollowUpMode { mode: Some(mode) } => {
+                runtime.set_queue_mode(true, mode).map(|()| None).map_err(failed)
+            }
+            RuntimeCommand::SetSteeringMode { mode: None } | RuntimeCommand::SetFollowUpMode { mode: None } => {
+                Err("mode must be \"all\" or \"one-at-a-time\"".into())
+            }
             RuntimeCommand::CycleModel => {
                 let cycled = runtime.cycle_model().map_err(failed)?;
                 Ok(Some(cycled.map_or(Value::Null, |(model, level, scoped)| {
@@ -384,20 +396,20 @@ impl RuntimeCommand {
                 Ok(Some(level.map_or(Value::Null, |l| json!({ "level": l.as_str() }))))
             }
             RuntimeCommand::GetSessionStats => Ok(Some(json!(runtime.session_stats()))),
-            RuntimeCommand::ExportHtml(path) => {
-                let path = runtime.export_html(path.as_deref()).map_err(failed)?;
+            RuntimeCommand::ExportHtml { output_path } => {
+                let path = runtime.export_html(output_path.as_deref()).map_err(failed)?;
                 Ok(Some(json!({ "path": path })))
             }
-            RuntimeCommand::SwitchSession(Some(path)) => {
+            RuntimeCommand::SwitchSession { session_path: Some(path) } => {
                 runtime.switch_session(Path::new(&path)).map_err(failed)?;
                 Ok(Some(json!({ "cancelled": false })))
             }
-            RuntimeCommand::SwitchSession(None) => Err("sessionPath is required".into()),
-            RuntimeCommand::Fork(Some(entry)) => {
+            RuntimeCommand::SwitchSession { session_path: None } => Err("sessionPath is required".into()),
+            RuntimeCommand::Fork { entry_id: Some(entry) } => {
                 let text = runtime.fork(&entry).map_err(failed)?;
                 Ok(Some(json!({ "text": text, "cancelled": false })))
             }
-            RuntimeCommand::Fork(None) => Err("entryId is required".into()),
+            RuntimeCommand::Fork { entry_id: None } => Err("entryId is required".into()),
             RuntimeCommand::Clone => {
                 runtime.clone_session().map_err(failed)?;
                 Ok(Some(json!({ "cancelled": false })))
@@ -410,7 +422,7 @@ impl RuntimeCommand {
                     .collect();
                 Ok(Some(json!({ "messages": messages })))
             }
-            RuntimeCommand::GetEntries(since) => {
+            RuntimeCommand::GetEntries { since } => {
                 let (entries, leaf) = runtime.session_entries(since.as_deref()).map_err(failed)?;
                 Ok(Some(json!({ "entries": entries, "leafId": leaf })))
             }
@@ -422,7 +434,9 @@ impl RuntimeCommand {
                 data.insert("leafId".into(), json!(leaf));
                 Ok(Some(Value::Object(data)))
             }
-            RuntimeCommand::SetSessionName(name) => runtime.set_session_name(&name).map(|()| None).map_err(failed),
+            RuntimeCommand::SetSessionName { name } => {
+                runtime.set_session_name(name.as_deref().unwrap_or_default()).map(|()| None).map_err(failed)
+            }
             RuntimeCommand::GetMessages => Ok(Some(json!({ "messages": runtime.agent.messages }))),
             RuntimeCommand::GetLastAssistantText => {
                 let text = runtime.agent.messages.iter().rev().find_map(|m| match m {
@@ -451,156 +465,74 @@ impl RuntimeCommand {
     }
 }
 
-fn text(command: &Value, key: &str) -> Option<String> {
-    command[key].as_str().map(str::to_string)
-}
-
-/// Where a command was sent from (`"focus"`, nypi-hub-proto), as the place a run works at.
-pub(crate) fn focus_of(command: &Value) -> Option<Focus> {
-    let focus: nypi_hub_proto::AmbientFocus = serde_json::from_value(command.get("focus")?.clone()).ok()?;
-    Some(Focus { device: focus.device, folder: focus.cwd.display().to_string() })
-}
-
-/// What a prompt's line says the user attached (`"attachments"`, decision D141): none when it says
-/// nothing, and why not when what it says does not read as a list of them.
-fn attachments_of(command: &Value) -> Result<Vec<nypi_core::attachments::UserAttachment>, String> {
-    match command.get("attachments") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(list) => serde_json::from_value(list.clone())
-            .map_err(|error| format!("attachments is a list of {{ path, name }}: {error}")),
-    }
-}
-
-/// The command in a record an interface sent. Its `type` is the name a response repeats.
-pub(crate) fn parse(command: &Value) -> HubCommand {
-    let kind = command["type"].as_str().unwrap_or_default();
-    let message = || text(command, "message").unwrap_or_default();
-    match kind {
-        "prompt" if command.get("source").is_some() => HubCommand::Sourced(Sourced::read(command)),
-        "prompt" => HubCommand::Prompt {
-            text: message(),
-            behavior: match command["streamingBehavior"].as_str() {
-                Some("steer") => Some(Behavior::Steer),
-                Some("followUp") => Some(Behavior::FollowUp),
-                _ => None,
-            },
-            focus: focus_of(command),
-            attachments: attachments_of(command),
-        },
-        "steer" => HubCommand::Steer(message()),
-        "follow_up" => HubCommand::FollowUp(message()),
-        "clear_queue" => HubCommand::ClearQueue,
-        "abort" => HubCommand::Abort,
-        "abort_retry" => HubCommand::AbortRetry,
-        "abort_bash" => HubCommand::AbortBash,
-        "bash" => HubCommand::Bash {
-            command: text(command, "command"),
-            exclude: command["excludeFromContext"].as_bool().unwrap_or(false),
-            focus: focus_of(command),
-        },
-        "approval_response" => HubCommand::Answer {
-            id: text(command, "id").unwrap_or_default(),
-            approved: command["approved"].as_bool() == Some(true),
-            reason: text(command, "reason"),
-        },
-        "typing" => HubCommand::Typing(text(command, "text").unwrap_or_default()),
-        "get_state" => HubCommand::GetState,
-        "admin" => HubCommand::Admin {
-            argv: command["argv"]
-                .as_array()
-                .map(|words| words.iter().filter_map(|word| word.as_str().map(str::to_string)).collect())
-                .unwrap_or_default(),
-            input: text(command, "input").map(Hidden),
-            cwd: text(command, "cwd").map(Into::into),
-        },
-        _ => match runtime_command(kind, command) {
-            Some(command) => HubCommand::Runtime(command),
-            None => HubCommand::Unknown,
-        },
-    }
-}
-
-fn runtime_command(kind: &str, command: &Value) -> Option<RuntimeCommand> {
-    let enabled = || command["enabled"].as_bool();
-    Some(match kind {
-        "new_session" => RuntimeCommand::NewSession,
-        "set_model" => RuntimeCommand::SetModel {
-            provider: text(command, "provider").unwrap_or_default(),
-            model_id: text(command, "modelId").unwrap_or_default(),
-        },
-        "get_available_models" => RuntimeCommand::GetAvailableModels,
-        "set_thinking_level" => {
-            RuntimeCommand::SetThinkingLevel(command["level"].as_str().and_then(ThinkingLevel::parse))
-        }
-        "get_available_thinking_levels" => RuntimeCommand::GetAvailableThinkingLevels,
-        "compact" => RuntimeCommand::Compact,
-        "set_auto_retry" => RuntimeCommand::SetAutoRetry(enabled()),
-        "set_auto_compaction" => RuntimeCommand::SetAutoCompaction(enabled()),
-        "set_steering_mode" | "set_follow_up_mode" => RuntimeCommand::SetQueueMode {
-            follow_up: kind == "set_follow_up_mode",
-            mode: serde_json::from_value::<QueueMode>(command["mode"].clone()).ok(),
-        },
-        "cycle_model" => RuntimeCommand::CycleModel,
-        "cycle_thinking_level" => RuntimeCommand::CycleThinkingLevel,
-        "get_session_stats" => RuntimeCommand::GetSessionStats,
-        "export_html" => RuntimeCommand::ExportHtml(text(command, "outputPath")),
-        "switch_session" => RuntimeCommand::SwitchSession(text(command, "sessionPath")),
-        "fork" => RuntimeCommand::Fork(text(command, "entryId")),
-        "clone" => RuntimeCommand::Clone,
-        "get_fork_messages" => RuntimeCommand::GetForkMessages,
-        "get_entries" => RuntimeCommand::GetEntries(text(command, "since")),
-        "get_tree" => RuntimeCommand::GetTree,
-        "set_session_name" => RuntimeCommand::SetSessionName(text(command, "name").unwrap_or_default()),
-        "get_messages" => RuntimeCommand::GetMessages,
-        "get_last_assistant_text" => RuntimeCommand::GetLastAssistantText,
-        "get_commands" => RuntimeCommand::GetCommands,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sourced(line: Value) -> Result<Sourced, String> {
+        let request = nypi_hub_proto::Request::from_value(line).unwrap();
+        let nypi_hub_proto::Command::Prompt(mut prompt) = request.command else { panic!("a prompt") };
+        let source = prompt.source.take().expect("a source");
+        Sourced::read(prompt, source)
+    }
+
+    fn runtime(line: Value) -> RuntimeCommand {
+        serde_json::from_value(line).unwrap()
+    }
+
     #[test]
-    fn records_become_commands_once_at_the_edge() {
-        let prompt = parse(&json!({ "type": "prompt", "message": "hi", "streamingBehavior": "followUp" }));
-        assert!(
-            matches!(prompt, HubCommand::Prompt { text, behavior: Some(Behavior::FollowUp), focus: None, attachments: Ok(none) } if text == "hi" && none.is_empty())
-        );
-        // What the user attached comes by vault path (decision D141); a list that does not read is
-        // refused, never taken for none.
-        let attached = parse(&json!({ "type": "prompt", "message": "", "attachments": [
-            { "path": "attachments/shot.png", "name": "shot.png", "mimeType": "image/png", "bytes": 12 }
-        ] }));
-        let HubCommand::Prompt { attachments: Ok(attachments), text, .. } = attached else { panic!("a prompt") };
-        assert_eq!((text.as_str(), attachments.len(), attachments[0].path.as_str()), ("", 1, "attachments/shot.png"));
-        let broken = parse(&json!({ "type": "prompt", "message": "x", "attachments": "attachments/shot.png" }));
-        assert!(matches!(broken, HubCommand::Prompt { attachments: Err(_), .. }));
-        let from = json!({ "type": "prompt", "message": "hi", "focus": { "device": "mini", "cwd": "/srv/app" } });
-        let HubCommand::Prompt { focus: Some(focus), .. } = parse(&from) else { panic!("a prompt with its focus") };
-        assert_eq!(focus.to_string(), "/srv/app on mini");
+    fn a_prompt_nobody_typed_is_taken_for_what_it_is() {
         let forged =
-            parse(&json!({ "type": "prompt", "message": "x", "source": { "type": "userInput", "channel": "cli" } }));
-        assert!(matches!(forged, HubCommand::Sourced(Err(why)) if why.contains("cannot claim")));
+            sourced(json!({ "type": "prompt", "message": "x", "source": { "type": "userInput", "channel": "cli" } }));
+        assert!(matches!(forged, Err(why) if why.contains("cannot claim")));
         // Only a Global Duty Review asked for by hand may come without words (decision D145).
         let review =
             |origin: &str| json!({ "type": "prompt", "message": "", "source": { "type": "dmn" }, "origin": origin });
         for origin in ["dmn", "goals"] {
-            assert!(
-                matches!(parse(&review(origin)), HubCommand::Sourced(Ok(sourced)) if sourced.text.is_empty()),
-                "{origin}"
-            );
+            let asked = sourced(review(origin)).unwrap();
+            assert_eq!((asked.text.as_str(), asked.handed()), ("", Some(Kind::Review)), "{origin}");
         }
-        assert!(matches!(parse(&review("timer")), HubCommand::Sourced(Err(why)) if why == "message is required"));
-        let answer = parse(&json!({ "type": "approval_response", "id": "a1b2", "approved": true }));
-        assert!(matches!(answer, HubCommand::Answer { id, approved: true, reason: None } if id == "a1b2"));
+        assert!(matches!(sourced(review("timer")), Err(why) if why == "message is required"));
+        // What is the Principal's to decide is told by its origin, read once.
+        let fired = sourced(json!({ "type": "prompt", "message": "Check", "source": { "type": "timer", "schedule": "s-1" },
+                                    "origin": "timer", "cause": "p-1", "focus": { "device": "mini", "cwd": "/srv/app" } }))
+        .unwrap();
+        assert_eq!(fired.handed(), Some(Kind::Schedule));
+        assert_eq!(
+            (fired.cause, fired.focus.unwrap().to_string()),
+            (Some(PulseId("p-1".into())), "/srv/app on mini".into())
+        );
+        let filed = json!({ "type": "prompt", "message": "File it", "source": { "type": "dmn" }, "origin": "inbox" });
+        assert_eq!(sourced(filed).unwrap().handed(), Some(Kind::Material));
+        let other = json!({ "type": "prompt", "message": "x", "source": { "type": "dmn" }, "origin": "later" });
+        assert_eq!(sourced(other).unwrap().handed(), None, "a task, not the Principal's");
+    }
+
+    #[test]
+    fn the_runtimes_commands_are_read_by_pis_names() {
         assert!(matches!(
-            parse(&json!({ "type": "set_follow_up_mode", "mode": "all" })),
-            HubCommand::Runtime(RuntimeCommand::SetQueueMode { follow_up: true, mode: Some(QueueMode::All) })
+            runtime(json!({ "type": "set_follow_up_mode", "mode": "all" })),
+            RuntimeCommand::SetFollowUpMode { mode: Some(QueueMode::All) }
         ));
-        assert!(matches!(parse(&json!({ "type": "fork" })), HubCommand::Runtime(RuntimeCommand::Fork(None))));
-        assert!(matches!(parse(&json!({ "type": "nonsense" })), HubCommand::Unknown));
+        // A value that does not read is none, for the command to say what it needs.
+        assert!(matches!(
+            runtime(json!({ "type": "set_steering_mode", "mode": "sideways" })),
+            RuntimeCommand::SetSteeringMode { mode: None }
+        ));
+        assert!(matches!(
+            runtime(json!({ "type": "set_thinking_level", "level": "high" })),
+            RuntimeCommand::SetThinkingLevel { level: Some(ThinkingLevel::High) }
+        ));
+        assert!(matches!(
+            runtime(json!({ "type": "set_auto_retry", "enabled": "yes" })),
+            RuntimeCommand::SetAutoRetry { enabled: None }
+        ));
+        assert!(matches!(
+            runtime(json!({ "type": "set_model", "provider": "faux", "modelId": "faux-1" })),
+            RuntimeCommand::SetModel { provider, model_id } if provider == "faux" && model_id == "faux-1"
+        ));
+        assert!(matches!(runtime(json!({ "type": "fork" })), RuntimeCommand::Fork { entry_id: None }));
+        assert!(matches!(runtime(json!({ "type": "nonsense", "x": 1 })), RuntimeCommand::Unknown));
         assert!(RuntimeCommand::Clone.changes_conversation() && !RuntimeCommand::GetTree.changes_conversation());
     }
 }

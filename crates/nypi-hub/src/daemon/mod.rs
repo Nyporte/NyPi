@@ -42,12 +42,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use nypi_hub_proto::{AmbientFocus, ToHub};
+use nypi_hub_proto::{AmbientFocus, Command, Request, ToHub};
 
 use crate::link::MAX_RECORD;
 use crate::notify::{self, Notice, Notifier, Outlets, Progress, STALL_CHECK_INTERVAL, format_duration};
 use crate::protocol::{Admin, AdminContext};
-use crate::records::{FromHub, Hello, Outgoing, RunEvent};
+use crate::records::{FromHub, Hello, Outgoing, Response, RunEvent};
 
 mod door;
 mod entry;
@@ -151,9 +151,8 @@ async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, paths: Paths, a
     };
     // One of the hub's own commands typed on this machine, run here so the hub is the one process
     // that works on its stores while it runs (decisions D96, D153). This socket is the user's.
-    let command = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok());
-    if let Some(crate::protocol::HubCommand::Admin { argv, input, cwd }) = command.as_ref().map(crate::protocol::parse)
-    {
+    let request = first.as_deref().and_then(|line| Request::read(line).ok());
+    if let Some(Request { command: Command::Admin { argv, input, cwd }, .. }) = request {
         let context = AdminContext { nodes: primary.nodes(), cwd };
         let (output, code) = admin.answer(&paths, argv, input, context, true).await;
         let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
@@ -295,13 +294,11 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         match line {
             Ok(Some(line)) => {
                 thread.touch();
-                let Ok(command) = serde_json::from_str::<Value>(&line) else {
-                    // Not a record: the runtime says so, as it does to any interface.
-                    open = thread.send(line);
-                    continue;
-                };
+                // Read once, here (decision D155): a line about the connection, or a command.
+                let line = serde_json::from_str::<Value>(&line)
+                    .map_err(|error| Response::failed(None, "parse", format!("Failed to parse command: {error}")));
                 // The owner moved: what this interface asks from now on is asked from there.
-                if let Some(ToHub::Focus { device, cwd }) = ToHub::read(&command) {
+                if let Some(ToHub::Focus { device, cwd }) = line.as_ref().ok().and_then(ToHub::read) {
                     let answer = match primary.focus(Some(&cwd), device.as_deref()) {
                         Ok(moved) => {
                             focus = moved.clone();
@@ -312,8 +309,14 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     open = write_own(&mut write, answer).await.is_ok();
                     continue;
                 }
-                hub.note_command(&command);
-                open = thread.send(nypi_hub_proto::with_focus(command, &focus).to_string());
+                match line.and_then(Request::from_value) {
+                    Ok(Request { id, command }) => {
+                        hub.note_command(&command);
+                        open = thread.send(Request { id, command: command.from_focus(&focus) });
+                    }
+                    // Not a command: whoever sent it is told, as by the runtime before.
+                    Err(refused) => open = write_own(&mut write, FromHub::Response(refused)).await.is_ok(),
+                }
             }
             Ok(None) => open = false,
             Err(error) => {

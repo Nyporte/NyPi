@@ -383,7 +383,7 @@ async fn a_speaker_is_heard_but_reads_nothing_and_counts_as_nobody() {
     let back: AmbientFocus = serde_json::from_value(speaker.next_of("focused").await["focus"].clone()).unwrap();
     assert_eq!(back, hub_folder);
 
-    speaker.send(crate::link::message("c-1", "note the deploy")).await;
+    speaker.send(serde_json::to_value(crate::link::message("c-1", "note the deploy")).unwrap()).await;
     // Nobody reads the conversation: chat's answer is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {

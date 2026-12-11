@@ -1,6 +1,7 @@
-//! The protocol shell of a thread (decision D123): the one loop that reads an interface's JSON
-//! command lines and writes the records every interface reads, whatever runs behind it. It owns
-//! what does not depend on how many planes there are: parsing a line and its response envelope,
+//! The protocol shell of a thread (decision D123): the one loop that takes an interface's commands,
+//! typed where they arrived (decision D155), and writes the records every interface reads,
+//! whatever runs behind it. It owns what does not depend on how many planes there are: a
+//! command's response envelope,
 //! the approvals waiting on the user (shown under the Inspector's id, answered from any
 //! interface, closed everywhere), alerts and memory hints, the user's drafts (`typing`), join
 //! answers, what reflections said, and the queue of prompts that are not the user's words. The
@@ -21,15 +22,16 @@ use nypi_core::attachments::UserAttachment;
 use nypi_core::config::Paths;
 use nypi_core::inspector::{Alert, Approval, ApprovalRequest};
 use nypi_core::place::Focus;
-use nypi_core::principal::handed;
+use nypi_core::principal::handed::Kind;
 use nypi_core::pulse::{PulseBus, PulseKind, PulsePayload, PulseSource, Subscription};
 use nypi_core::runtime::{Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
+use nypi_hub_proto::{Command, Prompt, Request, StreamingBehavior};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::commands::{self, CommandResult};
-use crate::protocol::{self, Behavior, HubCommand, RuntimeCommand, Sourced};
+use crate::protocol::{self, RuntimeCommand, Sourced};
 use crate::records::{Disposition, FromHub, Outgoing, Response, Taken};
 
 pub mod records;
@@ -128,7 +130,7 @@ pub(crate) trait Planes: Send {
     fn working(&self) -> bool;
 
     /// Why `command` is not taken now, when it is not.
-    fn refusal(&self, _command: &HubCommand, _kind: &str) -> Option<String> {
+    fn refusal(&self, _command: &Command, _kind: &str) -> Option<String> {
         None
     }
 
@@ -186,7 +188,7 @@ pub(crate) trait Planes: Send {
     ) -> impl Future<Output = ()> + Send;
 
     /// A steer or a follow-up (`kind` names the command answered).
-    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: Behavior, text: String);
+    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: StreamingBehavior, text: String);
 
     /// Take the waiting steering and follow-up messages.
     fn clear_queue(&mut self) -> (Vec<Message>, Vec<Message>);
@@ -350,70 +352,39 @@ impl Shell {
         }
     }
 
-    /// The command's id and body, or None after reporting a parse error.
-    fn parse(&self, line: &str) -> Option<(CommandId, Value)> {
-        match serde_json::from_str::<Value>(line) {
-            Ok(command) if command.is_object() => Some((command.get("id").cloned(), command)),
-            Ok(_) => {
-                self.records.error(&None, "parse", "Failed to parse command: expected a JSON object");
-                None
-            }
-            Err(error) => {
-                self.records.error(&None, "parse", format!("Failed to parse command: {error}"));
-                None
-            }
-        }
-    }
-
-    /// One command line from an interface.
-    async fn line<P: Planes>(&mut self, planes: &mut P, line: &str) {
-        let Some((id, command)) = self.parse(line) else { return };
-        let kind = command["type"].as_str().unwrap_or_default().to_string();
-        let parsed = protocol::parse(&command);
+    /// One command from an interface.
+    async fn line<P: Planes>(&mut self, planes: &mut P, request: Request) {
+        let Request { id, command } = request;
+        let kind = command.kind().to_string();
         // Before the planes may refuse or queue it: these act whatever runs. One sent with
         // attachments is no command (decision D141), and is refused as a prompt.
-        if let HubCommand::Prompt { text, attachments: Ok(attached), .. } = &parsed
-            && attached.is_empty()
-            && let Some(output) = self.at_once(planes, text.trim())
+        if let Command::Prompt(Prompt { message, source: None, attachments, .. }) = &command
+            && attachments.is_empty()
+            && let Some(output) = self.at_once(planes, message.trim())
         {
             return self.records.handled(&id, output);
         }
-        if let Some(refusal) = planes.refusal(&parsed, &kind) {
+        if let Some(refusal) = planes.refusal(&command, &kind) {
             return self.records.error(&id, &kind, refusal);
         }
-        match parsed {
-            HubCommand::Answer { id: answered, approved, reason } => self.answer(&answered, approved, reason),
-            HubCommand::Typing(draft) => self.typing(&id, draft),
-            HubCommand::Sourced(Err(error)) => self.records.error(&id, "prompt", error),
-            HubCommand::Sourced(Ok(sourced)) if planes.decides(&sourced) => {
-                let (woken, trace) = match planes.wake(self, sourced) {
-                    Ok((taken, trace)) => (Ok(taken), Some(trace)),
-                    Err(error) => (Err(error), None),
-                };
-                self.records.taken(&id, "prompt", woken, trace);
-            }
-            // A Global Duty Review is the Principal's alone (decisions D145, D149): where there is
-            // none, none runs. Whoever asked is told why, and the words handed in never run as a task.
-            HubCommand::Sourced(Ok(sourced)) if handed::asks_review(sourced.origin.as_deref()) => self.records.error(
-                &id,
-                "prompt",
-                "no Principal is here to review: this thread is the worker alone, not a conversation",
-            ),
-            // Not the user's words: it waits its turn and never steers their run.
-            HubCommand::Sourced(Ok(sourced)) if planes.working() => {
-                self.later.push_back(sourced);
-                self.records.taken(&id, "prompt", Ok(Disposition::Scheduled.into()), None);
-            }
-            HubCommand::Sourced(Ok(sourced)) => planes.start_sourced(self, Some(id), sourced).await,
-            HubCommand::Prompt { text, behavior: Some(behavior), .. } if planes.occupied() => {
-                planes.instruct(self, id, "prompt", behavior, text)
-            }
-            HubCommand::Prompt { text, focus, attachments, .. } => {
-                self.prompt(planes, id, text, attachments, focus).await
-            }
-            HubCommand::Steer(text) => planes.instruct(self, id, &kind, Behavior::Steer, text),
-            HubCommand::FollowUp(text) => planes.instruct(self, id, &kind, Behavior::FollowUp, text),
-            HubCommand::ClearQueue => {
+        match command {
+            Command::ApprovalResponse { id: answered, approved, reason } => self.answer(&answered, approved, reason),
+            Command::Typing { text } => self.typing(&id, text),
+            Command::Prompt(mut prompt) => match prompt.source.take() {
+                Some(source) => self.sourced(planes, id, Sourced::read(prompt, source)).await,
+                None => match prompt.streaming_behavior {
+                    Some(behavior) if planes.occupied() => {
+                        planes.instruct(self, id, "prompt", behavior, prompt.message)
+                    }
+                    _ => {
+                        let attachments = prompt.attachments.into_iter().map(protocol::attachment).collect();
+                        self.prompt(planes, id, prompt.message, attachments, prompt.focus.map(protocol::place)).await
+                    }
+                },
+            },
+            Command::Steer { message } => planes.instruct(self, id, &kind, StreamingBehavior::Steer, message),
+            Command::FollowUp { message } => planes.instruct(self, id, &kind, StreamingBehavior::FollowUp, message),
+            Command::ClearQueue => {
                 let texts = |queue: Vec<Message>| -> Vec<String> {
                     queue
                         .iter()
@@ -427,28 +398,60 @@ impl Shell {
                 let data = json!({ "steering": texts(steering), "followUp": texts(follow_up) });
                 self.records.success(&id, &kind, Some(data));
             }
-            HubCommand::Abort => planes.abort(self, id),
-            HubCommand::AbortRetry => {
+            Command::Abort => planes.abort(self, id),
+            Command::AbortRetry => {
                 if self.retry_waiting {
                     planes.stop();
                 }
                 self.records.success(&id, &kind, None);
             }
-            HubCommand::AbortBash => {
+            Command::AbortBash => {
                 planes.abort_bash();
                 self.records.success(&id, &kind, None);
             }
-            HubCommand::Bash { command: None, .. } => self.records.error(&id, &kind, "command is required"),
-            HubCommand::Bash { command: Some(text), exclude, focus } => planes.bash(self, id, text, exclude, focus),
-            HubCommand::GetState => self.records.success(&id, &kind, Some(planes.state())),
-            // The runtime carries it out once nothing runs: having chat in front never takes a
-            // command away (decision D72).
-            HubCommand::Runtime(command) => planes.runtime_command(self, id, kind, command).await,
+            Command::Bash { command: None, .. } => self.records.error(&id, &kind, "command is required"),
+            Command::Bash { command: Some(text), exclude_from_context, focus } => {
+                planes.bash(self, id, text, exclude_from_context, focus.map(protocol::place))
+            }
+            Command::GetState => self.records.success(&id, &kind, Some(planes.state())),
             // The hub's commands come on a link of their own (decision D96).
-            HubCommand::Admin { .. } => {
+            Command::Admin { .. } => {
                 self.records.error(&id, &kind, "the hub's commands are not taken in a conversation")
             }
-            HubCommand::Unknown => self.records.error(&id, &kind, format!("Unknown command: {kind}")),
+            // The runtime carries it out once nothing runs: having chat in front never takes a
+            // command away (decision D72).
+            Command::Runtime(line) => match serde_json::from_value::<RuntimeCommand>(line) {
+                Ok(RuntimeCommand::Unknown) => self.records.error(&id, &kind, format!("Unknown command: {kind}")),
+                Ok(command) => planes.runtime_command(self, id, kind, command).await,
+                Err(error) => self.records.error(&id, &kind, format!("Failed to parse command: {error}")),
+            },
+        }
+    }
+
+    /// A prompt that is not the user's words, or why it may not run.
+    async fn sourced<P: Planes>(&mut self, planes: &mut P, id: CommandId, sourced: Result<Sourced, String>) {
+        match sourced {
+            Err(error) => self.records.error(&id, "prompt", error),
+            Ok(sourced) if planes.decides(&sourced) => {
+                let (woken, trace) = match planes.wake(self, sourced) {
+                    Ok((taken, trace)) => (Ok(taken), Some(trace)),
+                    Err(error) => (Err(error), None),
+                };
+                self.records.taken(&id, "prompt", woken, trace);
+            }
+            // A Global Duty Review is the Principal's alone (decisions D145, D149): where there is
+            // none, none runs. Whoever asked is told why, and the words handed in never run as a task.
+            Ok(sourced) if sourced.handed() == Some(Kind::Review) => self.records.error(
+                &id,
+                "prompt",
+                "no Principal is here to review: this thread is the worker alone, not a conversation",
+            ),
+            // Not the user's words: it waits its turn and never steers their run.
+            Ok(sourced) if planes.working() => {
+                self.later.push_back(sourced);
+                self.records.taken(&id, "prompt", Ok(Disposition::Scheduled.into()), None);
+            }
+            Ok(sourced) => planes.start_sourced(self, Some(id), sourced).await,
         }
     }
 
@@ -477,13 +480,9 @@ impl Shell {
         planes: &mut P,
         id: CommandId,
         text: String,
-        attachments: Result<Vec<UserAttachment>, String>,
+        attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
     ) {
-        let attachments = match attachments {
-            Ok(attachments) => attachments,
-            Err(error) => return self.records.error(&id, "prompt", error),
-        };
         let attachments = match attachments.is_empty() {
             true => attachments,
             false => {
@@ -563,6 +562,12 @@ pub(crate) fn wire() -> (mpsc::UnboundedSender<Outgoing>, mpsc::UnboundedReceive
     (out, read)
 }
 
+/// The command a line says, for a test that writes it as an interface would.
+#[cfg(test)]
+pub(crate) fn request_of(line: impl std::fmt::Display) -> Request {
+    Request::read(&line.to_string()).expect("a command")
+}
+
 /// A user's shell command's response data, as Pi's RPC `bash` answers.
 pub(crate) fn bash_result(ran: anyhow::Result<BashExecution>) -> Result<Option<Value>, String> {
     match ran {
@@ -579,7 +584,7 @@ pub(crate) fn bash_result(ran: anyhow::Result<BashExecution>) -> Result<Option<V
 pub(crate) async fn serve<P: Planes>(
     mut shell: Shell,
     mut planes: P,
-    mut commands: mpsc::UnboundedReceiver<String>,
+    mut commands: mpsc::UnboundedReceiver<Request>,
 ) -> Vec<String> {
     let mut input_open = true;
     loop {
@@ -588,8 +593,8 @@ pub(crate) async fn serve<P: Planes>(
         }
         planes.between(&mut shell).await;
         tokio::select! {
-            line = commands.recv(), if input_open => match line {
-                Some(line) => shell.line(&mut planes, &line).await,
+            request = commands.recv(), if input_open => match request {
+                Some(request) => shell.line(&mut planes, request).await,
                 None => {
                     input_open = false;
                     planes.input_closed();
@@ -642,12 +647,10 @@ mod tests {
             json!({ "id": 16, "type": "prompt", "message": "/quit" }),
             json!({ "id": 17, "type": "prompt", "message": "/reset" }),
         ];
-        let mut lines: Vec<String> = commands.iter().map(Value::to_string).collect();
-        lines.insert(0, "not json".into());
-        lines
+        commands.iter().map(Value::to_string).collect()
     }
 
-    /// Every response to `lines`, by id (`parse` for the one without), once all have come.
+    /// Every response to `lines`, by id, once all have come.
     async fn answers(mut records: mpsc::UnboundedReceiver<Value>, expected: usize) -> BTreeMap<String, Value> {
         let mut answered = BTreeMap::new();
         while answered.len() < expected {
@@ -699,7 +702,7 @@ mod tests {
                 }
             };
             for line in &lines {
-                commands.send(line.clone()).unwrap();
+                commands.send(crate::shell::request_of(line)).unwrap();
             }
             heard.push(answers(records, expected).await);
             drop(commands);
@@ -707,7 +710,6 @@ mod tests {
         }
         let (alone, three) = (&heard[0], &heard[1]);
         assert_eq!(alone, three);
-        assert!(alone["parse"]["error"].as_str().unwrap().starts_with("Failed to parse command"));
         assert_eq!(alone["1"]["error"], "Unknown command: no_such_command");
         assert_eq!(alone["2"]["error"], "the hub's commands are not taken in a conversation");
         assert_eq!(alone["3"]["error"], "command is required");
@@ -731,7 +733,9 @@ mod tests {
         use nypi_ai::providers::faux::FauxResponse;
         let review = |id: u64, origin: &str, message: &str| {
             let source = json!({ "type": "dmn" });
-            json!({ "id": id, "type": "prompt", "message": message, "source": source, "origin": origin }).to_string()
+            crate::shell::request_of(
+                json!({ "id": id, "type": "prompt", "message": message, "source": source, "origin": origin }),
+            )
         };
         for three in [false, true] {
             let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -799,14 +803,13 @@ mod tests {
             let lines = [
                 json!({ "id": "inbox", "type": "prompt", "message": "look", "attachments": named("attachments/../00-inbox/private.md") }),
                 json!({ "id": "etc", "type": "prompt", "message": "look", "attachments": named("/etc/passwd") }),
-                json!({ "id": "broken", "type": "prompt", "message": "look", "attachments": "attachments/shot.png" }),
                 json!({ "id": "command", "type": "prompt", "message": "/task", "attachments": [shot] }),
                 // Alone first: worker-only planes take an empty prompt as a run of its own.
                 json!({ "id": "alone", "type": "prompt", "message": "", "attachments": [shot] }),
                 json!({ "id": "empty", "type": "prompt", "message": "  " }),
             ];
             for line in &lines {
-                commands.send(line.to_string()).unwrap();
+                commands.send(crate::shell::request_of(line)).unwrap();
             }
             let (mut answered, mut said) = (BTreeMap::new(), Vec::new());
             while answered.len() < lines.len() || (three && said.is_empty()) {
@@ -823,7 +826,6 @@ mod tests {
             let error = |id: &str| answered[id]["error"].as_str().unwrap_or_default().to_string();
             assert!(error("inbox").starts_with("Not sent:"), "three planes: {three}: {answered:?}");
             assert!(error("etc").starts_with("Not sent:"), "three planes: {three}: {answered:?}");
-            assert!(error("broken").contains("attachments is a list"), "{answered:?}");
             assert_eq!(error("command"), "attachments go with a message, not a command");
             assert_eq!(answered["alone"]["success"], true, "three planes: {three}: {answered:?}");
             if three {
@@ -854,12 +856,16 @@ mod tests {
             };
             let started = work.path().join("started");
             let command = format!("touch {}; sleep 60", started.display());
-            commands.send(json!({ "id": "b", "type": "bash", "command": command }).to_string()).unwrap();
+            commands.send(crate::shell::request_of(json!({ "id": "b", "type": "bash", "command": command }))).unwrap();
             while !started.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            commands.send(json!({ "id": "t", "type": "prompt", "message": "/task" }).to_string()).unwrap();
-            commands.send(json!({ "id": "s", "type": "prompt", "message": "/stop" }).to_string()).unwrap();
+            commands
+                .send(crate::shell::request_of(json!({ "id": "t", "type": "prompt", "message": "/task" })))
+                .unwrap();
+            commands
+                .send(crate::shell::request_of(json!({ "id": "s", "type": "prompt", "message": "/stop" })))
+                .unwrap();
             let mut answered = BTreeMap::new();
             while answered.len() < 3 {
                 let wait = std::time::Duration::from_secs(20);
@@ -910,7 +916,7 @@ mod tests {
                 }
             };
             let line = json!({ "id": 1, "type": "prompt", "message": "/skill:where", "focus": { "cwd": there } });
-            commands.send(line.to_string()).unwrap();
+            commands.send(crate::shell::request_of(line)).unwrap();
             loop {
                 let record = tokio::time::timeout(std::time::Duration::from_secs(10), records.recv())
                     .await

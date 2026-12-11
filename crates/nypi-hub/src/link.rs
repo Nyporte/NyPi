@@ -12,9 +12,9 @@ use std::path::Path;
 use anyhow::Context as _;
 
 use nypi_core::config::Paths;
+use nypi_core::pulse::PulseSource;
 use nypi_core::runtime::Runtime;
-use nypi_hub_proto::{AmbientFocus, ToHub};
-use serde_json::{Value, json};
+use nypi_hub_proto::{AmbientFocus, Attachment, Command, Origin, Prompt, Request, ToHub};
 
 use crate::records::{FromHub, Hello, HubRecord};
 use nypi_node::lines::Lines;
@@ -163,15 +163,19 @@ impl Link {
         }
     }
 
-    /// An RPC command record.
-    pub async fn send(&mut self, command: Value) -> anyhow::Result<()> {
-        self.write.write_all(format!("{command}\n").as_bytes()).await?;
-        Ok(())
+    /// A command, written as its line (decision D155).
+    pub async fn send(&mut self, request: &Request) -> anyhow::Result<()> {
+        self.write_line(&serde_json::to_string(request)?).await
     }
 
-    /// One of NyPi's own lines.
+    /// A line about the connection.
     pub async fn say(&mut self, line: &ToHub) -> anyhow::Result<()> {
-        self.send(serde_json::to_value(line)?).await
+        self.write_line(&serde_json::to_string(line)?).await
+    }
+
+    async fn write_line(&mut self, line: &str) -> anyhow::Result<()> {
+        self.write.write_all(format!("{line}\n").as_bytes()).await?;
+        Ok(())
     }
 
     /// Leave the conversation. A hub this process holds is closed: what runs is stopped,
@@ -211,18 +215,23 @@ impl Left {
 }
 
 /// A message to Lucia, as the user says it: chat answers it, whatever runs (decision D152).
-pub fn message(id: &str, text: &str) -> Value {
-    json!({ "id": id, "type": "prompt", "message": text })
+pub fn message(id: &str, text: &str) -> Request {
+    message_with(id, text, &[])
 }
 
 /// `message`, with what the user attached (decision D141): named by their vault paths, never
 /// their bytes, and left out when there are none, so the line reads as before.
-pub fn message_with(id: &str, text: &str, attachments: &[nypi_core::attachments::UserAttachment]) -> Value {
-    let mut line = message(id, text);
-    if !attachments.is_empty() {
-        line["attachments"] = serde_json::to_value(attachments).unwrap_or_default();
-    }
-    line
+pub fn message_with(id: &str, text: &str, attachments: &[nypi_core::attachments::UserAttachment]) -> Request {
+    let attachments = attachments
+        .iter()
+        .map(|attached| Attachment {
+            path: attached.path.clone(),
+            name: attached.name.clone(),
+            mime_type: attached.mime_type.clone(),
+            bytes: attached.bytes,
+        })
+        .collect();
+    Request::new(Some(id.to_string()), Command::Prompt(Prompt { attachments, ..Prompt::said(text) }))
 }
 
 pub fn new_id() -> String {
@@ -243,10 +252,11 @@ pub async fn to_daemon(paths: &Paths, answers: bool) -> anyhow::Result<Option<Li
 /// `words` to follow its opening line (none for `nypi review run`). False when no hub listens:
 /// there is no Principal then, and no review (decision D149). An error when the hub did not take
 /// it (another review is under way).
-pub async fn ask_review(paths: &Paths, words: &str, source: &Value, origin: &str) -> anyhow::Result<bool> {
+pub async fn ask_review(paths: &Paths, words: &str, source: &PulseSource, origin: Origin) -> anyhow::Result<bool> {
     let Some(mut link) = Link::hub(paths, None, false).await? else { return Ok(false) };
     let id = new_id();
-    link.send(json!({ "id": id, "type": "prompt", "message": words, "source": source, "origin": origin })).await?;
+    let prompt = Prompt { source: Some(serde_json::to_value(source)?), origin: Some(origin), ..Prompt::said(words) };
+    link.send(&Request::new(Some(id.clone()), Command::Prompt(prompt))).await?;
     taken(&mut link, &id).await.map(|()| true)
 }
 

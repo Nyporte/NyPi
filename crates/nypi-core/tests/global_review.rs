@@ -679,7 +679,7 @@ async fn the_vaults_upkeep_is_done_when_a_review_starts_and_never_for_one_let_go
     let principal = chat.principal().clone();
     let by_hand = |paths: &Paths| {
         let asked = Handed {
-            origin: Some("dmn".into()),
+            kind: handed::Kind::Review,
             text: String::new(),
             source: nypi_core::pulse::PulseSource::Dmn,
             focus: None,

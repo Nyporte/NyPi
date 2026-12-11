@@ -9,9 +9,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nypi_hub::records::HubRecord;
-use nypi_hub_proto::{ApprovalAsked, ExchangeTracker, FromHub, Hello, JoinAsked, LaneSummary};
-use serde_json::{Value, json};
+use nypi_hub::records::{HubRecord, Tone, Wording};
+use nypi_hub_proto::{
+    ApprovalAsked, Command, ExchangeTracker, FromHub, Hello, JoinAsked, LaneSummary, Prompt, Request,
+};
+use serde_json::Value;
 
 use crate::client::{message, new_id};
 
@@ -31,6 +33,22 @@ pub struct Observed {
     pub join_gone: Option<String>,
 }
 
+impl Observed {
+    /// What it says to the user here, in the wording the hub's records have (decision D155):
+    /// a question answered elsewhere, a join request gone. Somebody else's words are drawn as theirs.
+    pub fn notes(&self) -> Vec<Wording> {
+        let elsewhere = self.elsewhere.map(|approved| match approved {
+            true => Wording::new(Tone::Aside, "approval granted elsewhere"),
+            false => Wording::new(Tone::Aside, "approval denied elsewhere"),
+        });
+        let gone = self
+            .join_gone
+            .as_ref()
+            .map(|name| Wording::new(Tone::Aside, format!("the join request of {name} was answered, or expired")));
+        elsewhere.into_iter().chain(gone).collect()
+    }
+}
+
 /// How a typed line answers a question that waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answering {
@@ -45,7 +63,7 @@ pub enum Answering {
 #[derive(Debug, PartialEq)]
 pub enum Typed {
     Leave,
-    Command(Value),
+    Command(Box<Request>),
     Local(String),
 }
 
@@ -143,15 +161,14 @@ impl Conversation {
     }
 
     /// A command this interface sends: an answer takes its question off here at once.
-    pub fn sending(&mut self, command: &Value) {
-        match command["type"].as_str() {
-            Some("approval_response") => {
-                let id = command["id"].as_str().unwrap_or_default().to_string();
-                self.answered(&id);
+    pub fn sending(&mut self, request: &Request) {
+        match &request.command {
+            Command::ApprovalResponse { id, .. } => {
+                self.answered(id);
             }
-            Some("prompt") => {
-                let id = command["id"].as_str().unwrap_or_default();
-                self.sent_as(id, command["message"].as_str().unwrap_or_default());
+            Command::Prompt(Prompt { message, .. }) => {
+                let id = request.id.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
+                self.sent_as(&id, message);
             }
             _ => {}
         }
@@ -235,7 +252,10 @@ pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering
     // so is any line that is not a command.
     if let Some(oldest) = waiting.first() {
         let answer = |approved: bool, reason: Option<String>| {
-            Typed::Command(json!({ "type": "approval_response", "id": oldest, "approved": approved, "reason": reason }))
+            Typed::Command(Box::new(Request::new(
+                None,
+                Command::ApprovalResponse { id: oldest.clone(), approved, reason },
+            )))
         };
         match (lower.as_str(), answering) {
             ("y" | "yes", _) => return answer(true, None),
@@ -249,11 +269,13 @@ pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering
     }
     match word {
         "/detach" | "/quit" | "/exit" => Typed::Leave,
-        "/abort" | "/stop" => Typed::Command(json!({ "id": new_id(), "type": "abort" })),
+        "/abort" | "/stop" => Typed::Command(Box::new(Request::new(Some(new_id()), Command::Abort))),
         // For after the conversation's own run; otherwise it is simply the next message.
         "/followup" if !rest.is_empty() => match own_run {
-            true => Typed::Command(json!({ "id": new_id(), "type": "follow_up", "message": rest })),
-            false => Typed::Command(message(&new_id(), rest)),
+            true => {
+                Typed::Command(Box::new(Request::new(Some(new_id()), Command::FollowUp { message: rest.to_string() })))
+            }
+            false => Typed::Command(Box::new(message(&new_id(), rest))),
         },
         "/approve" | "/yes" | "/y" | "/deny" | "/no" | "/n" => {
             let approved = matches!(word, "/approve" | "/yes" | "/y");
@@ -266,9 +288,7 @@ pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering
             match named.map(str::to_string).or_else(|| waiting.first().cloned()) {
                 Some(id) => {
                     let reason = (!reason.is_empty()).then(|| reason.to_string());
-                    Typed::Command(
-                        json!({ "type": "approval_response", "id": id, "approved": approved, "reason": reason }),
-                    )
+                    Typed::Command(Box::new(Request::new(None, Command::ApprovalResponse { id, approved, reason })))
                 }
                 None => Typed::Local("No approval is waiting.".into()),
             }
@@ -277,16 +297,24 @@ pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering
         // works is said at once too.
         // Anything else is said to the hub: chat answers a message whatever runs, and a command
         // waits there for what runs to end by itself.
-        _ => Typed::Command(message(&new_id(), line)),
+        _ => Typed::Command(Box::new(message(&new_id(), line))),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn record(line: Value) -> HubRecord {
         serde_json::from_value(line).unwrap()
+    }
+
+    /// The line a typed command is sent as.
+    fn line(typed: Typed) -> Value {
+        let Typed::Command(request) = typed else { panic!("a command: {typed:?}") };
+        serde_json::to_value(request).unwrap()
     }
 
     fn conversation() -> Conversation {
@@ -308,16 +336,15 @@ mod tests {
         let waiting = vec!["approval-1".to_string(), "approval-2".to_string()];
         let bare = Answering::Bare;
         assert_eq!(typed("/detach", &[], false, bare), Typed::Leave);
-        let Typed::Command(said) = typed("book the room for ten", &[], true, bare) else { panic!() };
-        assert_eq!(said, message(said["id"].as_str().unwrap(), "book the room for ten"), "chat's, whatever runs");
-        let Typed::Command(stop) = typed("/abort", &waiting, true, Answering::Any) else { panic!() };
+        let said = line(typed("book the room for ten", &[], true, bare));
+        let again = serde_json::to_value(message(said["id"].as_str().unwrap(), "book the room for ten")).unwrap();
+        assert_eq!(said, again, "chat's, whatever runs");
+        let stop = line(typed("/abort", &waiting, true, Answering::Any));
         assert_eq!(stop["type"], "abort", "a command is a command even while a question waits");
 
-        let Typed::Command(yes) = typed("/approve", &waiting, true, bare) else { panic!() };
+        let yes = line(typed("/approve", &waiting, true, bare));
         assert_eq!((yes["id"].clone(), yes["approved"].clone()), (json!("approval-1"), json!(true)), "the oldest one");
-        let Typed::Command(no) = typed("/deny approval-2 use a branch", &waiting, true, Answering::Any) else {
-            panic!()
-        };
+        let no = line(typed("/deny approval-2 use a branch", &waiting, true, Answering::Any));
         assert_eq!(
             (no["id"].clone(), no["approved"].clone(), no["reason"].clone()),
             (json!("approval-2"), json!(false), json!("use a branch")),
@@ -326,34 +353,35 @@ mod tests {
         assert_eq!(typed("/approve", &[], true, bare), Typed::Local("No approval is waiting.".into()));
 
         // While a question waits, a bare yes or no answers it; in the editor any words do.
-        let Typed::Command(yes) = typed("y", &waiting, true, bare) else { panic!() };
+        let yes = line(typed("y", &waiting, true, bare));
         assert_eq!((yes["type"].clone(), yes["approved"].clone()), (json!("approval_response"), json!(true)));
-        let Typed::Command(more) = typed("yes please do", &waiting, true, bare) else { panic!() };
+        let more = line(typed("yes please do", &waiting, true, bare));
         assert_eq!(more["type"], "prompt", "more than a bare yes is a message");
-        let Typed::Command(why) = typed("use a branch", &waiting, true, Answering::Any) else { panic!() };
+        let why = line(typed("use a branch", &waiting, true, Answering::Any));
         assert_eq!((why["approved"].clone(), why["reason"].clone()), (json!(false), json!("use a branch")));
-        let Typed::Command(word) = typed("y", &[], false, bare) else { panic!() };
+        let word = line(typed("y", &[], false, bare));
         assert_eq!(word["message"], "y");
 
         // `/followup` is for after the conversation's own run; with none it is the next message.
-        let Typed::Command(after) = typed("/followup then run the tests", &[], true, bare) else { panic!() };
+        let after = line(typed("/followup then run the tests", &[], true, bare));
         assert_eq!(
             (after["type"].clone(), after["message"].clone()),
             (json!("follow_up"), json!("then run the tests"))
         );
-        let Typed::Command(next) = typed("/followup then run the tests", &[], false, bare) else { panic!() };
+        let next = line(typed("/followup then run the tests", &[], false, bare));
         assert_eq!((next["type"].clone(), next["message"].clone()), (json!("prompt"), json!("then run the tests")));
         // A command is the hub's to take, whatever runs: it waits there by itself.
-        for line in ["/model", "!ls"] {
-            let Typed::Command(command) = typed(line, &[], true, bare) else { panic!("{line}") };
-            assert_eq!((command["type"].clone(), command["message"].clone()), (json!("prompt"), json!(line)));
+        for typed_line in ["/model", "!ls"] {
+            let command = line(typed(typed_line, &[], true, bare));
+            assert_eq!((command["type"].clone(), command["message"].clone()), (json!("prompt"), json!(typed_line)));
         }
         // A join answer is the hub's at once, whatever runs.
-        let Typed::Command(admit) = typed("/admit 123456", &[], true, bare) else { panic!() };
+        let admit = line(typed("/admit 123456", &[], true, bare));
         assert_eq!(admit["message"], "/admit 123456");
-        assert!(
-            matches!(typed("/refuse 123456", &waiting, true, Answering::Any), Typed::Command(c) if c["type"] == "prompt")
-        );
+        assert!(matches!(
+            typed("/refuse 123456", &waiting, true, Answering::Any),
+            Typed::Command(request) if matches!(request.command, Command::Prompt(_))
+        ));
     }
 
     /// One's own words are not shown twice, a review keeps the result coming, and a question
@@ -380,7 +408,8 @@ mod tests {
             conversation.observe(&record(json!({ "type": "approval_resolved", "id": "a1", "approved": true })));
         assert_eq!(answered.elsewhere, Some(true));
         conversation.observe(&record(json!({ "type": "approval_request", "id": "a2", "tool": "bash" })));
-        conversation.sending(&json!({ "type": "approval_response", "id": "a2", "approved": false }));
+        conversation
+            .sending(&Request::new(None, Command::ApprovalResponse { id: "a2".into(), approved: false, reason: None }));
         assert_eq!(
             conversation
                 .observe(&record(json!({ "type": "approval_resolved", "id": "a2", "approved": false })))
@@ -416,11 +445,11 @@ mod tests {
         assert!(conversation.ready() && conversation.idle());
         conversation.observe(&record(json!({ "type": "task_started", "task": "count the files" })));
         assert!(conversation.own_run() && !conversation.ready() && !conversation.idle());
-        let Typed::Command(after) = conversation.typed("/followup then the folders", Answering::Bare) else { panic!() };
+        let after = line(conversation.typed("/followup then the folders", Answering::Bare));
         assert_eq!(after["type"], "follow_up");
         let ended = conversation.observe(&record(json!({ "type": "agent_settled", "task": "t-0" })));
         assert!(ended.took.is_some() && !conversation.own_run() && conversation.idle());
-        let Typed::Command(next) = conversation.typed("/followup then the folders", Answering::Bare) else { panic!() };
+        let next = line(conversation.typed("/followup then the folders", Answering::Bare));
         assert_eq!(next["type"], "prompt");
     }
 
@@ -432,8 +461,8 @@ mod tests {
         say(&mut conversation, "c-0", "  padded words \n");
         assert_eq!(conversation.observe(&record(json!({ "type": "user_said", "text": "padded words" }))).said, None);
 
-        conversation.sending(&json!({ "id": "c-1", "type": "prompt", "message": "refused one" }));
-        conversation.sending(&json!({ "id": "c-2", "type": "prompt", "message": "taken one" }));
+        say(&mut conversation, "c-1", "refused one");
+        say(&mut conversation, "c-2", "taken one");
         conversation.observe(&record(
             json!({ "type": "response", "id": "c-1", "command": "prompt", "success": false, "error": "no" }),
         ));
@@ -469,7 +498,7 @@ mod tests {
         assert!(!conversation.replying() && conversation.idle());
 
         // A prompt the hub refused leaves chat with nothing to answer.
-        conversation.sending(&json!({ "id": "c-9", "type": "prompt", "message": "hi" }));
+        say(&mut conversation, "c-9", "hi");
         assert!(conversation.replying());
         conversation.observe(&record(
             json!({ "type": "response", "id": "c-9", "command": "prompt", "success": false, "error": "busy" }),
@@ -494,9 +523,9 @@ mod tests {
         // With one waiting, `/admit` alone answers it.
         conversation
             .observe(&record(json!({ "type": "join_request", "id": "j-3", "name": "phone", "code": "654321" })));
-        let Typed::Command(admit) = conversation.typed("/admit exec-only", Answering::Bare) else { panic!() };
+        let admit = line(conversation.typed("/admit exec-only", Answering::Bare));
         assert_eq!(admit["message"], "/admit 654321 exec-only");
-        let Typed::Command(named) = conversation.typed("/refuse 111111", Answering::Bare) else { panic!() };
+        let named = line(conversation.typed("/refuse 111111", Answering::Bare));
         assert_eq!(named["message"], "/refuse 111111", "a code given is kept");
     }
 

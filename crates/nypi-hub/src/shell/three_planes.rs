@@ -25,10 +25,11 @@ use nypi_core::chat::{self, ChatHandle, ChatOptions, ModuleEvent};
 use nypi_core::inspector::{Alert, AlertLevel};
 use nypi_core::ledger::TaskRecord;
 use nypi_core::place::Focus;
-use nypi_core::principal::handed::{self, Handed};
+use nypi_core::principal::handed::{self, Handed, Kind};
 use nypi_core::pulse::{Delivery, PulseSource};
 use nypi_core::runtime::{RunOutcome, Runtime};
 use nypi_core::worker::{WorkerEvent, WorkerHandle};
+use nypi_hub_proto::{Request, StreamingBehavior};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use super::records::{activation_finished, alert_record, event_record, settled, sourced_record};
 use super::{CommandId, Planes, Ran, Records, Shell, bash_result};
 use crate::commands::{self, CommandResult};
-use crate::protocol::{Behavior, RuntimeCommand, Sourced};
+use crate::protocol::{RuntimeCommand, Sourced};
 use crate::records::{
     ChatFailed, ChatSettled, Disposition, FromHub, HubRecord, Module, Outgoing, Review, Reviewed, RunEvent, Settled,
     Taken,
@@ -50,7 +51,7 @@ const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5)
 /// process left; the newest is resumed before anything else.
 pub async fn serve(
     mut runtime: Runtime,
-    commands: mpsc::UnboundedReceiver<String>,
+    commands: mpsc::UnboundedReceiver<Request>,
     out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     interrupted: Vec<TaskRecord>,
@@ -122,7 +123,7 @@ impl Held {
 async fn start_sourced(records: &Records, worker: &WorkerHandle, sourced: Sourced) -> Result<(), String> {
     records.emit(sourced_record(&sourced));
     let Sourced { text, source, origin, cause, focus, .. } = sourced;
-    let request = nypi_core::runtime::RunRequest { focus, origin, ..Default::default() };
+    let request = nypi_core::runtime::RunRequest { focus, origin: origin.map(String::from), ..Default::default() };
     worker.start_with(&text, source, cause, request).map(|_| ())
 }
 
@@ -130,13 +131,14 @@ impl ThreePlanes {
     /// Hand a sourced prompt to the Principal as an activation (decision D85): what it wakes
     /// with is the Principal's own policy (`principal::handed`).
     fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Taken, String), String> {
+        let kind = sourced.handed().ok_or("nothing here decides a prompt from there")?;
         let Sourced { text, source, origin, cause, focus, note } = sourced;
         // One Global Duty Review at a time (decision D145). The Principal lets a second one go
         // too; refused here, whoever asked hears why.
-        if handed::asks_review(origin.as_deref()) && self.chat.principal().reviewing() {
+        if kind == Kind::Review && self.chat.principal().reviewing() {
             return Err("a Global Duty Review is already under way".into());
         }
-        let handed = Handed { origin: origin.clone(), text, source, focus, note };
+        let handed = Handed { kind, text, source, focus, note };
         let trigger = handed::trigger(&self.paths, handed);
         let activation = nypi_core::principal::new_activation_id();
         // What it begins is of the trace it continues, else of its own (decision D121).
@@ -341,7 +343,7 @@ impl Planes for ThreePlanes {
     /// What is the Principal's to decide (decision D85): a fired schedule, material handed in,
     /// a Global Duty Review asked for by hand.
     fn decides(&self, sourced: &Sourced) -> bool {
-        handed::decides(sourced.origin.as_deref())
+        sourced.handed().is_some()
     }
 
     fn wake(&mut self, shell: &mut Shell, sourced: Sourced) -> Result<(Taken, String), String> {
@@ -361,7 +363,7 @@ impl Planes for ThreePlanes {
         }
     }
 
-    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: Behavior, text: String) {
+    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: StreamingBehavior, text: String) {
         // With nothing running, a steer or a follow-up is simply the next message.
         if self.chat.pool().running() == 0 {
             shell.records.emit(FromHub::UserSaid { text: text.clone() });
@@ -369,8 +371,8 @@ impl Planes for ThreePlanes {
             return shell.records.started(&id, kind, Some(trace));
         }
         let delivery = match behavior {
-            Behavior::Steer => Delivery::Steer,
-            Behavior::FollowUp => Delivery::FollowUp,
+            StreamingBehavior::Steer => Delivery::Steer,
+            StreamingBehavior::FollowUp => Delivery::FollowUp,
         };
         let source = PulseSource::UserInput { channel: shell.channel.clone() };
         // The one task that works; with several, the caller is told to name one to chat.
@@ -558,7 +560,9 @@ mod tests {
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &FauxProvider::new(vec![]));
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
-        commands.send(json!({ "id": 1, "type": "prompt", "message": "is anything running?" }).to_string()).unwrap();
+        commands
+            .send(crate::shell::request_of(json!({ "id": 1, "type": "prompt", "message": "is anything running?" })))
+            .unwrap();
         let first = next_of(&mut records, "chat_settled").await;
         assert_eq!(
             (first["reply"].clone(), first["working"].clone(), first["lookup"].clone()),
@@ -600,7 +604,7 @@ mod tests {
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         // Small talk is answered by chat alone: no task.
         send(json!({ "id": 1, "type": "prompt", "message": "hi Lucia" }));
@@ -713,7 +717,7 @@ mod tests {
             "id": "s", "type": "prompt", "message": "Check whether the build finished.",
             "source": { "type": "timer", "schedule": schedule }, "origin": "timer",
         });
-        commands.send(fired.to_string()).unwrap();
+        commands.send(crate::shell::request_of(fired)).unwrap();
         let mut seen = Vec::new();
         let (mut settled, mut decided) = (None, None);
         while settled.is_none() || decided.is_none() {
@@ -750,7 +754,9 @@ mod tests {
         assert_eq!(store.get(&schedule).unwrap().goal.as_deref(), Some(goal.as_str()));
 
         // A reply of chat's own is marked as chat's.
-        commands.send(json!({ "id": "u", "type": "prompt", "message": "good morning" }).to_string()).unwrap();
+        commands
+            .send(crate::shell::request_of(json!({ "id": "u", "type": "prompt", "message": "good morning" })))
+            .unwrap();
         let mut from_chat = false;
         loop {
             let record = next_of_any(&mut records).await;
@@ -761,7 +767,7 @@ mod tests {
             }
         }
         assert!(from_chat);
-        commands.send(json!({ "id": "t", "type": "prompt", "message": "/task" }).to_string()).unwrap();
+        commands.send(crate::shell::request_of(json!({ "id": "t", "type": "prompt", "message": "/task" }))).unwrap();
         assert_eq!(next_of(&mut records, "response").await["data"]["output"], "Idle.");
         drop(commands);
         server.await.unwrap();
@@ -792,7 +798,9 @@ mod tests {
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
         let review = |id: &str, origin: &str, message: &str| {
             let source = json!({ "type": "dmn" });
-            json!({ "id": id, "type": "prompt", "message": message, "source": source, "origin": origin }).to_string()
+            crate::shell::request_of(
+                json!({ "id": id, "type": "prompt", "message": message, "source": source, "origin": origin }),
+            )
         };
         let opened = |request: usize| {
             let first = match principal.requests()[request].messages[0].clone() {
@@ -896,7 +904,7 @@ mod tests {
         let (out, mut records) = crate::shell::wire();
         let chat_options = options(&chat);
         let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         send(json!({ "id": 1, "type": "set_session_name", "name": "Trip" }));
         let named = next_of(&mut records, "response").await;
@@ -947,7 +955,7 @@ mod tests {
             let (out, mut records) = crate::shell::wire();
             let chat_options = options(&chat);
             let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
-            commands.send(json!({ "id": 1, "type": "prompt", "message": said }).to_string()).unwrap();
+            commands.send(crate::shell::request_of(json!({ "id": 1, "type": "prompt", "message": said }))).unwrap();
             assert_eq!(next_of(&mut records, "chat_settled").await["reply"], reply);
             drop(commands);
             server.await.unwrap();
@@ -1047,7 +1055,9 @@ mod tests {
             }
             trace
         };
-        commands.send(json!({ "id": "one", "type": "prompt", "message": "Count the files" }).to_string()).unwrap();
+        commands
+            .send(crate::shell::request_of(json!({ "id": "one", "type": "prompt", "message": "Count the files" })))
+            .unwrap();
         let seen = exchange(&mut records, "one").await;
         let first = one_trace(&seen);
         let settled = of(&seen, "agent_settled");
@@ -1064,7 +1074,9 @@ mod tests {
         assert_eq!(verdict["task"], settled["task"], "where the full report is");
 
         // Accepted without words: the worker's report is the answer, as before reviews.
-        commands.send(json!({ "id": "two", "type": "prompt", "message": "Look again" }).to_string()).unwrap();
+        commands
+            .send(crate::shell::request_of(json!({ "id": "two", "type": "prompt", "message": "Look again" })))
+            .unwrap();
         let seen = exchange(&mut records, "two").await;
         assert_ne!(one_trace(&seen), first);
         assert_eq!(of(&seen, "agent_settled")["review"], "pending");

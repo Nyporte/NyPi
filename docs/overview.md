@@ -38,7 +38,7 @@ NyPi 是用 Rust（2024 Edition，Tokio）写的个人常驻智能体框架，�
 | `nypi-core` | 运行时与三个平面（`chat/`、`principal/`、任务池与 worker）、工具、`Inspector` 与沙盒、提示词库、ACP 驱动、读模型 |
 | `nypi-mesh` | 组网层，位于 `nypi-core` 旁：发现、加入与连到 Hub，中继，Hub 状态的复制与迁移，属主专用套接字；只依赖 `nypi-vault` 与 `nypi-node` |
 | `nypi-node` / `nypi-node-proto` | 设备节点及其协议：在一台设备上执行调用；不含模型、会话与存储代码，可编译到手机 |
-| `nypi-hub` / `nypi-hub-proto` | 中枢：唯一主对话、统一协议外壳、设备注册表、渠道（Telegram、入站 Webhook）、定时与看门狗；proto 是界面与 Hub 之间的类型化记录 |
+| `nypi-hub` / `nypi-hub-proto` | 中枢：唯一主对话、统一协议外壳、设备注册表、渠道（Telegram、入站 Webhook）、定时与看门狗；proto 是界面与 Hub 之间往来的类型化命令与记录（D128、D155） |
 | `nypi-board` / `nypi-board-proto` | 看板服务（HTTP 接口、实时流、操作）及其线上类型；页面的 TypeScript 类型由 proto 生成并做契约检查（D123） |
 | `nypi-eval` | 离线基准评测，位于 `nypi-hub` 旁，只被 `nypi-cli` 依赖 |
 | `nypi-cli` | `nypi` 程序本身：命令行、全屏终端界面、supervisor、自我更新；把页面文件内嵌后交给看板 |
@@ -69,6 +69,10 @@ flowchart LR
   命令都连到它，但它不跑渠道、不接其他机器、不托管看板，`-p` 只为一次回答而持有时也不跑定时与看门狗。Hub 运行时，
   命令行上的模型、思考级别、工具、会话与 `--chat-model` 一律拒绝；`--standalone` 已删除。定时触发、全局履职复盘与
   看门狗的接续只在 Hub 里进行；Hub 不在时 supervisor 只发告警、重发发件箱，不触发定时、不接续任务、不发起复盘。
+- **命令与记录都有类型**（D128、D155）：发给 Hub 的每条命令都是 `nypi-hub-proto` 里的 `Command`（沿用 Pi 的字段名与
+  各界面原有的 JSON 形状，Pi 的运行时命令原样转交），进程内直接传类型化的值，从连接读入的一行只解析一次；提示的来源
+  是枚举 `Origin`，Principal 拿到的是它的类型 `Kind`，不再比对字符串。一条记录说什么只由 `records::said_of` 措辞一次，
+  终端、`nypi send`、全屏界面与 Telegram 只加各自的括号、颜色或首字母大写。
 - **调用去哪里**：设备工具每次调用都可指定设备与目录；先由 Hub 的 `Inspector` 按目标位置判断并审批，再交给那台设备的
   节点，由它自己的 guard 与沙盒再把一道关。
 - **加入**（D93）：新机器执行 `nypi node up`，局域网用 mDNS、异地用用户自己保存的入口找到 Hub，双方算出同一个六位

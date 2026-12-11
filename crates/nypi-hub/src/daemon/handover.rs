@@ -238,7 +238,7 @@ async fn stop_work(remote: &Arc<remote::Remote>) {
     principal_idle(&remote.paths, Duration::from_secs(settings.hub.handover_wait_seconds)).await;
     handover.flag.set(true);
     let thread = remote.primary.thread();
-    thread.send(json!({ "id": "handover", "type": "abort" }).to_string());
+    thread.send(Request::new(Some("handover".into()), Command::Abort));
     for _ in 0..100 {
         if !thread.busy() {
             break;

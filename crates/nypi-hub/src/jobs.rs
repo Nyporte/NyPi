@@ -21,7 +21,7 @@ use nypi_core::ledger::TaskRecord;
 use nypi_core::place::{DeviceFolder, Remote};
 use nypi_core::pulse::{PulseBus, PulseId, PulseSource};
 use nypi_core::runtime::{HandingOver, Runtime, RuntimeOptions, SessionMode};
-use serde_json::json;
+use nypi_hub_proto::{Command, Origin, Prompt, Request};
 use tokio::sync::{Notify, broadcast};
 
 use crate::daemon::{PrimaryStream, Role, Thread};
@@ -223,9 +223,15 @@ impl Jobs {
                 // The hub's conversation takes it, after whatever runs, and works where the
                 // schedule was set: in that folder, or at that device's folder.
                 let focus = inner.primary.focus_at(Some(&cwd), remote.as_ref());
-                let command = json!({ "type": "prompt", "message": text, "source": source, "origin": "timer",
-                                      "cause": cause, "focus": focus });
-                anyhow::ensure!(inner.primary.thread().send(command.to_string()), "the conversation is closed");
+                let prompt = Prompt {
+                    source: Some(serde_json::to_value(source)?),
+                    origin: Some(Origin::Timer),
+                    cause: cause.map(|cause| cause.0),
+                    focus: Some(focus),
+                    ..Prompt::said(text)
+                };
+                let request = Request::new(None, Command::Prompt(prompt));
+                anyhow::ensure!(inner.primary.thread().send(request), "the conversation is closed");
                 Ok(())
             }
             Order::Resume(task) => {

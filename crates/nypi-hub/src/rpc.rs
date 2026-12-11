@@ -2,15 +2,17 @@
 //! events on stdout (principle A7). Command and response records follow Pi's RPC mode; event
 //! payloads are NyPi's `AgentEvent`s, plus `approval_request` and a status on `agent_settled`
 //! (docs/architecture.md, decision D16). The protocol itself is the hub's shell (`shell`,
-//! decision D123), here with the worker alone behind it; this is its stdio.
+//! decision D123), here with the worker alone behind it; this is its stdio, where each line is
+//! read into its command once (decision D155).
 
 use std::io::{BufRead, Read, Write};
 
 use nypi_core::runtime::Runtime;
+use nypi_hub_proto::Request;
 use tokio::sync::mpsc;
 
 use crate::link::MAX_RECORD;
-use crate::records::Outgoing;
+use crate::records::{FromHub, Outgoing};
 
 /// Room for a `get_tree` record of a session hundreds of thousands of entries long.
 const WRITER_STACK: usize = 256 << 20;
@@ -30,30 +32,38 @@ pub async fn run(runtime: Runtime) -> anyhow::Result<()> {
             }
         }
     })?;
-    serve(runtime, spawn_line_reader(), out).await;
+    serve(runtime, spawn_line_reader(out.clone()), out).await;
     let _ = tokio::task::spawn_blocking(move || writer.join()).await;
     Ok(())
 }
 
 /// The protocol loop, separated from stdio so tests can drive it.
-pub async fn serve(runtime: Runtime, commands: mpsc::UnboundedReceiver<String>, out: mpsc::UnboundedSender<Outgoing>) {
+pub async fn serve(runtime: Runtime, commands: mpsc::UnboundedReceiver<Request>, out: mpsc::UnboundedSender<Outgoing>) {
     crate::shell::worker_only::serve(runtime, commands, out, "rpc", Vec::new()).await;
 }
 
-/// Stdin's lines, for `serve`.
-fn spawn_line_reader() -> mpsc::UnboundedReceiver<String> {
+/// Stdin's commands, for `serve`: a line that is not one is answered on `out`, as not read.
+fn spawn_line_reader(out: mpsc::UnboundedSender<Outgoing>) -> mpsc::UnboundedReceiver<Request> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        read_commands(std::io::stdin().lock(), MAX_RECORD, &tx);
+        read_lines(std::io::stdin().lock(), MAX_RECORD, |line| hand_over(&line, &tx, &out));
     });
     rx
 }
 
-/// Hand over each line of `input`, split on LF only: Unicode line separators are valid inside JSON
-/// strings. A line longer than `limit` is read past without being kept (decision D134), and a word
-/// saying so goes in its place: it is no command, so the shell answers it as it answers any line
-/// it cannot parse, and the next line is taken as usual.
-fn read_commands(mut input: impl BufRead, limit: usize, commands: &mpsc::UnboundedSender<String>) {
+/// Hand over the command `line` says, or answer that it says none. False once nobody takes either.
+fn hand_over(line: &str, commands: &mpsc::UnboundedSender<Request>, out: &mpsc::UnboundedSender<Outgoing>) -> bool {
+    match Request::read(line) {
+        Ok(request) => commands.send(request).is_ok(),
+        Err(refused) => out.send(FromHub::Response(refused).into()).is_ok(),
+    }
+}
+
+/// Hand `take` each line of `input`, split on LF only: Unicode line separators are valid inside
+/// JSON strings. A line longer than `limit` is read past without being kept (decision D134), and a
+/// word saying so goes in its place: it is no command, so it is answered as any line that does not
+/// read, and the next line is taken as usual. Ends when `take` says no more.
+fn read_lines(mut input: impl BufRead, limit: usize, mut take: impl FnMut(String) -> bool) {
     loop {
         let mut line = Vec::new();
         match (&mut input).take(limit as u64 + 1).read_until(b'\n', &mut line) {
@@ -70,7 +80,7 @@ fn read_commands(mut input: impl BufRead, limit: usize, commands: &mpsc::Unbound
         while matches!(line.last(), Some(b'\n' | b'\r')) {
             line.pop();
         }
-        if !line.is_empty() && commands.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+        if !line.is_empty() && !take(String::from_utf8_lossy(&line).into_owned()) {
             return;
         }
     }
@@ -89,11 +99,12 @@ mod tests {
     /// it is kept, and the commands after it are taken (decision D134).
     #[test]
     fn a_line_past_the_limit_costs_only_itself() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut lines = Vec::new();
         let input = format!("{{\"a\":1}}\r\n\n{}\n{{\"b\":2}}\n{}", "x".repeat(1000), "y".repeat(1000));
-        read_commands(input.as_bytes(), 64, &tx);
-        drop(tx);
-        let lines: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        read_lines(input.as_bytes(), 64, |line| {
+            lines.push(line);
+            true
+        });
         let left_out = "<a line longer than 64 bytes, left out>";
         assert_eq!(lines, ["{\"a\":1}", left_out, "{\"b\":2}", left_out]);
         assert!(serde_json::from_str::<Value>(left_out).is_err());
@@ -102,10 +113,11 @@ mod tests {
     /// One byte over with its newline, the line has been read whole: the next one is not skipped.
     #[test]
     fn a_line_one_byte_past_the_limit_takes_no_other_with_it() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        read_commands(format!("{}\nnext\n", "x".repeat(64)).as_bytes(), 64, &tx);
-        drop(tx);
-        let lines: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let mut lines = Vec::new();
+        read_lines(format!("{}\nnext\n", "x".repeat(64)).as_bytes(), 64, |line| {
+            lines.push(line);
+            true
+        });
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[1], "next");
     }
@@ -143,7 +155,7 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         send(json!({ "type": "set_auto_retry", "enabled": false }));
         send(json!({ "type": "set_auto_compaction", "enabled": false }));
@@ -206,7 +218,7 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
         for prompt in ["first", "second"] {
             send(json!({ "type": "prompt", "message": prompt }));
             next_of(&mut records, "agent_settled").await;
@@ -253,7 +265,7 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         send(json!({ "type": "bash", "command": "echo visible; exit 3" }));
         let result = next_of(&mut records, "response").await["data"].clone();
@@ -286,8 +298,8 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
-        commands.send(json!({ "id": "b", "type": "bash", "command": "sleep 30" }).to_string()).unwrap();
-        commands.send(json!({ "id": "a", "type": "abort_bash" }).to_string()).unwrap();
+        commands.send(crate::shell::request_of(json!({ "id": "b", "type": "bash", "command": "sleep 30" }))).unwrap();
+        commands.send(crate::shell::request_of(json!({ "id": "a", "type": "abort_bash" }))).unwrap();
         let started = std::time::Instant::now();
         assert_eq!(next_of(&mut records, "response").await["command"], "abort_bash");
         let result = next_of(&mut records, "response").await;
@@ -305,9 +317,9 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(faux_runtime(home.path(), work.path(), &faux), input, out));
-        commands.send(json!({ "type": "prompt", "message": "hi" }).to_string()).unwrap();
+        commands.send(crate::shell::request_of(json!({ "type": "prompt", "message": "hi" }))).unwrap();
         next_of(&mut records, "auto_retry_start").await;
-        commands.send(json!({ "id": "r", "type": "abort_retry" }).to_string()).unwrap();
+        commands.send(crate::shell::request_of(json!({ "id": "r", "type": "abort_retry" }))).unwrap();
         let end = next_of(&mut records, "auto_retry_end").await;
         assert_eq!((end["success"].clone(), end["finalError"].clone()), (json!(false), json!("Retry cancelled")));
         next_of(&mut records, "agent_settled").await;
@@ -343,7 +355,9 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let _server = tokio::spawn(serve(runtime, input, out));
-        commands.send(json!({ "type": "typing", "text": "can you book the dentist?" }).to_string()).unwrap();
+        commands
+            .send(crate::shell::request_of(json!({ "type": "typing", "text": "can you book the dentist?" })))
+            .unwrap();
         let hint = next_of(&mut records, "memory_hint").await;
         assert_eq!(hint["memories"][0]["text"], "The user's dentist is Dr. Lin.", "{hint}");
     }
@@ -368,13 +382,14 @@ mod tests {
         .unwrap();
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
-        let server = tokio::spawn(serve(runtime, input, out));
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let server = tokio::spawn(serve(runtime, input, out.clone()));
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         send(json!({ "id": 1, "type": "get_state" }));
         let state = next_of(&mut records, "response").await;
         assert_eq!((state["id"].clone(), state["data"]["isStreaming"].clone()), (json!(1), json!(false)));
-        commands.send("not json".into()).unwrap();
+        // A line that is no command is answered where it is read, never handed on.
+        assert!(hand_over("not json", &commands, &out));
         assert_eq!(next_of(&mut records, "response").await["command"], "parse");
 
         send(json!({ "id": "p", "type": "prompt", "message": "push it" }));
@@ -424,7 +439,7 @@ mod tests {
         let (commands, input) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve(runtime, input, out));
-        commands.send(json!({ "type": "prompt", "message": "push it" }).to_string()).unwrap();
+        commands.send(crate::shell::request_of(json!({ "type": "prompt", "message": "push it" }))).unwrap();
         let request = next_of(&mut records, "approval_request").await;
         let Some(nypi_core::inspector::ApprovalEvent::Waiting { id, .. }) = shown.recv().await else { panic!() };
         assert_eq!(request["id"], json!(id), "one id on the board and on the stream");
@@ -474,7 +489,7 @@ mod sourced_tests {
         let (out, mut records) = crate::shell::wire();
         let server = tokio::spawn(serve_as(runtime, input, out, "hub", Vec::new()));
         use serde_json::Value;
-        let send = |v: Value| commands.send(v.to_string()).unwrap();
+        let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
         async fn next_of(records: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
             loop {
                 let record = tokio::time::timeout(std::time::Duration::from_secs(20), records.recv())

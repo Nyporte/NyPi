@@ -12,9 +12,9 @@ use nypi_core::flight::{FlightMeta, FlightTool, FlightTracker, Keeping, Plane, T
 use nypi_core::inspector::Alert;
 use nypi_core::retry::RetryNotice;
 use nypi_core::runtime::RuntimeEvent;
-use nypi_hub::records::{Disposition, Hello, HubRecord, RunEvent, Settled};
-use nypi_hub_proto::FromHub;
-use serde_json::Value;
+pub use nypi_hub::records::one_line;
+use nypi_hub::records::{Disposition, Hello, HubRecord, RunEvent, Settled, Tone, Wording, said_of};
+use nypi_hub_proto::{Command, FromHub, Request};
 
 use super::input::Input;
 use crate::client::runtime_event;
@@ -117,7 +117,7 @@ pub struct App {
     pub hint: Option<String>,
     pub quit: bool,
     /// Commands for the thread, sent by the loop that owns the link.
-    pub out: Vec<Value>,
+    pub out: Vec<Request>,
     /// What the records mean, as every interface reads them.
     pub conversation: Conversation,
     open_chat: Option<usize>,
@@ -203,8 +203,8 @@ impl App {
     }
 
     /// A command on its way to the thread: an answer takes its question off the screen at once.
-    pub fn send(&mut self, command: Value) {
-        if command["type"] == "prompt" {
+    pub fn send(&mut self, command: Request) {
+        if matches!(command.command, Command::Prompt(_)) {
             self.hint = None;
         }
         self.conversation.sending(&command);
@@ -257,6 +257,23 @@ impl App {
         }
     }
 
+    /// Words in the screen's frame: a sentence, as a notice of their weight.
+    fn worded(&mut self, wording: Wording) {
+        let level = match wording.tone {
+            Tone::Step | Tone::Aside => Level::Info,
+            Tone::Asks | Tone::Warns => Level::Warn,
+            Tone::Fails => Level::Error,
+        };
+        self.notice(level, wording.sentence());
+    }
+
+    /// What `record` says, in the wording every front end shares (decision D155).
+    fn said(&mut self, record: &HubRecord) {
+        if let Some(wording) = said_of(record) {
+            self.worded(wording);
+        }
+    }
+
     /// Take one record of the thread.
     pub fn on_record(&mut self, record: &HubRecord) {
         let observed = self.conversation.observe(record);
@@ -267,9 +284,7 @@ impl App {
         // those of several would only interleave.
         if let Some(lane) = &record.lane {
             match &record.body {
-                FromHub::TaskStarted { task, .. } => {
-                    self.notice(Level::Info, format!("Task {lane} started: {}", one_line(task, 160)));
-                }
+                FromHub::TaskStarted { .. } => self.said(record),
                 FromHub::Event(RunEvent::Agent(event)) => {
                     if let Some(view) = self.lanes.iter_mut().find(|view| view.lane.as_ref() == Some(lane)) {
                         view.flight.observe(event);
@@ -277,8 +292,7 @@ impl App {
                     self.act_of(event, &format!("{lane} "));
                 }
                 FromHub::AgentSettled(settled) => {
-                    let review = if settled.under_review() { ", under review" } else { "" };
-                    self.notice(Level::Info, format!("Task {lane} settled: {}{review}", settled.kind()));
+                    self.said(record);
                     if let Some(answer) = settled.answer().filter(|_| !settled.under_review()) {
                         self.notice(Level::Success, answer.trim().to_string());
                     }
@@ -291,18 +305,13 @@ impl App {
             // Another interface's words are shown as they arrive; one's own are on screen already.
             self.user(text);
         }
+        for wording in observed.notes() {
+            self.worded(wording);
+        }
         if let FromHub::UserSaid { text } = &record.body {
             self.act(format!("said: {}", one_line(text, 60)));
         }
         match &record.body {
-            FromHub::TaskReviewed(reviewed) => {
-                if !reviewed.accepted {
-                    let round = reviewed.round.max(1);
-                    self.notice(Level::Info, format!("The report fell short; sent back to the worker (round {round})"));
-                } else if let Some(task) = reviewed.task.as_ref().filter(|_| reviewed.said) {
-                    self.notice(Level::Info, format!("Full report: nypi tasks show {task}"));
-                }
-            }
             FromHub::TaskReport(settled) => {
                 if let Some(answer) = settled.answer() {
                     self.notice(Level::Success, answer.trim().to_string());
@@ -310,7 +319,7 @@ impl App {
             }
             FromHub::TaskStarted { task, .. } => {
                 self.task = Some(TaskView::new(None, task));
-                self.notice(Level::Info, format!("Task started: {}", one_line(task, 200)));
+                self.said(record);
                 self.act(format!("→ worker: {}", one_line(task, 60)));
             }
             FromHub::ChatSettled(settled) => {
@@ -330,39 +339,15 @@ impl App {
                     self.reindex_after(index);
                 }
             }
-            FromHub::ChatFailed(failed) => {
+            FromHub::ChatFailed(_) => {
                 self.open_chat = None;
-                self.notice(Level::Error, format!("Chat model failed: {}", failed.error));
-                let next = if failed.delegated {
-                    "Passed your message straight to the worker."
-                } else {
-                    "The worker is busy; say it again shortly, or /abort the task."
-                };
-                self.notice(Level::Warn, next);
-            }
-            FromHub::ApprovalRequest(asked) => {
-                self.notice(
-                    Level::Warn,
-                    format!("Approval needed: {} · {}", asked.tool, one_line(&asked.summary, 200)),
-                );
-            }
-            FromHub::ApprovalResolved { .. } => {
-                // Still waiting here: somebody else answered it (another terminal, Telegram).
-                if let Some(approved) = observed.elsewhere {
-                    let verdict = if approved { "approved" } else { "denied" };
-                    self.notice(Level::Info, format!("Approval {verdict} elsewhere"));
-                }
+                self.said(record);
             }
             FromHub::AgentSettled(settled) => self.settled(settled),
-            FromHub::Response(response) if !response.success => {
-                self.notice(Level::Warn, response.error.clone().unwrap_or_else(|| "refused".into()));
-            }
-            FromHub::Response(response) => {
-                if let Some(Disposition::Handled) = response.disposition() {
-                    let output = response.output().unwrap_or_default();
-                    if !output.trim().is_empty() {
-                        self.notice(Level::Info, output.to_string());
-                    }
+            FromHub::Response(response) if response.success && response.disposition() == Some(Disposition::Handled) => {
+                let output = response.output().unwrap_or_default();
+                if !output.trim().is_empty() {
+                    self.notice(Level::Info, output.to_string());
                 }
             }
             FromHub::MemoryHint(hint) => {
@@ -371,27 +356,16 @@ impl App {
                 self.hint = (!memories.is_empty() && !self.input.is_empty())
                     .then(|| format!("remembers: {}", memories.join(" · ")));
             }
-            FromHub::Reflection { summary } => self.notice(Level::Info, summary.clone()),
-            FromHub::SourcedPrompt(_) => {
-                // Nobody's words: said by a note, and not shown again when its message comes by.
-                if let Some(note) = crate::client::show(record, true) {
-                    self.notice(Level::Info, note.trim_matches(['[', ']']).to_string());
-                }
-            }
-            FromHub::DaemonLagged { missed } => {
-                self.notice(Level::Warn, format!("{missed} records went by too fast to show"))
-            }
-            // A machine or a browser asks to join (decision D93): answered here as anywhere.
-            FromHub::JoinRequest(_) => {
-                if let Some(note) = crate::client::show(record, true) {
-                    self.notice(Level::Warn, note.trim_start_matches('[').replacen("] ", ": ", 1));
-                }
-            }
-            FromHub::JoinResolved { .. } => {
-                if let Some(name) = &observed.join_gone {
-                    self.notice(Level::Info, format!("The join request of {name} was answered, or expired"));
-                }
-            }
+            // Nobody's words (a sourced prompt) are said by a note, and not shown again when its
+            // message comes by; a join request is answered here as anywhere (decision D93).
+            FromHub::TaskReviewed(_)
+            | FromHub::ApprovalRequest(_)
+            | FromHub::Response(_)
+            | FromHub::Reflection { .. }
+            | FromHub::SourcedPrompt(_)
+            | FromHub::DaemonLagged { .. }
+            | FromHub::JoinRequest(_) => self.said(record),
+            FromHub::ApprovalResolved { .. } | FromHub::JoinResolved { .. } => {}
             _ => self.on_event(record),
         }
     }
@@ -558,15 +532,10 @@ impl App {
     }
 }
 
-pub fn one_line(text: &str, limit: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > limit { format!("{}…", line.chars().take(limit).collect::<String>()) } else { line }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     impl App {
         /// A record as the link reads it from the line it came as.
@@ -596,7 +565,7 @@ mod tests {
                           "code": "123456", "text": "mini asks to join" }));
         assert!(
             matches!(app.entries.last(), Some(Entry::Notice { text, level: Level::Warn })
-                if text.starts_with("join request · 123456: mini asks to join") && text.contains("/refuse 123456")),
+                if text.starts_with("Join request · 123456 · mini asks to join") && text.contains("/refuse 123456")),
             "{:?}",
             app.entries
         );
@@ -690,11 +659,12 @@ mod tests {
         assert_eq!((shown.id.as_str(), shown.waiting), ("approval-1", 2));
         app.take(&json!({ "type": "approval_resolved", "id": "approval-1", "approved": true }));
         assert_eq!(app.approval.as_ref().unwrap().id, "approval-2");
-        assert!(
-            matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval approved elsewhere")
-        );
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval granted elsewhere"));
         // One answered here is taken off before the record comes back, and is not announced.
-        app.send(json!({ "type": "approval_response", "id": "approval-2", "approved": false }));
+        app.send(Request::new(
+            None,
+            Command::ApprovalResponse { id: "approval-2".into(), approved: false, reason: None },
+        ));
         let before = app.entries.len();
         app.take(&json!({ "type": "approval_resolved", "id": "approval-2", "approved": false }));
         assert_eq!((app.entries.len(), app.approval.is_none()), (before, true));

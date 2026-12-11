@@ -437,12 +437,11 @@ where
                 }
                 Err(_) => Some(String::new()),
             };
-            let command = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok());
-            match command.as_ref().map(crate::protocol::parse) {
+            match first.as_deref().and_then(|line| Request::read(line).ok()).map(|request| request.command) {
                 // One of the hub's own commands (decision D96): a personal machine only, and only
                 // what the allowlist names; it never reaches the conversation.
                 // A folder it names is on that machine, and nothing here.
-                Some(crate::protocol::HubCommand::Admin { argv, input, cwd: _ }) => {
+                Some(Command::Admin { argv, input, cwd: _ }) => {
                     log(&format!("{} asks for nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
                     let context = AdminContext { nodes: Some(nodes.clone()), cwd: None };
                     let personal = peer.trust == Trust::Personal;

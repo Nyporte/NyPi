@@ -15,6 +15,7 @@ use nypi_core::attachments::UserAttachment;
 use nypi_core::place::Focus;
 use nypi_core::runtime::{InputHandle, Job, RunOutcome, RunRequest, Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
+use nypi_hub_proto::{Command, Prompt, Request, StreamingBehavior};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::records::{event_record, settled_record, sourced_record};
 use super::{CommandId, Planes, Ran, Shell, bash_result};
 use crate::commands;
-use crate::protocol::{Behavior, HubCommand, RuntimeCommand, Sourced};
+use crate::protocol::{RuntimeCommand, Sourced};
 use crate::records::{Disposition, Outgoing};
 
 /// How long reflections on the last tasks get to finish once the input has closed.
@@ -35,7 +36,7 @@ type Owning<T> = Pin<Box<dyn Future<Output = (Box<Runtime>, T)> + Send>>;
 /// command is taken: a thread's interrupted tasks, resumed before new work (principle B6).
 pub(crate) async fn serve(
     mut runtime: Runtime,
-    commands: mpsc::UnboundedReceiver<String>,
+    commands: mpsc::UnboundedReceiver<Request>,
     out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     first: Vec<Job>,
@@ -189,20 +190,16 @@ impl Planes for WorkerOnly {
         self.occupied()
     }
 
-    fn refusal(&self, command: &HubCommand, kind: &str) -> Option<String> {
+    fn refusal(&self, command: &Command, kind: &str) -> Option<String> {
         match (&self.state, command) {
-            (State::Bash { .. }, HubCommand::AbortBash | HubCommand::Typing(_)) => None,
+            (State::Bash { .. }, Command::AbortBash | Command::Typing { .. }) => None,
             (State::Bash { .. }, _) => Some(format!("{kind} is not available while a bash command runs")),
-            (State::Running(_), HubCommand::Prompt { behavior: None, .. }) => {
+            (State::Running(_), Command::Prompt(Prompt { streaming_behavior: None, source: None, .. })) => {
                 Some("Agent is already running; set streamingBehavior to \"steer\" or \"followUp\" to queue".into())
             }
             (
                 State::Running(_),
-                HubCommand::AbortBash
-                | HubCommand::Bash { .. }
-                | HubCommand::Runtime(_)
-                | HubCommand::Admin { .. }
-                | HubCommand::Unknown,
+                Command::AbortBash | Command::Bash { .. } | Command::Runtime(_) | Command::Admin { .. },
             ) => Some(format!("{kind} is not available while a run is active")),
             _ => None,
         }
@@ -252,20 +249,21 @@ impl Planes for WorkerOnly {
         // nobody's words.
         shell.records.emit(sourced_record(&sourced));
         // Named for its origin in the ledger for this run only, at its sender's focus.
-        let request = RunRequest { focus: sourced.focus, origin: sourced.origin, ..Default::default() };
+        let origin = sourced.origin.map(String::from);
+        let request = RunRequest { focus: sourced.focus, origin, ..Default::default() };
         let job = Job::Sourced { text: sourced.text, source: sourced.source, cause: sourced.cause };
         self.start(shell, job, request);
     }
 
-    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: Behavior, text: String) {
+    fn instruct(&mut self, shell: &mut Shell, id: CommandId, kind: &str, behavior: StreamingBehavior, text: String) {
         let input = match &self.state {
             State::Idle(runtime) => runtime.input(),
             State::Running(run) => run.input.clone(),
             _ => return shell.records.error(&id, kind, format!("{kind} is not available while a bash command runs")),
         };
         match behavior {
-            Behavior::Steer => input.steer(Message::user_text(text)),
-            Behavior::FollowUp => input.follow_up(Message::user_text(text)),
+            StreamingBehavior::Steer => input.steer(Message::user_text(text)),
+            StreamingBehavior::FollowUp => input.follow_up(Message::user_text(text)),
         }
         shell.records.taken(&id, kind, Ok(Disposition::Queued.into()), None);
     }

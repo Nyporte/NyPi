@@ -39,7 +39,7 @@ before changing what a rule protects. Code is named only where a change must go 
   `nypi_mesh::owner_socket`). It depends only on `nypi-vault` and `nypi-node` and reads no settings file: the hub
   hands it what it uses (`nypi_hub::mesh`).
 - **`nypi-eval`** (D78) sits beside `nypi-hub`: it depends on `nypi-core` and below; only `nypi-cli` depends on it.
-- **`nypi-hub-proto`** (D79, D128, D136) is serde only and depends on nothing of NyPi.
+- **`nypi-hub-proto`** (D79, D128, D136, D155) is serde only and depends on nothing of NyPi.
 - **`nypi-node`** and **`nypi-node-proto`** build for a phone: no model, session, provider, store, or HTTP-framework
   code. Each crate names its own Tokio features; the workspace names none.
 - **`nypi-board`** (D122) holds nothing of `nypi-cli`, which hands it the page's files, embedded by `build.rs` from
@@ -303,10 +303,15 @@ before changing what a rule protects. Code is named only where a change must go 
   goes behind the `Planes` trait (`three_planes` for every conversation, `worker_only` for the RPC mode and a job's
   thread, D152), and `shell::tests` sends both kinds the shell's commands. What the Principal decides of a prompt
   that is not the user's words is `principal::handed`, never the shell's.
-- **Records are typed** (D128, D150): emitted as `nypi_hub_proto::Record`s, matched in process, serialized once, where
-  they leave. Never build a record as a `json!` value, re-parse a line inside the process, match a record's type by
-  its text, or serialize a value of core's to parse it back. A new record is a `FromHub` variant with a wire-shape
-  test.
+- **Records and commands are typed** (D128, D150, D155): a record is emitted as a `nypi_hub_proto::Record`, matched in
+  process, serialized once, where it leaves; a command is a `nypi_hub_proto::Command`, handed over typed in process
+  and read once where a line arrives (`Request::read`). Never build either as a `json!` value, re-parse a line inside
+  the process, match a type by its text, or serialize a value of core's to parse it back. A new record is a `FromHub`
+  variant, a new command or field a `Command` one, each with a wire-shape test. A prompt's origin is an `Origin`, and
+  the Principal is handed its `Kind`.
+- **A record is worded once** (D155), by `nypi_hub::records::said_of`, undecorated: a front end adds only its
+  brackets, colour, or capital, never words of its own for what the record says, and never takes the shared words
+  apart.
 - **Whose a record is, is told by its trace** (D136, D152): a record of a piece of work carries `trace_id` from the
   response that begins it to its last word, and an exchange begins only when a response names one. What an interface
   or a channel asked is followed by `nypi_hub_proto::ExchangeTracker` alone, which is given every record: never count
