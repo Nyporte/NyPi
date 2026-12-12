@@ -746,8 +746,8 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         Action::Say { text, attachments, .. } if text.trim().is_empty() && attachments.is_empty() => {
             ActionResult::refused(Outcome::EmptyMessage)
         }
-        Action::Say { text, device, folder, attachments } => {
-            say(board, &text, device.as_deref(), folder.as_deref(), attachments).await
+        Action::Say { text, device, folder, attachments, reply_to } => {
+            say(board, &text, device.as_deref(), folder.as_deref(), attachments, reply_to).await
         }
         Action::Typing { text } => {
             // Passed on without waiting: the page sends it on a pause in typing, and nothing
@@ -836,6 +836,7 @@ async fn say(
     device: Option<&str>,
     folder: Option<&str>,
     attachments: Vec<nypi_board_proto::UserAttachment>,
+    reply_to: Option<String>,
 ) -> ActionResult {
     let checked = match checked_attachments(board, attachments).await {
         Ok(checked) => checked,
@@ -847,7 +848,7 @@ async fn say(
     let place = Place::of(device, folder);
     let text = text.to_string();
     // The place is checked against the folders and devices on disk: off the async threads.
-    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text, &checked)).await;
+    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text, &checked, reply_to)).await;
     match said {
         Ok(Said::Sent) => ActionResult::done(Outcome::Sent),
         Ok(Said::NoHub) => ActionResult::refused(Outcome::HubStopping),
@@ -1175,7 +1176,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             let paths = &board.paths;
             let mut files = Vec::new();
             if ask.chat {
-                files.push(paths.chat_turns());
+                files.extend([paths.chat_turns(), super::acknowledged_file(paths)]);
             }
             if let Some(id) = &ask.activation {
                 files.extend([paths.activation_log(id), paths.principal_status()]);
@@ -1254,8 +1255,13 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             }
                             None
                         }
-                        Ok(Change::Stored) if ask.task.is_some() && story_due.is_none() => {
-                            story_due = Some(tokio::time::Instant::now() + STORY_EVERY);
+                        Ok(Change::Stored) => {
+                            if ask.task.is_some() && story_due.is_none() {
+                                story_due = Some(tokio::time::Instant::now() + STORY_EVERY);
+                            }
+                            if ask.chat {
+                                planes_due = soon(planes_due);
+                            }
                             None
                         }
                         // A record this stream shows was written (decision D122): read it now.
@@ -1425,13 +1431,20 @@ async fn planes_event(
                 for turn in &changed {
                     known.insert(turn.turn_id.clone(), turn.clone());
                 }
-                // What scrolled out of the followed turns is forgotten with them.
-                if known.len() > CHAT_FOLLOWED * 2 {
-                    let followed: HashSet<&str> = view.turns.iter().map(|turn| turn.turn_id.as_str()).collect();
-                    known.retain(|id, _| followed.contains(id.as_str()));
-                }
-                if !changed.is_empty() {
-                    events.push(LiveEvent::ChatTurns { turns: changed });
+                // The service owns the window, including pending questions older than its tail.
+                // An answer or dismissal can remove a turn without adding any visible turn.
+                let followed: HashSet<_> = view.turns.iter().map(|turn| turn.turn_id.as_str()).collect();
+                let mut removed = Vec::new();
+                known.retain(|id, _| {
+                    if followed.contains(id.as_str()) {
+                        true
+                    } else {
+                        removed.push(id.clone());
+                        false
+                    }
+                });
+                if !changed.is_empty() || !removed.is_empty() {
+                    events.push(LiveEvent::ChatTurns { turns: changed, removed });
                 }
             }
             None => {

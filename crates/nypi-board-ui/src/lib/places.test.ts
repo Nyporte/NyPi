@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { goalProjects, placeLabel, sayAction, spotOf } from "./places";
+import { goalProjects, placeLabel, recentSpots, sayAction, spotOf } from "./places";
 
 describe("goalProjects", () => {
   it("offers the open goals' folders, each once", () => {
     const projects = goalProjects([
-      { text: "Done one", done: true, spot: "~/old" },
-      { text: "Ship the site", done: false, spot: "~/code/site" },
+      { text: "Done one", done: true, spot: { folder: "~/old", device: null } },
+      { text: "Ship the site", done: false, spot: { folder: "~/code/site", device: null } },
       { text: "No folder", done: false },
-      { text: "Site again", done: false, spot: "~/code/site" },
-      { text: "Seed deck", done: false, spot: "~/deck on mini" },
+      { text: "Site again", done: false, spot: { folder: "~/code/site", device: null } },
+      { text: "Seed deck", done: false, spot: { folder: "~/deck", device: "mini" } },
     ]);
     expect(projects).toEqual([
       { goal: "Ship the site", spot: { device: null, folder: "~/code/site", label: "~/code/site" } },
-      { goal: "Seed deck", spot: { device: "mini", folder: "~/deck", label: "~/deck on mini" } },
+      { goal: "Seed deck", spot: { device: "mini", folder: "~/deck", label: "mini:~/deck" } },
     ]);
   });
 });
@@ -28,8 +28,19 @@ describe("sayAction", () => {
 
 describe("spotOf and placeLabel", () => {
   it("read each other back", () => {
-    const spot = spotOf("~/deck on mini");
-    expect(placeLabel(spot.device, spot.folder)).toBe("~/deck on mini");
-    expect(spotOf("/srv/a on b/c")).toEqual({ device: null, folder: "/srv/a on b/c", label: "/srv/a on b/c" });
+    const spot = spotOf({ folder: "~/deck", device: "mini" });
+    expect(placeLabel(spot.device, spot.folder)).toBe("mini:~/deck");
+    expect(spotOf({ folder: "/srv/a on b/c", device: null })).toEqual({ device: null, folder: "/srv/a on b/c", label: "/srv/a on b/c" });
   });
+});
+
+it("distinguishes a local path containing ' on ' from the remote place and sends the selected fields", () => {
+  const local = { device: null, folder: "/tmp/notes on lab" };
+  const remote = { device: "lab", folder: "/tmp/notes" };
+  const [here, there] = recentSpots([{ focus: remote }, { focus: local }]);
+  expect([here.label, there.label]).toEqual(["/tmp/notes on lab", "lab:/tmp/notes"]);
+  expect(sayAction("yes", [], here.device, here.folder, "decision-a")).toEqual({
+    action: "say", text: "yes", folder: local.folder, replyTo: "decision-a",
+  });
+  expect(sayAction("go", [], there.device, there.folder)).toMatchObject(remote);
 });

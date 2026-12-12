@@ -1575,8 +1575,9 @@ shown in full. The day's spend is under 健康 (Health), not there.
 
 - **实时 (Live)** is one conversation, and everything that waits for you is in it, once. A decision she asks you for
   is her own message, marked 待你处理 while it is open, with its answers as cards beneath it: one click sends an
-  answer, the pencil puts it in the box to change first, and 忽略 sets it aside. It closes by itself as soon as you
-  say anything after it. A step to allow or not (审批, with a reason she reads), a computer or browser asking to join
+  answer. Choose 回复 to write your own response, or the pencil to edit a choice first. The composer shows which
+  question you are answering. Sending the reply or pressing 忽略 closes that question. Other campaigns’ decisions
+  stay available, including while you chat or send files. A step to allow or not (审批, with a reason she reads), a computer or browser asking to join
   (设备加入; compare its six-digit code first), and alerts (警报) are entries of hers at the end of the conversation,
   just above the box, each with its buttons in place. A task that asked something or stopped is not among them: she
   decides what becomes of it and asks you herself only when it is yours to decide, and the task stays listed in 工作

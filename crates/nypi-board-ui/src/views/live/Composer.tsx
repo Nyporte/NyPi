@@ -18,7 +18,7 @@ import { chatProcess } from "@/lib/derive";
 import { isComposing, isSendKey } from "@/lib/keys";
 import { useMedia } from "@/lib/media";
 import { type MentionItem, type MentionKind, type MentionToken, mentionAt, mentionItems, rankMentions, replaceMention } from "@/lib/mentions";
-import { goalProjects, placeLabel, recentSpots, sayAction, spotOf } from "@/lib/places";
+import { goalProjects, placeKey, placeLabel, recentSpots, sayAction } from "@/lib/places";
 import { loadDraft, pageStores, rememberPlace, saveDraft } from "@/lib/stickyPlace";
 import { attachmentUrl, shouldFold } from "@/lib/userAttachments";
 import { useBoard } from "@/store";
@@ -30,6 +30,7 @@ import { useVaultIndex } from "./useVaultIndex";
 export interface Pending {
   id: number;
   text: string;
+  replyTo?: string;
   /** The files it named, as the board took them. */
   attachments: UserAttachment[];
   place: string | null;
@@ -57,11 +58,11 @@ function Option({ on, onClick, children }: { on: boolean; onClick: () => void; c
 
 export interface ComposerHandle {
   /** Puts `text` in the box, the caret after it; with `keep`, after a draft already there. */
-  fill(text: string, opts?: { keep?: boolean }): void;
+  fill(text: string, opts?: { keep?: boolean; replyTo?: string }): void;
   /** Sends `text` as the user's message, from the place set, as the send button does, leaving the
    * draft as it is (decision D144: a choice picked beneath a reply). False when it did not go: a
    * message already on its way, or the board refused it (its words are then put in the box). */
-  say(text: string): Promise<boolean>;
+  say(text: string, turnId: string): Promise<boolean>;
   /** Files dropped on the Live view. */
   attach(files: File[]): void;
 }
@@ -91,7 +92,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
   const devices = (allDevices ?? []).filter((d) => d.connected).map((d) => d.name);
   const turns = chatTurns ?? [];
   const spots = recentSpots(turns);
-  const projects = goalProjects(vault?.goals ?? (campaigns ?? []).flatMap((g) => (g.goal ? [g.goal] : []))).filter((p) => !spots.some((s) => s.label === p.spot.label));
+  const projects = goalProjects(vault?.goals ?? (campaigns ?? []).flatMap((g) => (g.goal ? [g.goal] : []))).filter((p) => !spots.some((s) => placeKey(s) === placeKey(p.spot)));
   const ref = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -136,7 +137,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
           <p className="px-2.5 pb-1 pt-2.5 text-2xs font-medium text-ink-3">最近位置</p>
           {spots.map((s) => (
             <Option
-              key={s.label}
+              key={placeKey(s)}
               on={device === s.device && folder.trim() === s.folder}
               onClick={() => {
                 setDevice(s.device);
@@ -153,7 +154,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
           <p className="px-2.5 pb-1 pt-2.5 text-2xs font-medium text-ink-3">目标项目</p>
           {projects.map((p) => (
             <Option
-              key={p.spot.label}
+              key={placeKey(p.spot)}
               on={device === p.spot.device && folder.trim() === p.spot.folder}
               onClick={() => {
                 setDevice(p.spot.device);
@@ -246,6 +247,7 @@ export const Composer = forwardRef<
   const area = useRef<HTMLTextAreaElement>(null);
   const chip = useRef<HTMLButtonElement>(null);
   const [initial] = useState(() => loadDraft(STORES.session, STORES.local));
+  const [replyTo, setReplyTo] = useState(initial.replyTo);
   const [text, setText] = useState(initial.text);
   // The words as they are now, for what finishes after an await.
   const latest = useRef(text);
@@ -284,8 +286,8 @@ export const Composer = forwardRef<
     return () => window.clearTimeout(timer);
   }, [text]);
   useEffect(
-    () => saveDraft({ text, device, folder, attachments: files.items.filter(isReady).map((i) => ({ attachment: i.attachment, ...(i.pasted ? { pastedLines: i.pasted.lines } : {}) })) }, STORES.session),
-    [text, device, folder, files.items],
+    () => saveDraft({ text, replyTo, device, folder, attachments: files.items.filter(isReady).map((i) => ({ attachment: i.attachment, ...(i.pasted ? { pastedLines: i.pasted.lines } : {}) })) }, STORES.session),
+    [text, replyTo, device, folder, files.items],
   );
   // The place the user chooses is remembered for the next tab and start; only when it changes, so
   // a tab opening at its own place leaves the one chosen in another alone.
@@ -342,9 +344,8 @@ export const Composer = forwardRef<
     const next = replaceMention(latest.current, token, item.insert);
     setText(next.text);
     if (item.spot && !folder.trim()) {
-      const spot = spotOf(item.spot);
-      setDevice(spot.device);
-      setFolder(spot.folder);
+      setDevice(item.spot.device);
+      setFolder(item.spot.folder);
     }
     setCaret(next.caret);
     window.setTimeout(() => {
@@ -355,16 +356,16 @@ export const Composer = forwardRef<
 
   /** One message out: its waiting bubble at once, then the board's answer. `restore` puts back what
    * a refused message took from the box. */
-  const deliver = async (said: string, attachments: UserAttachment[], restore: () => void): Promise<boolean> => {
+  const deliver = async (said: string, attachments: UserAttachment[], target: string | undefined, restore: () => void): Promise<boolean> => {
     if (sending.current) return false;
     sending.current = true;
     setBusy(true);
     const userTurns = useBoard.getState().chat?.turns.filter((t) => t.origin === "userSay") ?? [];
     const lastUserTurnId = userTurns[userTurns.length - 1]?.turnId ?? null;
     const id = ++pendingSeq;
-    onSent({ id, text: said, attachments, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
+    onSent({ id, text: said, replyTo: target, attachments, place, lastUserTurnId, sentAt: new Date().toISOString(), status: "sending" });
     try {
-      const result = await act(sayAction(said, attachments, device, folder), { quiet: true });
+      const result = await act(sayAction(said, attachments, device, folder, target), { quiet: true });
       if (!result.ok) {
         onSettled(id, null);
         restore();
@@ -383,9 +384,10 @@ export const Composer = forwardRef<
   };
 
   useImperativeHandle(handle, () => ({
-    fill(t: string, opts?: { keep?: boolean }) {
+    fill(t: string, opts?: { keep?: boolean; replyTo?: string }) {
+      setReplyTo(opts?.replyTo);
       const now = latest.current;
-      const next = opts?.keep && now.trim() ? `${now.replace(/\s+$/, "")}\n${t}` : t;
+      const next = opts?.keep && now.trim() ? (t ? `${now.trimEnd()}\n${t}` : now) : t;
       setText(next);
       // The caret after what was put in, ready for the user's words.
       window.setTimeout(() => {
@@ -395,11 +397,13 @@ export const Composer = forwardRef<
         el.setSelectionRange(el.value.length, el.value.length);
       }, 0);
     },
-    say(t: string) {
+    say(t: string, target: string) {
       const said = t.trim();
       if (!said) return Promise.resolve(false);
       // The words of a choice the board refused wait in the box, unless something is being written.
-      return deliver(said, [], () => setText((now) => (now.trim() ? now : said)));
+      return deliver(said, [], target, () => {
+        if (!latest.current.trim()) { setReplyTo(target); setText(said); }
+      });
     },
     attach(dropped: File[]) {
       if (files.attach(dropped)) area.current?.focus();
@@ -461,7 +465,9 @@ export const Composer = forwardRef<
     const attachments = sent.map((i) => i.attachment);
     setText("");
     area.current?.focus();
-    await deliver(said, attachments, () => {
+    setReplyTo(undefined);
+    await deliver(said, attachments, replyTo, () => {
+      if (!latest.current.trim()) setReplyTo(replyTo);
       // The words and files go back into the box, unless something new was typed or attached meanwhile.
       setText((now) => (now.trim() ? now : said));
       files.restore(sent);
@@ -501,6 +507,10 @@ export const Composer = forwardRef<
       {picking && <PlacePicker device={device} folder={folder} setDevice={setDevice} setFolder={setFolder} onClose={closePicker} />}
       {menuOpen && !picking && <MentionMenu items={mentions} active={active} onPick={chooseMention} onHover={moveMention} />}
       <div className="rounded-xl border bg-raised shadow-lift transition-shadow focus-within:shadow-float">
+        {replyTo && <div className="flex items-center gap-2 px-3 pt-2 text-xs text-ink-2">
+          <span>回复决策 {replyTo}</span>
+          <button type="button" onClick={() => setReplyTo(undefined)}>取消回复</button>
+        </div>}
         <ComposerFiles items={files.items} onRemove={files.remove} onRetry={files.retry} onExpand={(key) => void expand(key)} />
         {/* The box over an unseen copy of its words, in one grid cell: the copy's height (up to the
             limit) is the row's, so the box grows with its words without its height being set by script.

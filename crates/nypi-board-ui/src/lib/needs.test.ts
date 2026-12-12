@@ -58,7 +58,7 @@ describe("a decision as it waits, is answered, and is dismissed", () => {
 
   it("is settled the moment the user picks or replies, before the board's snapshot says so", () => {
     // A message on its way (a choice picked sends one).
-    const sent = settledNeeds(inbox, decisions(turns, [{ text: "Merge it.", sentAt: "2026-12-10T10:00:20Z" }]), NONE);
+    const sent = settledNeeds(inbox, decisions(turns, [{ replyTo: "d1", text: "Merge it.", sentAt: "2026-12-10T10:00:20Z" }]), NONE);
     expect([...sent]).toEqual(["decision:d1"]);
     expect(waitingDecisions(inbox, sent).size).toBe(0);
     expect(openCount(inbox, sent)).toBe(1);

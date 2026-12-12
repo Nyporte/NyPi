@@ -148,6 +148,7 @@ pub(crate) trait Planes: Send {
         text: String,
         attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
+        reply_to: Option<String>,
     );
 
     /// A slash or `!` command that needs the runtime. Its outcome comes back through
@@ -358,7 +359,7 @@ impl Shell {
         let kind = command.kind().to_string();
         // Before the planes may refuse or queue it: these act whatever runs. One sent with
         // attachments is no command (decision D141), and is refused as a prompt.
-        if let Command::Prompt(Prompt { message, source: None, attachments, .. }) = &command
+        if let Command::Prompt(Prompt { message, source: None, attachments, reply_to: None, .. }) = &command
             && attachments.is_empty()
             && let Some(output) = self.at_once(planes, message.trim())
         {
@@ -373,12 +374,22 @@ impl Shell {
             Command::Prompt(mut prompt) => match prompt.source.take() {
                 Some(source) => self.sourced(planes, id, Sourced::read(prompt, source)).await,
                 None => match prompt.streaming_behavior {
-                    Some(behavior) if planes.occupied() => {
+                    Some(behavior)
+                        if planes.occupied() && prompt.reply_to.is_none() && prompt.attachments.is_empty() =>
+                    {
                         planes.instruct(self, id, "prompt", behavior, prompt.message)
                     }
                     _ => {
                         let attachments = prompt.attachments.into_iter().map(protocol::attachment).collect();
-                        self.prompt(planes, id, prompt.message, attachments, prompt.focus.map(protocol::place)).await
+                        self.prompt(
+                            planes,
+                            id,
+                            prompt.message,
+                            attachments,
+                            prompt.focus.map(protocol::place),
+                            prompt.reply_to,
+                        )
+                        .await
                     }
                 },
             },
@@ -482,12 +493,13 @@ impl Shell {
         text: String,
         attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
+        reply_to: Option<String>,
     ) {
         let attachments = match attachments.is_empty() {
             true => attachments,
             false => {
                 let command = text.trim_start();
-                if command.starts_with('/') || command.starts_with('!') {
+                if reply_to.is_none() && (command.starts_with('/') || command.starts_with('!')) {
                     return self.records.error(&id, "prompt", "attachments go with a message, not a command");
                 }
                 match checked(&self.paths, attachments).await {
@@ -500,10 +512,10 @@ impl Shell {
             Ok(text) => text,
             Err(error) => return self.records.error(&id, "prompt", error),
         };
-        if attachments.is_empty() && (text.starts_with('/') || text.starts_with('!')) {
+        if reply_to.is_none() && attachments.is_empty() && (text.starts_with('/') || text.starts_with('!')) {
             planes.command_line(self, id, text, focus).await;
         } else {
-            planes.say(self, id, text, attachments, focus);
+            planes.say(self, id, text, attachments, focus, reply_to);
         }
     }
 

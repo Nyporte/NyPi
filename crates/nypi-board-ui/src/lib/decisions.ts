@@ -1,15 +1,12 @@
-// What the Principal had Lucia tell the user (a stimulus) and whether the user has said anything
-// since (decisions D144, D146): a decision is open until then, and answered after, with the choice
-// the answer was when it offered some. A decision is answered once the user said anything after it
-// (a recorded turn, or a message sent and not yet recorded): the conversation moved on, so its cards
-// settle into a quiet line and its "waits on you" mark goes, instead of calling for a click while
-// the reader scrolls back.
+// The selected choice on a historical decision, or one whose reply is on its way.
+import type { UserInput } from "@/api/types";
 
 /** What is read of a turn. */
 export interface DecisionTurn {
   turnId: string;
   at: string;
   origin: string;
+  input?: UserInput;
   userText: string | null;
   userAttachments: readonly unknown[];
   stimulus: { choices?: readonly { reply: string }[] } | null;
@@ -19,9 +16,10 @@ export interface DecisionTurn {
 export interface SentWords {
   text: string;
   sentAt: string;
+  replyTo?: string;
 }
 
-/** A decision's standing: `open` until the user says anything after it; once `answered`, the choice
+/** A decision's standing and, for an answer, the choice
  * whose words the answer was (`picked`, else null when they answered in words of their own, or it
  * offered none). */
 export type Decision = { state: "open" } | { state: "answered"; picked: number | null };
@@ -53,34 +51,33 @@ export function pickedChoice(choices: readonly { reply: string }[], words: strin
 }
 
 function isUserSay(turn: DecisionTurn): boolean {
-  return turn.origin === "userSay" && (!!turn.userText || turn.userAttachments.length > 0);
+  return turn.origin === "userSay" && (!!turn.userText?.trim() || turn.userAttachments.length > 0);
 }
 
-/** The standing of every turn that tells a stimulus, by turn id (other turns are left out): the
- * ones that offer choices, and the ones that ask in words or only report, whose standing says
- * whether the user has spoken since. `pending` are the messages sent and not yet recorded, oldest
- * first. */
+/** Match answers to the turns they address, including pending sends, in conversation order.
+ * The inbox remains the authority on dismissals and which cards still need a reply. */
 export function decisions(turns: readonly DecisionTurn[], pending: readonly SentWords[] = []): Map<string, Decision> {
   const out = new Map<string, Decision>();
-  // The first words the user said after each turn, found walking back once.
-  let next: string | null | undefined;
-  let saidAfter = false;
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const turn = turns[i];
+  const open = new Map<string, DecisionTurn>();
+  const resolve = (id: string, words: string | null) => {
+    const turn = open.get(id);
+    if (!turn) return;
+    out.set(id, answered(pickedChoice(turn.stimulus?.choices ?? [], words)));
+    open.delete(id);
+  };
+  for (const turn of turns) {
     if (turn.stimulus) {
-      const choices = turn.stimulus.choices ?? [];
-      if (saidAfter) {
-        out.set(turn.turnId, answered(pickedChoice(choices, next)));
-      } else {
-        // Nothing recorded after it: a message sent since it arrived answers it.
-        const since = pending.find((p) => Date.parse(p.sentAt) >= Date.parse(turn.at));
-        out.set(turn.turnId, since ? answered(pickedChoice(choices, since.text)) : OPEN);
-      }
+      open.set(turn.turnId, turn);
+      out.set(turn.turnId, OPEN);
     }
-    if (isUserSay(turn)) {
-      saidAfter = true;
-      next = turn.userText;
-    }
+    if (!isUserSay(turn)) continue;
+    if (!turn.input) {
+      // A recorded legacy user message advanced every decision then open.
+      for (const id of open.keys()) resolve(id, turn.userText);
+    } else if (turn.input.replyTo) resolve(turn.input.replyTo, turn.userText);
+  }
+  for (const message of pending) {
+    if (message.replyTo) resolve(message.replyTo, message.text);
   }
   return out;
 }

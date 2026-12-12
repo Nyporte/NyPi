@@ -1,6 +1,7 @@
 // An activation (`/activation/:id`): what woke the Principal, the Briefing Pack put before it, its
 // steps with their usage, and how it disposed of what started it. While it runs, it streams. Its
 // trace is a link away (the board finds a trace by any activation in it).
+import { focusLabel } from "@/lib/places";
 import { shareList } from "@/lib/share";
 import { ArrowLeft, ArrowUpRight, Waypoints } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
@@ -57,6 +58,7 @@ function ActivationPage({ id }: { id: string }) {
         <h1 className="h-page mt-3">{topicWords(r.topic)}</h1>
         <div className="num mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-3">
           <span>{stamp(r.created)}</span>
+          {data.focus && <span>{focusLabel(data.focus)}</span>}
           {took != null && <span>{duration(took)}</span>}
           <span>{tokens(r.tokens)} tokens</span>
           <span>{cost(r.cost)}</span>

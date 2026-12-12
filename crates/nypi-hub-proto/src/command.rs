@@ -194,6 +194,9 @@ pub struct Prompt {
     pub occurrence: Option<u64>,
     #[serde(default)]
     pub message: String,
+    /// The specific chat decision the user is answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// How it joins a run under way, when one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_behavior: Option<StreamingBehavior>,
@@ -395,6 +398,14 @@ mod tests {
         let Command::Prompt(said) = prompt.command else { panic!("a prompt") };
         assert_eq!(said.streaming_behavior, Some(StreamingBehavior::Steer));
         assert_eq!(said, Prompt { streaming_behavior: Some(StreamingBehavior::Steer), ..Prompt::said("hi") });
+        // The target survives a hub wire round trip independently of the ambient folder.
+        let wire = json!({ "type": "prompt", "message": "later", "replyTo": "c-b",
+            "focus": { "cwd": "/tmp/notes on lab" } });
+        let request = read(wire);
+        let Command::Prompt(prompt) = &request.command else { panic!("a prompt") };
+        assert_eq!(prompt.reply_to.as_deref(), Some("c-b"));
+        assert!(prompt.focus.as_ref().unwrap().device.is_none());
+        assert_eq!(serde_json::to_value(request).unwrap()["replyTo"], "c-b");
         // `null` is none, as the hub always read it.
         let attached = read(json!({ "type": "prompt", "message": "x", "attachments": null, "reason": null }));
         assert!(matches!(attached.command, Command::Prompt(Prompt { ref attachments, .. }) if attachments.is_empty()));

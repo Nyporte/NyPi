@@ -45,6 +45,7 @@ export const golden = {
       "action": "say",
       "device": "laptop",
       "folder": "~/site",
+      "replyTo": "turn-2",
       "text": "build it here"
     },
     {
@@ -358,7 +359,13 @@ export const golden = {
       "cacheWriteTokens": 0,
       "cost": 0.001,
       "durationMs": 900,
-      "focus": "laptop ~/site",
+      "focus": {
+        "device": "laptop",
+        "folder": "~/site"
+      },
+      "input": {
+        "replyTo": "turn-2"
+      },
       "inputTokens": 300,
       "model": "provider/model-a",
       "origin": "userSay",
@@ -632,7 +639,10 @@ export const golden = {
         "note": "",
         "origin": "principal",
         "parent": null,
-        "place": "~/site",
+        "place": {
+          "device": null,
+          "folder": "~/site"
+        },
         "plan": null,
         "prompt": "Clean the build folder.",
         "report": null,
@@ -698,6 +708,9 @@ export const golden = {
     },
     {
       "event": "chatTurns",
+      "removed": [
+        "turn-old"
+      ],
       "turns": [
         {
           "at": "2026-11-30T09:00:00Z",
@@ -733,6 +746,10 @@ export const golden = {
         "briefing": {
           "items": [],
           "tookMs": 14
+        },
+        "focus": {
+          "device": "laptop",
+          "folder": "~/site"
         },
         "row": {
           "cost": 0.0,
@@ -1073,7 +1090,10 @@ export const golden = {
             "next": "Clean the build",
             "plan": "10-projects/site/plan.md",
             "project": "10-projects/site",
-            "spot": "~/projects/site",
+            "spot": {
+              "device": null,
+              "folder": "/tmp/notes on lab"
+            },
             "tasks": 3,
             "term": "short",
             "text": "Ship the site"
@@ -1083,7 +1103,10 @@ export const golden = {
               "depth": 0,
               "goal": "Clean the build",
               "id": "t1",
-              "place": "~/site",
+              "place": {
+                "device": null,
+                "folder": "~/site"
+              },
               "state": "running"
             }
           ]
@@ -1120,7 +1143,10 @@ export const golden = {
           "goal": "Clean the build",
           "goalId": "g1",
           "id": "t1",
-          "place": "~/site",
+          "place": {
+            "device": null,
+            "folder": "~/site"
+          },
           "process": "p1",
           "state": "running",
           "workspace": "20-tasks/t1"
@@ -1129,7 +1155,10 @@ export const golden = {
           "depth": 1,
           "goal": "Check the cache",
           "id": "t4",
-          "place": "laptop ~/site",
+          "place": {
+            "device": "laptop",
+            "folder": "~/site"
+          },
           "state": "waiting",
           "waits": [
             "s-3"
@@ -1753,7 +1782,10 @@ export const golden = {
       "kind": "none"
     },
     {
-      "focus": "laptop ~/site",
+      "focus": {
+        "device": "laptop",
+        "folder": "~/site"
+      },
       "kind": "chat",
       "origin": "userSay",
       "recalledMemories": [
@@ -1815,7 +1847,10 @@ export const golden = {
       "findings": "Nothing else uses it.",
       "goal": "Clean the build",
       "kind": "worker",
-      "place": "~/site",
+      "place": {
+        "device": null,
+        "folder": "~/site"
+      },
       "plan": {
         "path": "10-projects/site/plan.md",
         "text": "Ship by Friday."

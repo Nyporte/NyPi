@@ -119,14 +119,16 @@ The conversation with Chat, with everything that waits on the user in it, and th
   Principal run on that model until they are given their own (decision D152).
   A reply that asks the user to decide (decision D144) carries its choices beneath it as cards, the recommended one
   marked *推荐*: a click sends the choice's words as the user's message (once, however often it is clicked), the
-  pencil beside it puts them in the box to be changed first. Once the user has said anything after it, they settle
-  into one quiet line with the choice taken marked.
+  pencil beside it puts them in the box to be changed first. The reply button addresses free text to the same question.
+  Answered or dismissed choices settle into one line with the chosen answer marked when known (D162).
 - **What waits on the user is in the conversation, once** (decision D146). There is no box of cards beside the
   conversation: every item of the inbox is one entity of Lucia's in it.
   - *A decision she asked for* (with choices, or a question in words) is the bubble of the turn that asked it and
     nothing else. While it waits, its header carries a small *待你处理* mark with the capsule's orange dot and a quiet
-    *忽略* (Dismiss) at its end; its choices are the cards beneath its words. A choice clicked, any message sent, or
-    *忽略* takes the mark off in place and one from the count, at once.
+    *忽略* (Dismiss) at its end; its choices are the cards beneath its words. Choosing an answer, sending a reply addressed to that turn, or
+    pressing *忽略* clears its mark and removes one from the count. Other decisions stay in the inbox and
+    remain reachable in the conversation beyond its recent 200 turns. The composer shows the targeted decision
+    and lets the user clear it before sending an independent message.
   - *An approval, a join request, and alerts* stand at the end of the conversation, just above the box, in the
     bubbles' shape: Lucia's name, a pill for the kind (*审批*, *设备加入*, *警报*), the same mark, and the answer on
     it: a tool call to *允许* or *拒绝* (with a reason Lucia reads), a computer asking to join (*作为我的电脑接纳*,
@@ -397,18 +399,19 @@ verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vaul
 `/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
 and from when a change holds, the models there are, who runs the Principal, and every prompt; decisions D106, D137,
 D148, changed by the `setModel`, `setThinking`,
-`setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a `chat` event
-when a turn is added) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
+`setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a full `chat` followed by `chatTurns` carrying changed turns and removed ids) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
 (`Report::Committed`, decisions D122, D127), and looks at them itself every 30 seconds inside the hub, or every five on
-its own, for what came without a word. `/api/chat` gives at most the 200 newest turns and `/api/traces` at most 2,000
+its own, for what came without a word. `/api/chat` gives up to 200 recent turns plus any earlier unanswered, undismissed decisions and `/api/traces` at most 2,000
 traces, whatever `limit=` asks (decision D135). `traces=1` adds `traces` events, the trace summaries that changed (D122).
 Every stream sends its first `chat` (and `activation`) view as it opens, even on a new home with no turn yet, so the
 page shows its welcome instead of waiting. A stream counts as somebody watching (the hub then sends no notice
 elsewhere) unless it is opened with `passive=1` (D125): the same events, never counted. The page turns its streams
 passive after it has been hidden for 20 seconds, and at once for one opened while hidden, and active again when it is
 seen; NyPi.app's menu-bar stream is always passive. The
-`say` action puts the user's words straight into the hub's conversation, in the process (`Voice`, D127). Since D88 every
+`say` action accepts optional `replyTo` (the decision turn id), `folder` and `device`. Recent places, goal
+folders, tasks and activation details carry the folder and optional device as fields. A display label can
+contain ` on ` anywhere in the path. The page sends the selected fields back directly. The action puts the user's words straight into the hub's conversation, in the process (`Voice`, D127). Since D88 every
 stream also carries `plane` events (what chat or the Principal is doing, as it reports it to the desk: its step, the
 typed `Step` a task's process has too, `idle` when it ends; decision D148), `/api/now` puts the current one on the planes' cards (`live`), `/api/task/:id` adds
 `report`, `manifest`, `verifiedRefs`, `unknownRefs`, and `uncheckedChange`, and `/api/activation/:id` adds

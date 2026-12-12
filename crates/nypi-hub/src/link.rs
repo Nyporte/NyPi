@@ -216,12 +216,17 @@ impl Left {
 
 /// A message to Lucia, as the user says it: chat answers it, whatever runs (decision D152).
 pub fn message(id: &str, text: &str) -> Request {
-    message_with(id, text, &[])
+    message_with(id, text, &[], None)
 }
 
 /// `message`, with what the user attached (decision D141): named by their vault paths, never
 /// their bytes, and left out when there are none, so the line reads as before.
-pub fn message_with(id: &str, text: &str, attachments: &[nypi_core::attachments::UserAttachment]) -> Request {
+pub fn message_with(
+    id: &str,
+    text: &str,
+    attachments: &[nypi_core::attachments::UserAttachment],
+    reply_to: Option<String>,
+) -> Request {
     let attachments = attachments
         .iter()
         .map(|attached| Attachment {
@@ -231,7 +236,7 @@ pub fn message_with(id: &str, text: &str, attachments: &[nypi_core::attachments:
             bytes: attached.bytes,
         })
         .collect();
-    Request::new(Some(id.to_string()), Command::Prompt(Prompt { attachments, ..Prompt::said(text) }))
+    Request::new(Some(id.to_string()), Command::Prompt(Prompt { attachments, reply_to, ..Prompt::said(text) }))
 }
 
 pub fn new_id() -> String {

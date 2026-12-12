@@ -16,6 +16,14 @@ use crate::principal::Stimulus;
 /// A read's output, as the turn log and a signal's digest keep it.
 const LOGGED_OUTPUT_CHARS: usize = 2000;
 
+/// New user turns record their intent even for ordinary messages. Missing metadata on disk
+/// identifies a legacy turn whose words or attachments advanced every preceding decision.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInput {
+    pub reply_to: Option<String>,
+}
+
 /// One turn of chat's, as `chat/turns.jsonl` keeps it (decision D84).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -28,6 +36,8 @@ pub struct TurnRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_turn_id: Option<String>,
     pub focus: Option<crate::place::Focus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<UserInput>,
     pub user_text: Option<String>,
     /// What the user attached to their message (decision D141), named, never its bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -89,11 +99,72 @@ pub struct SignalFired {
     pub activation_id: String,
 }
 
+/// Chat's records and the positions of unanswered decisions, folded together. A refresh
+/// only visits appended lines; an old question stays reachable outside the conversation tail.
+#[derive(Clone, Default)]
+pub struct ChatLog {
+    records: std::sync::Arc<Vec<TurnRecord>>,
+    open: HashMap<String, usize>,
+}
+
+impl crate::jsonl::LogFold for ChatLog {
+    fn apply(&mut self, line: &str, _: u64) {
+        if let Ok(turn) = serde_json::from_str::<TurnRecord>(line) {
+            self.push(turn);
+        }
+    }
+}
+
+impl ChatLog {
+    /// Same fold for a fresh reader and an incremental log refresh.
+    pub fn push(&mut self, turn: TurnRecord) {
+        if turn.origin == "principalStimulus"
+            && !turn.skipped
+            && !turn.reply_text.trim().is_empty()
+            && turn
+                .stimulus
+                .as_ref()
+                .is_some_and(|s| !s.choices.is_empty() || s.ask_user.as_ref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            self.open.insert(turn.turn_id.clone(), self.records.len());
+        } else if turn.origin == "userSay"
+            && (turn.user_text.as_ref().is_some_and(|s| !s.trim().is_empty()) || !turn.user_attachments.is_empty())
+        {
+            match &turn.input {
+                Some(UserInput { reply_to: Some(id) }) => {
+                    self.open.remove(id);
+                }
+                Some(_) => {}
+                None => self.open.clear(), // Older writers recorded no target.
+            }
+        }
+        std::sync::Arc::make_mut(&mut self.records).push(turn);
+    }
+
+    /// Open questions in conversation order, plus a recent tail when requested.
+    pub fn visible(&self, tail: usize, include: impl Fn(&str) -> bool) -> Vec<&TurnRecord> {
+        let from = self.records.len().saturating_sub(tail);
+        let mut old: Vec<_> = self.open.iter().filter_map(|(id, &i)| (i < from && include(id)).then_some(i)).collect();
+        old.sort_unstable();
+        old.into_iter().map(|i| &self.records[i]).chain(&self.records[from..]).collect()
+    }
+
+    /// Immutable snapshot for readers of the full conversation.
+    pub fn snapshot(&self) -> std::sync::Arc<Vec<TurnRecord>> {
+        self.records.clone()
+    }
+}
+
+/// The home's one incremental interpretation of the turn log.
+pub fn turn_log(paths: &crate::config::Paths) -> crate::jsonl::Folded<ChatLog> {
+    crate::jsonl::Folded::shared(&paths.chat_turns())
+}
+
 /// Every turn of the log, oldest first, as a snapshot shared with other readers: only what was
 /// appended since this process last read it is parsed, and a line torn by a crash costs only
 /// itself (jsonl.rs).
 pub fn turns(paths: &crate::config::Paths) -> std::sync::Arc<Vec<TurnRecord>> {
-    crate::jsonl::Folded::shared(&paths.chat_turns()).last_good(crate::jsonl::Records::snapshot)
+    turn_log(paths).last_good(ChatLog::snapshot)
 }
 
 /// Every turn of the log, oldest first, as a copy to keep.

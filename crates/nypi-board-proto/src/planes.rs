@@ -385,12 +385,12 @@ pub struct GoalCard {
     pub plan: Option<String>,
     /// Tasks that served it.
     pub tasks: u32,
-    /// Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`;
+    /// Its project folder on disk, as a chat turn's structured `focus` (
     /// decision D144): the folder the goal names (`dir:`), else where its newest task worked in a
     /// project folder. The board's composer takes it as its place when the user picks the goal.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub spot: Option<String>,
+    pub spot: Option<crate::Focus>,
 }
 
 /// How far ahead a goal looks.
@@ -427,8 +427,12 @@ pub struct ChatTurn {
     /// From the turn's start to the first character the user saw, in milliseconds (decision
     /// D114); zero in turns logged before.
     pub ttft_ms: u64,
-    /// Where the owner was: the device and folder.
-    pub focus: Option<String>,
+    /// The device and exact folder the message was sent from.
+    pub focus: Option<crate::Focus>,
+    /// Absent on records written before decisions were addressable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub input: Option<crate::UserInput>,
     pub user_text: Option<String>,
     /// What the user attached to their message (decision D141); empty in turns logged before.
     pub user_attachments: Vec<crate::UserAttachment>,
@@ -564,6 +568,10 @@ pub struct ActivationRow {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ActivationDetail {
+    /// The default place for tasks started by this activation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub focus: Option<crate::Focus>,
     pub row: ActivationRow,
     /// What woke it, as indented JSON: chat's hand-over, the settled task, the material, the
     /// schedule, or why a Global Duty Review runs.

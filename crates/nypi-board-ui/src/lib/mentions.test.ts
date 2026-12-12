@@ -59,13 +59,13 @@ describe("replaceMention", () => {
 const SOURCES: MentionSources = {
   goals: [
     { id: "g-done", text: "Old launch", done: true, project: null, plan: null },
-    { id: "g-site", text: "Ship the site", done: false, project: "10-projects/site", plan: "10-projects/site/plan.md", spot: "~/code/site" },
-    { id: "g-seed", text: "Seed round deck", done: false, project: "10-projects/seed", plan: null, spot: "~/deck on mini" },
+    { id: "g-site", text: "Ship the site", done: false, project: "10-projects/site", plan: "10-projects/site/plan.md", spot: { folder: "~/code/site", device: null } },
+    { id: "g-seed", text: "Seed round deck", done: false, project: "10-projects/seed", plan: null, spot: { folder: "~/deck", device: "mini" } },
   ],
-  spots: [{ label: "~/code/nypi" }, { label: "~/code/site" }],
+  spots: [{ folder: "~/code/nypi", device: null }, { folder: "~/code/site", device: null }],
   tasks: [
-    { id: "t-ab12cd", goal: "Clean the build", state: "running", place: "nypi" },
-    { id: "t-ff0099", goal: "Write the plan", state: "done", place: "site" },
+    { id: "t-ab12cd", goal: "Clean the build", state: "running", place: { folder: "nypi", device: null } },
+    { id: "t-ff0099", goal: "Write the plan", state: "done", place: { folder: "site", device: null } },
   ],
   notes: [{ path: "10-projects/site/plan.md" }, { path: "00-inbox/seed-ideas.md" }],
 };
@@ -77,9 +77,9 @@ describe("mentionItems", () => {
       "goal:g-site",
       "goal:g-seed",
       "goal:g-done",
-      "folder:~/code/nypi",
-      "folder:~/code/site",
-      "folder:~/deck on mini",
+      'folder:[null,"~/code/nypi"]',
+      'folder:[null,"~/code/site"]',
+      'folder:["mini","~/deck"]',
       "task:t-ab12cd",
       "task:t-ff0099",
       "note:10-projects/site/plan.md",
@@ -90,8 +90,8 @@ describe("mentionItems", () => {
   it("names a goal by its words and id, and carries its place on disk", () => {
     const goal = mentionItems(SOURCES).find((i) => i.key === "goal:g-seed")!;
     expect(goal.insert).toBe("「Seed round deck」(g-seed)");
-    expect(goal.spot).toBe("~/deck on mini");
-    const folder = mentionItems(SOURCES).find((i) => i.key === "folder:~/deck on mini")!;
+    expect(goal.spot).toEqual({ folder: "~/deck", device: "mini" });
+    const folder = mentionItems(SOURCES).find((i) => i.key === 'folder:["mini","~/deck"]')!;
     expect(folder.insert).toBe("~/deck");
     expect(mentionItems(SOURCES).find((i) => i.kind === "task")!.insert).toBe("t-ab12cd");
   });

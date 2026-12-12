@@ -1,5 +1,6 @@
 // One chat turn opened up: where the user was and what they attached, what was recalled, the thinking, each lookup with
 // its input and output, what was handed to the Principal, and the reply.
+import { focusLabel } from "@/lib/places";
 import { ArrowUpRight, MapPin, Paperclip } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { ChatToolCall, SignalPill, StimulusView, UserAttachment } from "@/api/types";
@@ -9,7 +10,7 @@ import { Block, Thinking, ToolRow } from "./parts";
 
 export interface ChatTurnParts {
   origin: string;
-  focus: string | null;
+  focus: import("@/api/types").Focus | null;
   userText: string | null;
   /** What the user attached (decision D141); a trace's span does not carry it. */
   userAttachments?: UserAttachment[];
@@ -100,7 +101,7 @@ export function ChatTurnDetail({ turn, showReply = true }: { turn: ChatTurnParts
           {turn.focus && (
             <p className="mt-1.5 inline-flex items-center gap-1 text-xs text-ink-3">
               <MapPin className="h-3 w-3" />
-              焦点：{turn.focus}
+              焦点：{focusLabel(turn.focus)}
             </p>
           )}
         </Block>

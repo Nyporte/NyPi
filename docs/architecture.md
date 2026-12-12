@@ -1016,9 +1016,10 @@ said once, in chat's first reply, and chat runs on the work's model meanwhile.
   carried out and judged there, its arguments as the model wrote them. The lookup's agent has no gate but the
   Inspector as its observer (decision D131): what every read returns is scrubbed before the lookup's model, the
   board's flight, or what goes up to the Principal sees it.
-- **The user comes first** (decision D82). A message that arrives while chat answers is steered into that turn;
-  messages that arrive together are one turn; a turn's end takes a message that came too late for it as the next turn,
-  at the focus it was said from (decision D131). An abort of the first reply or of a stimulus being phrased ends that
+- **The user comes first** (D82, D162). Chat assigns a trace as each input arrives. Consecutive queued inputs
+  share it only with the same device, folder and decision target and at most eight attachments in total.
+  Compatible words may steer an answer already in flight. Files arriving during an answer wait for the next
+  turn, as do messages addressed elsewhere. A late steering message keeps its destination (D131). An abort of the first reply or of a stimulus being phrased ends that
   turn as stopped: nothing of the partial reply stays in chat's history (a plain note stands for the stopped reply),
   interfaces take back what they showed, and a stopped stimulus is not phrased again.
   A turn's abort scope is begun with the turn, under the lock that says it is under way (`Live`, decision D134), so a
@@ -1208,8 +1209,9 @@ way; everything below holds for both.
   interrupt`) stops only the model request in flight: the completed steps are kept, the aborted reply dropped, and the
   activation goes on a stack, suspended, with the decision journal's last number. The user's runs to its end. The
   suspended one comes back when nothing of higher priority waits, with `<resumption_delta>` listing what was decided
-  meanwhile (`[Resumed after handling higher-priority activation(s): ...]`). More from the user while their
-  activation runs joins it as steering. At most `principal.maxActivationsQueued` (32) wait; when full, a review gives
+  meanwhile (`[Resumed after handling higher-priority activation(s): ...]`). A normal P0 signal can steer an active P0 at the same focus and decision target when it brings
+  no files. A signal with another destination or new files runs in a separate activation, whose typed trigger
+  supplies the default device, folder and attachments to `start_task` (D162). At most `principal.maxActivationsQueued` (32) wait; when full, a review gives
   way first.
 - **Four rings of context** (decisions D87, D88; `briefing.rs`), outermost first:
   1. *The system prompt*: `principal.md` (with `{{user_ref}}` filled), `<portrait>`, and `<self>`, the same for
@@ -2098,8 +2100,8 @@ and merge only when the brief asks to land the change and its checks pass, and a
 checks that prove it. The Inspector is unchanged: a push, `reset --hard`, `branch -D`, and the other
 commands it names are still put to the user, whatever a prompt says (§3.5).
 
-**A goal's place on disk** (decision D144). The board's `GoalCard.spot` is the goal's project folder as a chat turn's
-focus reads (`folder`, or `folder on device`): the `dir:` the goal names, else where the newest task that served it
+**A goal's place on disk** (decision D144). The board's `GoalCard.spot` is the goal's project folder as a typed focus with a
+folder and optional device (D162). It comes from the `dir:` the goal names, else where the newest task that served it
 worked in a project folder (not the user's home, the root, or inside NyPi's home). The board's composer offers it as
 a place (§4.10).
 
@@ -2847,10 +2849,12 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   wait, the machines and browsers asking to join, the alerts not yet acknowledged, and what
   Lucia asked in the conversation that nobody answered (`InboxItem::Decision`, key `decision:<turn_id>`): a
   `principalStimulus` turn of `chat/turns.jsonl` that was told, with `choices` or a question in words (`ask_user`),
-  among the turns the page is sent (the newest `planes::CHAT_TURNS`), carrying the turn's id, the headline, the
-  question, the choices' labels, and when it was asked. A decision leaves the inbox once any later turn holds the
-  user's words or files (`records::open_decisions`: whatever they say next answers every one before it, the rule
-  `lib/decisions.ts` draws by), or once `decision:<turn_id>` is acknowledged. A task that ends asking the user,
+  carrying the turn's id, headline, question, choice labels and time. Chat folds the log once per appended
+  turn. Each new user turn records `input.replyTo`, null for an ordinary message. A reply closes the named
+  decision, as does acknowledging `decision:<turn_id>`. Older user records with words or files and no input
+  metadata close the decisions that preceded them. The chat view includes outstanding questions outside its
+  recent tail. The stream names the turn ids removed from this view, so projecting a delta and opening the
+  page afresh yield the same cards (D162). A task that ends asking the user,
   stalls, or lost its process is never in the inbox (decision D152: there is no item for one, and the inbox does not
   read the ledger): its note is the worker's raw words, and what becomes of it is the Principal's to decide or to ask
   as a decision (§4.2.3). Such a task is not out of sight: the watchdog's alert for it is in the inbox like any alert
@@ -2953,12 +2957,10 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   marked `推荐` with an accent edge), one click sending the choice's `reply` as the user's message through the
   composer's own path (`ComposerHandle::say`: the waiting bubble, the place set, the composer's guard, so a second
   click or a send already on its way sends nothing; `decide.ts`'s `choiceSender` lets one choice go at a time), and a
-  pencil beside each that puts the reply in the composer, after a draft already there, to be changed first. Once the
-  user said anything after the reply (a recorded turn, or a message sent since it arrived and not yet recorded), the
-  choices settle into one quiet line, the choice the answer's words were marked (`lib/decisions.ts`), each still
-  able to fill the composer, so old decisions do not call for a click as the reader scrolls back. That same moment
-  takes the turn's `待你处理` mark off and one from every badge (decision D146): `decisions` covers every turn with a
-  stimulus, with choices or with a question in words alone.
+  pencil beside each that puts the reply in the composer, after a draft already there, to be changed first. A choice, an edited reply and a free-text reply carry the question's
+  turn id through the board's `say.replyTo` and the hub's `prompt.replyTo`. The draft keeps that target
+  until sent or cleared. Answering or dismissing closes that card and removes one from the inbox count.
+  The page marks the matching choice when the answer used its words.
 - **The place, kept** (decision D144, `lib/stickyPlace.ts`). The composer's place (device and folder) is kept in
   `localStorage` when the user changes it, beside the tab's draft in `sessionStorage`: a tab's own draft wins inside
   it, and a tab opened afresh (or NyPi.app started again) takes the place last chosen anywhere instead of `不限位置`; a

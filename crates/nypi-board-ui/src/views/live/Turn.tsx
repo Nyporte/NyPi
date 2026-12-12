@@ -5,6 +5,7 @@
 // A reply that asks the user to decide carries its choices beneath it (decision D144), and while it
 // waits on them it is the one thing that says so (decision D146): the mark of what waits beside
 // Lucia's name, and a quiet 忽略. Both go the moment the user picks, replies, or dismisses.
+import { focusLabel } from "@/lib/places";
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
 import { memo, useCallback, useState } from "react";
@@ -17,6 +18,7 @@ import { useBoard } from "@/store";
 import { Markdown } from "@/components/Markdown";
 import { WaitingMark } from "@/components/needs/Needs";
 import { CopyButton } from "@/components/ui";
+import { useDecide } from "./decide";
 import { DecisionCards } from "./DecisionCards";
 import { useDismiss } from "./dismiss";
 import { InlineTrace } from "./InlineTrace";
@@ -80,7 +82,7 @@ function Dismiss({ itemKey }: { itemKey: string }) {
     <button
       type="button"
       disabled={busy}
-      title="不再提醒这一条；之后仍可直接回复"
+      title="忽略这条决策"
       className="ml-auto shrink-0 rounded-sm px-1.5 py-0.5 text-2xs font-medium text-ink-3 transition-colors hover:bg-ink/[0.05] hover:text-ink disabled:opacity-50"
       onClick={async () => {
         setBusy(true);
@@ -108,6 +110,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
   /** While it waits on the user (decision D146): its key in the inbox, which 忽略 dismisses. */
   waiting?: string;
 }) {
+  const { edit } = useDecide();
   const inspect = useBoard((s) => s.inspect);
   const onCite = useCallback((ref: string) => inspect({ kind: "cite", ref, turn }), [inspect, turn]);
   const update = turn.origin === "principalStimulus";
@@ -127,7 +130,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
         highlight && LIT,
       )}
     >
-      {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus} />}
+      {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus && focusLabel(turn.focus)} />}
       {turn.origin === "userSay" && (turn.skipped || !turn.replyText) && !answeredLater && turn.signals.length === 0 && (
         <p className="text-xs text-ink-3">{turn.skipped ? "Lucia 没有要补充的。" : "这条消息没有回复。"}</p>
       )}
@@ -155,10 +158,13 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
               </Link>
             )}
             <span className="num text-ink-3">{clock(turn.at)}</span>
-            {waiting && <Dismiss itemKey={waiting} />}
+            {waiting && <>
+              <button type="button" className="text-2xs text-accent" onClick={() => edit("", turn.turnId)}>回复</button>
+              <Dismiss itemKey={waiting} />
+            </>}
           </div>
           {failure ? <Failure {...failure} /> : <Markdown text={turn.replyText} onCite={onCite} />}
-          {decision && !!turn.stimulus?.choices?.length && <DecisionCards turnId={turn.turnId} choices={turn.stimulus.choices} decision={decision} />}
+          {decision && !!turn.stimulus?.choices?.length && <DecisionCards turnId={turn.turnId} choices={turn.stimulus.choices} decision={waiting || decision.state === "answered" ? decision : { state: "answered", picked: null }} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}
           {/* Faint at rest, so it is found without hunting, and sharp under the pointer or focus.

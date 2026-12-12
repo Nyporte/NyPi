@@ -15,7 +15,7 @@ export type Action =
   | { "action": "interruptTool", process: string, }
   | { "action": "message", process: string, text: string, }
   | { "action": "acknowledge", key: string, }
-  | { "action": "say", text: string, device?: string, folder?: string, /** Files the page uploaded first (`POST /api/attachments`), by what the board answered (decision D141); the text may be empty when there are some. The board checks each against the vault again before it says anything. */ attachments?: Array<UserAttachment>, }
+  | { "action": "say", text: string, /** The turn that asked the decision being answered. */ replyTo?: string, device?: string, folder?: string, /** Files the page uploaded first (`POST /api/attachments`), by what the board answered (decision D141); the text may be empty when there are some. The board checks each against the vault again before it says anything. */ attachments?: Array<UserAttachment>, }
   | { "action": "typing", text: string, }
   | { "action": "admit", code: string, execOnly: boolean, }
   | { "action": "refuse", code: string, }
@@ -48,6 +48,8 @@ export type ActivationCard = {
 
 /** `/api/activation/:id`: one activation, step by step. */
 export type ActivationDetail = {
+  /** The default place for tasks started by this activation. */
+  focus?: Focus,
   row: ActivationRow,
   /** What woke it, as indented JSON: chat's hand-over, the settled task, the material, the schedule, or why a Global Duty Review runs. */
   trigger: string,
@@ -230,8 +232,10 @@ export type ChatTurn = {
   parentTurnId: string | null,
   /** From the turn's start to the first character the user saw, in milliseconds (decision D114); zero in turns logged before. */
   ttftMs: number,
-  /** Where the owner was: the device and folder. */
-  focus: string | null,
+  /** The device and exact folder the message was sent from. */
+  focus: Focus | null,
+  /** Absent on records written before decisions were addressable. */
+  input?: UserInput,
   userText: string | null,
   /** What the user attached to their message (decision D141); empty in turns logged before. */
   userAttachments: Array<UserAttachment>,
@@ -353,6 +357,12 @@ export type EvidenceQuote = {
   quote: string,
 };
 
+/** The exact folder where work happens. A local folder has no named device. */
+export type Focus = {
+  folder: string,
+  device: string | null,
+};
+
 /** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. The day's count is a count and no more: no limit stands beside it (decision D146). */
 export type GlobalReviewSetting = {
   /** `globalReview.enabled`: on unless the user turned it off. On, the hub's Principal reviews by the two clocks; off, a review comes only when the user asks for one. */
@@ -382,8 +392,8 @@ export type GoalCard = {
   plan: string | null,
   /** Tasks that served it. */
   tasks: number,
-  /** Its project folder on disk, as a chat turn's `focus` reads (`folder`, or `folder on device`; decision D144): the folder the goal names (`dir:`), else where its newest task worked in a project folder. The board's composer takes it as its place when the user picks the goal. */
-  spot?: string,
+  /** Its project folder on disk, as a chat turn's structured `focus` ( decision D144): the folder the goal names (`dir:`), else where its newest task worked in a project folder. The board's composer takes it as its place when the user picks the goal. */
+  spot?: Focus,
 };
 
 /** A goal with the tasks that serve it, for the home screen's tree (decision D85). */
@@ -415,7 +425,7 @@ export type LiveEvent =
   | { "event": "now", now: Now, }
   | { "event": "task", task: TaskDetail, }
   | { "event": "chat", chat: ChatView, }
-  | { "event": "chatTurns", turns: Array<ChatTurn>, }
+  | { "event": "chatTurns", turns: Array<ChatTurn>, /** Turns outside the recent tail whose decisions no longer wait. */ removed: Array<string>, }
   | { "event": "activation", activation: ActivationDetail, principal: PrincipalCard, }
   | { "event": "plane", live: PlaneLive, }
   | { "event": "planeDelta", plane: Plane, id: string, seq: number, thinking: boolean, text: string, }
@@ -932,10 +942,10 @@ export type SpanLabel =
 /** What the inspector shows of a span. Every text in it went through the board's scrubber. */
 export type SpanPayload =
   | { "kind": "none" }
-  | { "kind": "chat", origin: TurnOrigin, focus: string | null, userText: string | null, stimulus: StimulusView | null, recalledMemories: Array<string>, thinking: string, toolCalls: Array<ChatToolCall>, signals: Array<SignalPill>, replyText: string, skipped: boolean, }
+  | { "kind": "chat", origin: TurnOrigin, focus: Focus | null, userText: string | null, stimulus: StimulusView | null, recalledMemories: Array<string>, thinking: string, toolCalls: Array<ChatToolCall>, signals: Array<SignalPill>, replyText: string, skipped: boolean, }
   | { "kind": "principal", priority: ActivationPriority, triggerKind: ActivationKind, topic: Topic, /** What woke it, as indented JSON. */ trigger: string, summary: string, disposition: string, steps: Array<ActivationStep>, }
   | { "kind": "briefing", tookMs: number, items: Array<BriefingItemView>, }
-  | { "kind": "worker", taskId: string, goal: string, state: TaskStanding, prompt: string, place: string, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
+  | { "kind": "worker", taskId: string, goal: string, state: TaskStanding, prompt: string, place: Focus, brief: string | null, findings: string | null, plan: PinnedNote | null, rounds: number, steps: Array<StoryStep>, }
   | { "kind": "evidence", report: string | null, manifest: EvidenceManifest | null, verifiedRefs: Array<string>, unknownRefs: Array<string>, uncheckedChange: boolean, }
   | { "kind": "tool", name: string, arguments: string, output: string, isError: boolean, timedOut: boolean, device: string | null, }
   | { "kind": "review", accepted: boolean, summary: string, }
@@ -1017,7 +1027,7 @@ export type TaskDetail = {
   goalId: string | null,
   activation: string | null,
   /** Where it works: the folder, and the device when it is another. */
-  place: string,
+  place: Focus,
   /** What the worker works under, as it reads now: the goal's plan, and its workspace's brief and findings (decision D86). */
   plan: PinnedNote | null,
   brief: string | null,
@@ -1042,7 +1052,7 @@ export type TaskNode = {
   /** How deep under the task it works for: 0 for a task of its own. */
   depth: number,
   /** Where it works: a folder's name, and the device when it is another. */
-  place: string,
+  place: Focus,
   /** The schedules a waiting task counts on to bring the agent back, by id (decision D150). */
   waits?: Array<string>,
   /** Its workspace in the vault. */
@@ -1229,6 +1239,11 @@ export type UserAttachment = {
   name: string,
   mimeType: string,
   bytes: number,
+};
+
+/** Decision metadata on new user turns. Older records have no input metadata at all. */
+export type UserInput = {
+  replyTo: string | null,
 };
 
 export type VaultFolder = {

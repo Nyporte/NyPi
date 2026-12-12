@@ -3,6 +3,7 @@
 // While it runs, its own stream keeps it current and its run card, right under the header, is the one
 // place to steer, interrupt, or stop it. Each task is its own page (keyed by id): another task opens
 // blank and at the top, never on this one's end.
+import { focusLabel } from "@/lib/places";
 import { shareList } from "@/lib/share";
 import clsx from "clsx";
 import { ArrowLeft, ArrowUpRight, CircleCheck, TriangleAlert, Waypoints } from "lucide-react";
@@ -66,7 +67,7 @@ function TaskPage({ id }: { id: string }) {
           <span className="font-mono">{data.id}</span>
           <span>·</span>
           <span>{data.origin || "—"}</span>
-          {data.place && <span>· {data.place}</span>}
+          {data.place.folder && <span>· {focusLabel(data.place)}</span>}
           <span>· {stamp(data.created)}</span>
         </div>
         <h1 className="h-page mt-3">{data.goal}</h1>

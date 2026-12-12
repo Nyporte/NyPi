@@ -137,15 +137,20 @@ pub fn chat_view(paths: &Paths, limit: usize) -> ChatView {
 /// `/api/chat`'s turns, recording every file it reads.
 fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> std::io::Result<ChatView> {
     inputs.read(paths.chat_turns());
-    let turns = nypi_vault::jsonl::records::<nypi_core::chat::TurnRecord>(&paths.chat_turns())?;
-    let from = turns.len().saturating_sub(limit);
+    let acknowledged = super::acknowledged_file(paths);
+    inputs.read(acknowledged);
+    let dismissed: std::collections::HashSet<_> = super::read_acknowledged(paths)?.into_iter().collect();
     inputs.read(paths.ledger());
     let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).try_snapshot()?;
     // Read only: a board with no vault yet does not make one.
     inputs.read(paths.vault().join(".index.jsonl"));
     let vault = Vault::open_existing(&paths.vault()).ok();
-    let turns = turns[from..]
-        .iter()
+    // Release the fold before opening any files referenced by a turn. The snapshot shares
+    // the record vector so long replies and tool results need no intermediate copies.
+    let log = nypi_core::chat::turn_log(paths).read(Clone::clone)?;
+    let turns = log
+        .visible(limit, |id| !dismissed.contains(&format!("decision:{id}")))
+        .into_iter()
         .map(|turn| ChatTurn {
             attachments: attachments(reads, paths, turn, &ledger, vault.as_ref(), inputs),
             ..chat_turn(turn)
@@ -309,6 +314,19 @@ fn stimulus_view(stimulus: &principal::Stimulus) -> StimulusView {
     }
 }
 
+/// Preserve both parts across the serde-only board boundary.
+fn wire_focus(focus: &nypi_core::place::Focus) -> nypi_board_proto::Focus {
+    nypi_board_proto::Focus { device: focus.device.clone(), folder: focus.folder.clone() }
+}
+
+/// The resolved folder recorded by the worker, including the full path on another device.
+pub(super) fn task_place(task: &TaskRecord) -> nypi_board_proto::Focus {
+    match &task.remote {
+        Some(remote) => nypi_board_proto::Focus { device: Some(remote.device.clone()), folder: remote.folder.clone() },
+        None => wire_focus(&nypi_core::place::Focus::here(&task.cwd)),
+    }
+}
+
 pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
     ChatTurn {
         turn_id: turn.turn_id.clone(),
@@ -316,7 +334,8 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         origin: read_tag(&turn.origin),
         parent_turn_id: turn.parent_turn_id.clone(),
         ttft_ms: turn.ttft_ms,
-        focus: turn.focus.as_ref().map(|focus| focus.to_string()),
+        focus: turn.focus.as_ref().map(wire_focus),
+        input: turn.input.as_ref().map(|i| nypi_board_proto::UserInput { reply_to: i.reply_to.clone() }),
         user_text: turn.user_text.clone(),
         user_attachments: turn
             .user_attachments
@@ -430,6 +449,7 @@ fn activation_detail_of(
     for event in act.events.clone() {
         let step = match event {
             ActivationEvent::Created { trigger, .. } => {
+                detail.focus = trigger.focus().as_ref().map(wire_focus);
                 detail.trigger = serde_json::to_string_pretty(&trigger).unwrap_or_default();
                 continue;
             }
@@ -540,25 +560,29 @@ fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -
         plan,
         tasks: served.len() as u32,
         // The folder the goal names (`dir:`) first; else where its newest task worked in one.
-        spot: goal.attribute("dir").map(str::trim).filter(|dir| !dir.is_empty()).map(str::to_string).or_else(|| {
-            let mut newest_first = served.clone();
-            newest_first.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
-            newest_first.into_iter().find_map(|task| project_spot(paths, task))
-        }),
+        spot: goal
+            .attribute("dir")
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(|folder| nypi_board_proto::Focus { folder: folder.into(), device: None })
+            .or_else(|| {
+                let mut newest_first = served.clone();
+                newest_first.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
+                newest_first.into_iter().find_map(|task| project_spot(paths, task))
+            }),
     }
 }
 
 /// Where a task worked when that was a project folder (decision D144), as a chat turn's `focus`
 /// reads: not the user's own home or the filesystem's root (where a task given no folder runs),
 /// and not inside NyPi's home (a workspace in the vault is no place the user speaks from).
-fn project_spot(paths: &Paths, task: &TaskRecord) -> Option<String> {
-    let focus = match &task.remote {
+fn project_spot(paths: &Paths, task: &TaskRecord) -> Option<nypi_board_proto::Focus> {
+    match &task.remote {
         Some(remote) => {
             let folder = remote.folder.trim();
             if folder.is_empty() || folder == "~" || folder == "~/" || folder == "/" {
                 return None;
             }
-            nypi_core::place::Focus { device: Some(remote.device.clone()), folder: folder.to_string() }
         }
         None => {
             let cwd = task.cwd.as_path();
@@ -569,10 +593,9 @@ fn project_spot(paths: &Paths, task: &TaskRecord) -> Option<String> {
             if cwd.starts_with(&paths.home) {
                 return None;
             }
-            nypi_core::place::Focus::here(cwd)
         }
     };
-    Some(focus.to_string())
+    Some(task_place(task))
 }
 
 /// The tasks of the home screen's tree under the goals they serve, in the tree's order; a
@@ -701,7 +724,9 @@ mod tests {
             tasks.insert(record.id.clone(), record);
         }
         let found = tasks.values().filter_map(|record| project_spot(&home.paths, record)).collect::<Vec<_>>();
-        assert_eq!(found, vec!["/srv/site".to_string(), "~/code/app on mini".to_string()]);
+        let local = |path: &str| nypi_board_proto::Focus { folder: path.into(), device: None };
+        let remote = nypi_board_proto::Focus { folder: "~/code/app".into(), device: Some("mini".into()) };
+        assert_eq!(found, vec![local("/srv/site"), remote.clone()]);
         let mut shop = Goal {
             id: "g-1".into(),
             term: Term::Short,
@@ -710,10 +735,10 @@ mod tests {
             attributes: Vec::new(),
             line: 0,
         };
-        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot.as_deref(), Some("~/code/app on mini"));
+        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, Some(remote));
         // The folder the goal names comes first.
         shop.attributes.push(("dir".into(), "~/code/shop".into()));
-        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot.as_deref(), Some("~/code/shop"));
+        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, Some(local("~/code/shop")));
         shop.attributes.clear();
         tasks.retain(|id, _| id.0 == "t-root");
         assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, None);

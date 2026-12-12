@@ -47,6 +47,22 @@ pub struct Now {
     pub campaigns: Vec<GoalGroup>,
 }
 
+/// The exact folder where work happens. A local folder has no named device.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Focus {
+    pub folder: String,
+    pub device: Option<String>,
+}
+
+/// Decision metadata on new user turns. Older records have no input metadata at all.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInput {
+    pub reply_to: Option<String>,
+}
+
 /// One task in the tree of what is being worked on.
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -58,7 +74,7 @@ pub struct TaskNode {
     /// How deep under the task it works for: 0 for a task of its own.
     pub depth: u32,
     /// Where it works: a folder's name, and the device when it is another.
-    pub place: String,
+    pub place: Focus,
     /// The schedules a waiting task counts on to bring the agent back, by id (decision D150).
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -285,7 +301,7 @@ pub struct TaskDetail {
     pub activation: Option<String>,
     /// Where it works: the folder, and the device when it is another.
     #[serde(default)]
-    pub place: String,
+    pub place: Focus,
     /// What the worker works under, as it reads now: the goal's plan, and its workspace's
     /// brief and findings (decision D86).
     #[serde(default)]
@@ -609,6 +625,10 @@ pub enum Action {
     /// optionally from a place (decision D102): a folder on the hub, or on a connected device.
     Say {
         text: String,
+        /// The turn that asked the decision being answered.
+        #[cfg_attr(test, ts(optional))]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         #[cfg_attr(test, ts(optional))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
@@ -836,6 +856,9 @@ pub enum LiveEvent {
     /// D127), each whole: a page puts each in place by `turnId` and keeps the rest as they are.
     ChatTurns {
         turns: Vec<ChatTurn>,
+        /// Turns outside the recent tail whose decisions no longer wait.
+        #[serde(default)]
+        removed: Vec<String>,
     },
     /// An activation's story as it grows (`activation=<id>`), and the Principal's stack with it.
     Activation {
@@ -911,15 +934,22 @@ mod tests {
         assert_eq!(action, Action::Deny { id: "a1".into(), reason: Some("not now".into()) });
         // Said from nowhere in particular, as a board before D102 says it; or from a place.
         let said: Action = serde_json::from_str(r#"{"action":"say","text":"hi"}"#).unwrap();
-        assert_eq!(said, Action::Say { text: "hi".into(), device: None, folder: None, attachments: Vec::new() });
+        assert_eq!(
+            said,
+            Action::Say { text: "hi".into(), reply_to: None, device: None, folder: None, attachments: Vec::new() }
+        );
         let placed = Action::Say {
             text: "hi".into(),
+            reply_to: Some("c-question".into()),
             device: Some("laptop".into()),
             folder: Some("~/site".into()),
             attachments: Vec::new(),
         };
         let wire = serde_json::to_value(&placed).unwrap();
-        assert_eq!(wire, serde_json::json!({ "action": "say", "text": "hi", "device": "laptop", "folder": "~/site" }));
+        assert_eq!(
+            wire,
+            serde_json::json!({ "action": "say", "text": "hi", "device": "laptop", "folder": "~/site", "replyTo": "c-question" })
+        );
         let step = Step::Retrying { since: "t".into(), attempt: 1, max_attempts: 3, delay_ms: 2000, error: "e".into() };
         assert_eq!(
             serde_json::to_value(&step).unwrap(),

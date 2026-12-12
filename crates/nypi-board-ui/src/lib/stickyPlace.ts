@@ -3,6 +3,7 @@
 // keeps it; the place alone is also kept in `localStorage`, so NyPi.app or a tab opened afresh
 // starts where the user last chose instead of at "不限位置". Inside a tab its own draft's place wins
 // (two tabs may speak from two places); a tab with no draft yet takes the one last chosen anywhere.
+import type { Focus } from "@/api/types";
 import { parseDraft, serializeDraft, type Draft } from "./userAttachments";
 
 /** What is used of a `Storage`, so tests can hand in a map. */
@@ -11,10 +12,7 @@ export type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 export const DRAFT_KEY = "nypi.composer";
 export const PLACE_KEY = "nypi.place";
 
-export interface Place {
-  device: string | null;
-  folder: string;
-}
+export type Place = Focus;
 
 /** A place as kept, or null when there is none (or it does not read). */
 export function parsePlace(raw: string | null): Place | null {

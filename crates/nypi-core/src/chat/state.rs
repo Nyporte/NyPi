@@ -61,6 +61,7 @@ pub(super) struct Said {
     pub(super) text: String,
     /// Where they were when they said it.
     pub(super) focus: Option<Focus>,
+    pub(super) reply_to: Option<String>,
     /// How often they had aborted by then: an abort stops what was said before it, also when chat
     /// had not taken it up yet (decision D134).
     pub(super) aborts: u64,
@@ -74,14 +75,23 @@ pub(super) struct Said {
     pub(super) steered: String,
 }
 
+/// Inputs admitted into one queued trace share both targets and one attachment allowance.
+struct QueuedTurn {
+    aborts: u64,
+    trace: String,
+    focus: Option<Focus>,
+    reply_to: Option<String>,
+    files: usize,
+}
+
 /// Chat's state, and where the user was when they said what it answers.
 #[derive(Default)]
 struct ChatState {
     phase: Phase,
+    reply_to: Option<String>,
     focus: Option<Focus>,
-    /// What joined the answer under way, each with where the user was when they said it (their
-    /// own focus, else the answer's): a message that joined too late for the answer is the
-    /// next turn, from where it was said (decision D131).
+    /// Compatible words steered during the answer. Those that arrive too late keep their
+    /// original focus and decision target when they become another turn.
     joined: Vec<Said>,
     /// How often the user aborted.
     aborts: u64,
@@ -90,7 +100,7 @@ struct ChatState {
     resets: usize,
     /// The turn chat has not taken up yet, which what the user says next is part of: its trace,
     /// and how often they had aborted when it began.
-    next: Option<(u64, String)>,
+    next: Option<QueuedTurn>,
     /// Messages of the user's whose turn is not over, those that wait among them (decision D136).
     said: usize,
     /// The traces of the stimuli chat has still to tell: those that wait, are put off, or are being
@@ -119,8 +129,15 @@ impl Live {
         self.state.lock().unwrap().focus.clone()
     }
 
-    pub(super) fn set_focus(&self, focus: Option<Focus>) {
-        self.state.lock().unwrap().focus = focus;
+    pub(super) fn set_input(&self, focus: Option<Focus>, reply_to: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.focus = focus;
+        state.reply_to = reply_to;
+    }
+
+    /// The turn a reply addresses, shared with its lookup and persisted handoff.
+    pub(super) fn reply_to(&self) -> Option<String> {
+        self.state.lock().unwrap().reply_to.clone()
     }
 
     /// The conversation as it stands while chat answers; empty otherwise.
@@ -202,34 +219,57 @@ impl Live {
         text: &str,
         attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
+        reply_to: Option<String>,
         message: impl FnOnce(&str, &[UserAttachment], Option<&Focus>) -> Message,
         send: impl FnOnce(Said),
     ) -> String {
         let mut state = self.state.lock().unwrap();
         let aborts = state.aborts;
-        let ChatState {
-            phase: Phase::Answering { conversation, aborted: false, settled: false, trace },
-            focus: held,
-            joined,
-            resets: 0,
-            ..
-        } = &mut *state
-        else {
-            let trace = match &state.next {
-                Some((at, trace)) if *at == aborts => trace.clone(),
-                _ => new_turn_id(),
+        // A file needs its own recorded handoff. Steering only carries text, and must
+        // never jump ahead of a different turn that already waits.
+        let compatible = state.focus == focus
+            && state.reply_to == reply_to
+            && attachments.is_empty()
+            && state.next.is_none()
+            && state.resets == 0;
+        if !compatible || !matches!(state.phase, Phase::Answering { aborted: false, settled: false, .. }) {
+            let files = attachments.len();
+            let next = match &mut state.next {
+                Some(next)
+                    if next.aborts == aborts
+                        && next.focus == focus
+                        && next.reply_to == reply_to
+                        && next.files + files <= crate::attachments::MAX_PER_MESSAGE =>
+                {
+                    next
+                }
+                slot => slot.insert(QueuedTurn {
+                    aborts,
+                    trace: new_turn_id(),
+                    focus: focus.clone(),
+                    reply_to: reply_to.clone(),
+                    files: 0,
+                }),
             };
-            state.next = Some((aborts, trace.clone()));
+            next.files += files;
+            let trace = next.trace.clone();
             state.said += 1;
-            let steered = String::new();
-            send(Said { text: text.to_string(), focus, aborts, trace: trace.clone(), attachments, steered });
+            send(Said {
+                text: text.to_string(),
+                focus,
+                reply_to,
+                aborts,
+                trace: trace.clone(),
+                attachments,
+                steered: String::new(),
+            });
             return trace;
+        }
+        let ChatState { phase: Phase::Answering { conversation, trace, .. }, joined, .. } = &mut *state else {
+            unreachable!()
         };
         let trace = trace.clone();
-        if focus.is_some() {
-            *held = focus;
-        }
-        let message = message(text, &attachments, held.as_ref());
+        let message = message(text, &attachments, focus.as_ref());
         let steered = match &message {
             Message::User(user) => nypi_ai::text_of(&user.content),
             _ => String::new(),
@@ -237,7 +277,8 @@ impl Live {
         let words = crate::attachments::words_or_summary(text, &attachments);
         joined.push(Said {
             text: text.to_string(),
-            focus: held.clone(),
+            focus,
+            reply_to,
             aborts,
             trace: trace.clone(),
             attachments,
@@ -257,7 +298,7 @@ impl Live {
     /// Chat takes up the turn of `trace`: what the user says from now on is another one. What was
     /// said before is queued by now.
     pub(super) fn take_up(&self, trace: &str) {
-        self.state.lock().unwrap().next.take_if(|(_, next)| next == trace);
+        self.state.lock().unwrap().next.take_if(|next| next.trace == trace);
     }
 
     /// The conversation moves to another session. `send` queues the move under the lock, so what
@@ -325,6 +366,7 @@ impl Live {
                     .unwrap_or_else(|| Said {
                         text,
                         focus: fallback.clone(),
+                        reply_to: state.reply_to.clone(),
                         aborts,
                         trace: String::new(),
                         attachments: Vec::new(),
@@ -456,7 +498,7 @@ mod tests {
     fn say(live: &Live, text: &str, focus: Option<Focus>) -> (String, Option<Said>) {
         let mut own = None;
         let plain = |text: &str, _: &[UserAttachment], _: Option<&Focus>| Message::user_text(text);
-        let trace = live.say(text, Vec::new(), focus, plain, |said| own = Some(said));
+        let trace = live.say(text, Vec::new(), focus, None, plain, |said| own = Some(said));
         (trace, own)
     }
 
@@ -469,10 +511,13 @@ mod tests {
     #[test]
     fn one_state_says_what_a_message_and_an_abort_do() {
         let live = live();
-        assert!(!joins(&live, "hello") && !live.is_answering());
+        let (first, queued) = say(&live, "hello", None);
+        assert!(queued.is_some() && !live.is_answering());
+        live.take_up(&first);
 
-        live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
         let there = Focus { device: None, folder: "/code/site".into() };
+        live.set_input(Some(there.clone()), None);
+        live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
         let (trace, own) = say(&live, "and this", Some(there.clone()));
         assert_eq!((trace.as_str(), own), ("c-1", None));
         assert_eq!((live.conversation().len(), live.focus()), (2, Some(there)));
@@ -498,27 +543,54 @@ mod tests {
         assert_eq!(live.stopped(), None);
     }
 
-    /// A message that joined an answer too late for it is the next turn from where it was said
-    /// (decision D131): its own focus, else the answer's; never no focus at all.
+    /// A late steering message keeps its own focus even when a different place is queued.
     #[test]
     fn a_message_that_joined_too_late_keeps_where_it_was_said() {
         let live = live();
         let site = Focus { device: None, folder: "/code/site".into() };
         let laptop = Focus { device: Some("laptop".into()), folder: "/notes".into() };
-        live.set_focus(Some(site.clone()));
+        live.set_input(Some(site.clone()), None);
         live.begin_answer(vec![Message::user_text("first")], 0, "c-1");
-        assert!(say(&live, "from the laptop", Some(laptop.clone())).1.is_none());
-        assert!(joins(&live, "and this"));
+        assert!(say(&live, "same place", Some(site.clone())).1.is_none());
+        let queued = say(&live, "from the laptop", Some(laptop.clone())).1.unwrap();
+        assert_eq!(queued.focus, Some(laptop));
+        assert_ne!(queued.trace, "c-1");
         live.end_answer();
         let left = live.left_over(live.agent.steering.take_all());
-        assert!(left[0].trace == left[1].trace && left[0].trace != "c-1", "one turn, of a trace of its own");
+        assert_ne!(left[0].trace, "c-1");
         let left: Vec<_> = left.into_iter().map(|said| (said.text, said.focus)).collect();
-        assert_eq!(
-            left,
-            [("from the laptop".to_string(), Some(laptop.clone())), ("and this".to_string(), Some(laptop.clone()))]
-        );
-        assert_eq!(live.focus(), Some(laptop), "the focus is kept, not wiped");
+        assert_eq!(left, [("same place".to_string(), Some(site.clone()))]);
+        assert_eq!(live.focus(), Some(site), "queued input leaves the active focus alone");
         assert!(live.left_over(Vec::new()).is_empty());
+    }
+
+    /// Queued and in-flight inputs address the question by id, even for identical words.
+    #[test]
+    fn different_decision_targets_never_share_a_trace() {
+        let live = live();
+        let reply = |id: &str| {
+            let mut queued = None;
+            let trace = live.say(
+                "yes",
+                Vec::new(),
+                None,
+                Some(id.into()),
+                |text, _, _| Message::user_text(text),
+                |said| queued = Some(said),
+            );
+            (trace, queued)
+        };
+        let (a, _) = reply("a");
+        let (b, _) = reply("b");
+        assert_ne!(a, b);
+        assert_eq!(reply("b").0, b);
+        live.take_up(&b);
+        live.set_input(None, Some("b".into()));
+        live.begin_answer(Vec::new(), 0, &b);
+        assert!(reply("b").1.is_none());
+        let (next, queued) = reply("a");
+        assert_ne!(next, b);
+        assert_eq!(queued.unwrap().reply_to.as_deref(), Some("a"));
     }
 
     /// An abort is recorded whatever chat is doing (decision D131): the answer under way, or
@@ -576,6 +648,7 @@ mod tests {
         assert_ne!(before.trace, after.trace, "what was aborted is another turn");
         assert!(live.begin_answer(Vec::new(), before.aborts, &before.trace).is_cancelled() && live.answer_aborted());
         live.end_answer();
+        live.take_up(&after.trace);
         assert!(!live.begin_answer(Vec::new(), after.aborts, &after.trace).is_cancelled() && !live.answer_aborted());
         assert!(joins(&live, "and this"));
         live.abort();
@@ -661,9 +734,11 @@ mod tests {
         assert!(sent && !joins(&live, "in the new one"));
         live.end_answer();
         live.begin_answer(Vec::new(), 0, "c-1");
-        assert!(!joins(&live, "in the new one"));
+        let (new, queued) = say(&live, "in the new one", None);
+        assert!(queued.is_some());
         live.end_answer();
         live.reset_done();
+        live.take_up(&new);
         live.begin_answer(Vec::new(), 0, "c-1");
         assert!(joins(&live, "and this"));
     }

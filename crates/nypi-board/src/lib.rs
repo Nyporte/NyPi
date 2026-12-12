@@ -154,10 +154,7 @@ impl Board {
     }
 
     fn with_look(paths: Paths, host: Host, token: String, desk: Option<Arc<Desk>>, look: Duration) -> Arc<Self> {
-        let acknowledged = std::fs::read_to_string(acknowledged_file(&paths))
-            .ok()
-            .and_then(|text| serde_json::from_str::<VecDeque<String>>(&text).ok())
-            .unwrap_or_default();
+        let acknowledged = read_acknowledged(&paths).unwrap_or_default();
         let scrubber = nypi_core::shared::live_scrubber(&paths.home);
         Arc::new(Board {
             paths,
@@ -253,17 +250,17 @@ impl Board {
         let graph = records::graph(&tasks, now, ledger::process_alive, |task| self.hub.running(task));
         Now {
             inbox: {
-                // What a task asks is the Principal's to decide or to ask in the conversation: the
-                // turns are read for what it asked and nobody answered, and no task's own note is
-                // put before the user (decisions D146, D152). Only the turns the conversation
-                // shows (`/api/chat`) are read, so a decision that waits is always a bubble of
-                // the page.
-                let turns = nypi_core::chat::turns(&self.paths);
-                let waiting = records::Waiting {
-                    approvals: &self.hub.approvals(),
-                    alerts: &alerts,
-                    turns: &turns[turns.len().saturating_sub(planes::CHAT_TURNS)..],
-                };
+                let decisions =
+                    nypi_core::chat::turn_log(&self.paths).read(records::open_decisions).unwrap_or_else(|error| {
+                        vec![nypi_board_proto::InboxItem::Alert {
+                            record: "chat-read".into(),
+                            level: "error".into(),
+                            message: ReadError::io("The chat log", &error).to_string(),
+                            since: String::new(),
+                        }]
+                    });
+                let waiting =
+                    records::Waiting { approvals: &self.hub.approvals(), alerts: &alerts, decisions: &decisions };
                 let mut inbox = records::inbox(&waiting, &acknowledged);
                 // Join requests first: someone is waiting at a screen for them (decision D93).
                 let joins = nypi_mesh::pairing::pending(&self.paths).into_iter().map(|request| {
@@ -304,22 +301,34 @@ impl Board {
         }
     }
 
-    /// Take an inbox item out, now and after a restart; an error is that it is out only until
-    /// then. The list is written under its own lock, so of two taken out at once neither is lost.
+    /// Persist a dismissal before publishing the changed inbox. Concurrent dismissals share
+    /// the same lock so each successful action survives restart.
     fn acknowledge(&self, key: String) -> std::io::Result<()> {
         let mut acknowledged = self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !acknowledged.contains(&key) {
-            acknowledged.push_back(key);
+        let mut kept = acknowledged.clone();
+        if !kept.contains(&key) {
+            kept.push_back(key);
         }
-        while acknowledged.len() > ACKNOWLEDGED_KEPT {
-            acknowledged.pop_front();
-        }
-        let written = serde_json::to_vec(&*acknowledged)
-            .map_err(std::io::Error::from)
-            .and_then(|text| nypi_vault::atomic::write_private(&acknowledged_file(&self.paths), &text));
+        // An unresolved decision has no expiry. Only acknowledgements of transient items age out.
+        let mut transient = 0;
+        kept = kept
+            .into_iter()
+            .rev()
+            .filter(|key| {
+                if key.starts_with("decision:") {
+                    return true;
+                }
+                transient += 1;
+                transient <= ACKNOWLEDGED_KEPT
+            })
+            .collect();
+        kept.make_contiguous().reverse();
+        let bytes = serde_json::to_vec(&kept)?;
+        nypi_vault::atomic::write_private(&acknowledged_file(&self.paths), &bytes)?;
+        *acknowledged = kept;
         drop(acknowledged);
         self.hub.nudge();
-        written
+        Ok(())
     }
 }
 
@@ -335,6 +344,15 @@ fn settings_alert(paths: &Paths, error: &ReadError) -> nypi_board_proto::InboxIt
             "{error}. Until it is mended, the home screen goes by the settings it last read, or by the defaults if it never could."
         ),
         since,
+    }
+}
+
+/// A missing acknowledgement file is an empty history.
+fn read_acknowledged(paths: &Paths) -> std::io::Result<VecDeque<String>> {
+    match std::fs::read(acknowledged_file(paths)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(VecDeque::new()),
+        Err(error) => Err(error),
     }
 }
 

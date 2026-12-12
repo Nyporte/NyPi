@@ -86,7 +86,7 @@ describe("the golden contract fixture (decision D123)", () => {
     expect(useBoard.getState().chatLive).toBeNull();
     // Its turn has no record yet: the reply stays as it stood, and goes when the record comes.
     expect(useBoard.getState().chatSettling.map((l) => l.text)).toEqual([plane.live.text + delta.text]);
-    takeLive({ event: "chatTurns", turns: [{ ...turns.turns[0], turnId: plane.live.turnId! }] });
+    takeLive({ event: "chatTurns", removed: [], turns: [{ ...turns.turns[0], turnId: plane.live.turnId! }] });
     expect(useBoard.getState().chatSettling).toEqual([]);
 
     // Every kind of flight the fixture holds names what it answers by kind, never by its words.

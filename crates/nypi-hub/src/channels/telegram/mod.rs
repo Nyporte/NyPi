@@ -372,7 +372,7 @@ impl Channel {
     fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
         let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
         self.exchanges.sent(id.clone(), chat);
-        if self.port.send(crate::link::message_with(&id, text, attachments)) {
+        if self.port.send(crate::link::message_with(&id, text, attachments, None)) {
             return true;
         }
         self.exchanges.unsent(&id);
@@ -1188,11 +1188,11 @@ mod tests {
             mime_type: "image/png".into(),
             bytes: 26,
         };
-        let line =
-            serde_json::to_value(crate::link::message_with("tg-1", "", std::slice::from_ref(&attachment))).unwrap();
+        let line = serde_json::to_value(crate::link::message_with("tg-1", "", std::slice::from_ref(&attachment), None))
+            .unwrap();
         assert_eq!((line["type"].as_str(), line["message"].as_str()), (Some("prompt"), Some("")));
         assert_eq!(line["attachments"][0]["path"], "attachments/photo-big.jpg");
-        let words = serde_json::to_value(crate::link::message_with("tg-2", "hi", &[])).unwrap();
+        let words = serde_json::to_value(crate::link::message_with("tg-2", "hi", &[], None)).unwrap();
         assert!(words.get("attachments").is_none());
     }
 }

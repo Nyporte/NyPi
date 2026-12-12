@@ -1,6 +1,7 @@
 // The span inspector (spec §4.3): what one step of a trace was, by plane. Chat shows its turn;
 // the Principal its trigger, Briefing Pack, and steps; a Worker its overview, brief, findings,
 // plan, and steps; evidence puts the task's 执行报告 beside its 核验记录.
+import { focusLabel } from "@/lib/places";
 import { ArrowUpRight } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -48,7 +49,7 @@ function WorkerTabs({ d }: { d: Extract<TraceSpan["detail"], { kind: "worker" }>
             items={[
               ["任务", <Link className="link" to={`/task/${encodeURIComponent(d.taskId)}`}>{d.taskId}</Link>],
               ["状态", <StatusTag status={d.state} />],
-              ["位置", d.place || "—"],
+              ["位置", focusLabel(d.place) || "—"],
               ["轮次", String(Math.max(1, d.rounds))],
             ]}
           />

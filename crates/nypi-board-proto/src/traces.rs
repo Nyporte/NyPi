@@ -280,7 +280,7 @@ pub enum SpanPayload {
     None,
     Chat {
         origin: TurnOrigin,
-        focus: Option<String>,
+        focus: Option<crate::Focus>,
         user_text: Option<String>,
         stimulus: Option<StimulusView>,
         recalled_memories: Vec<String>,
@@ -309,7 +309,7 @@ pub enum SpanPayload {
         goal: String,
         state: TaskStanding,
         prompt: String,
-        place: String,
+        place: crate::Focus,
         brief: Option<String>,
         findings: Option<String>,
         plan: Option<PinnedNote>,

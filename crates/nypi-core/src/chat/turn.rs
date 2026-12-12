@@ -384,21 +384,26 @@ impl Module {
     /// A turn the user sees, for `text`, said when they had aborted `aborts` times, in the trace
     /// `trace`. Messages that arrive meanwhile join it; what arrived too late for it is returned,
     /// to be the next turn.
-    pub(super) async fn turn(
-        &mut self,
-        agent: &mut Agent,
-        text: &str,
-        attachments: Vec<crate::attachments::UserAttachment>,
-        aborts: u64,
-        trace: &str,
-    ) -> Vec<Said> {
+    pub(super) async fn turn(&mut self, agent: &mut Agent, said: Said) -> Vec<Said> {
+        let Said { text, focus, reply_to, attachments, aborts, trace, .. } = said;
+        self.live.set_input(focus.clone(), reply_to.clone());
         // What the user attached is put before the model with their words (decision D141).
-        let message = self.attaching.message(text, &attachments, self.live.focus().as_ref());
+        // Include the question even when its original turn has left the model's history.
+        // The log and the signal still carry the user's own words and the target ID separately.
+        let quoted = reply_to.as_deref().and_then(|id| {
+            let turns = super::turns(&self.paths);
+            turns
+                .iter()
+                .rev()
+                .find(|t| t.turn_id == id && t.origin == "principalStimulus")
+                .map(|t| format!("[Reply to decision {id}: {}]\n{text}", t.reply_text))
+        });
+        let message = self.attaching.message(quoted.as_deref().unwrap_or(&text), &attachments, focus.as_ref());
         let mut conversation = agent.messages.clone();
         conversation.push(message.clone());
-        let cancel = self.live.begin_answer(conversation, aborts, trace);
-        let said = Spoken { text, attachments, message };
-        self.answer(agent, said, trace, nypi_agent::RunScope { cancel, focus: None }).await;
+        let cancel = self.live.begin_answer(conversation, aborts, &trace);
+        let said = Spoken { text: &text, attachments, message };
+        self.answer(agent, said, &trace, nypi_agent::RunScope { cancel, focus: None }).await;
         // What joined after the answer's last request is taken here, once nothing joins any more.
         self.live.end_answer();
         self.live.left_over(agent.handle().steering.take_all())
@@ -644,6 +649,7 @@ impl Module {
 
     /// Hand the user's request to the Principal as a new activation of its own.
     fn signal(&self, trigger: Trigger, pulse: &PulseId) -> std::io::Result<SignalFired> {
+        let trigger = trigger.with_reply_to(self.live.reply_to());
         let activation = crate::principal::new_activation_id();
         let topic = trigger.topic();
         let urgency = match &trigger {
@@ -936,6 +942,9 @@ impl Module {
 
     /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.
     fn log_turn(&self, mut record: TurnRecord, added: &[Message], seen: &[AgentEvent]) {
+        if record.origin == "userSay" {
+            record.input = Some(super::log::UserInput { reply_to: self.live.reply_to() });
+        }
         if record.turn_id.is_empty() {
             record.turn_id = new_turn_id();
         }

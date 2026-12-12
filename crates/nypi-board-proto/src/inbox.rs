@@ -29,8 +29,8 @@ pub enum InboxItem {
     /// D146): chat's turn `turn_id`, in which the Principal asked for a decision, with answers
     /// to pick from (`choices`, their labels in order) or a question in words (`question`). It
     /// is that turn and no copy of it: the page marks the turn's own bubble, and the item goes
-    /// once the user says anything after the turn, or dismisses it. Only while the conversation
-    /// as the page is sent it still holds the turn.
+    /// when the user answers or dismisses this turn. Open turns stay visible beyond the recent
+    /// conversation window (D162).
     Decision { turn_id: String, headline: String, question: Option<String>, choices: Vec<String>, since: String },
     /// An alert the user has not acknowledged; `record` names the record that raised it.
     Alert { record: String, level: String, message: String, since: String },

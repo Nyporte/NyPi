@@ -127,6 +127,8 @@ export interface KeptAttachment {
 
 /** The composer's draft, kept for the tab's life. */
 export interface Draft {
+  /** The decision addressed by this tab’s draft. */
+  replyTo?: string;
   text: string;
   device: string | null;
   folder: string;
@@ -154,6 +156,7 @@ export function parseDraft(raw: string | null): Draft {
   const k = kept as Record<string, unknown>;
   const attachments = Array.isArray(k.attachments) ? k.attachments.flatMap(keptAttachment).slice(0, MAX_ATTACHMENTS) : [];
   return {
+    ...(typeof k.replyTo === "string" ? { replyTo: k.replyTo } : {}),
     text: typeof k.text === "string" ? k.text : "",
     device: typeof k.device === "string" ? k.device : null,
     folder: typeof k.folder === "string" ? k.folder : "",

@@ -36,7 +36,7 @@ describe("decisions", () => {
     expect(after.get("q1")).toEqual({ state: "answered", picked: null });
     expect(after.get("x")).toEqual({ state: "answered", picked: null });
     // A message on its way answers it before the record has it.
-    expect(decisions(turns, [{ text: "ok", sentAt: "2026-12-10T10:05:30Z" }]).get("q1")).toEqual({ state: "answered", picked: null });
+    expect(decisions(turns, [{ replyTo: "q1", text: "ok", sentAt: "2026-12-10T10:05:30Z" }]).get("q1")).toEqual({ state: "answered", picked: null });
   });
 
   it("gives each standing as the same object every time, so a turn drawn from it is not drawn again", () => {
@@ -77,9 +77,19 @@ describe("decisions", () => {
     expect(out.get("d1")).toEqual({ state: "answered", picked: null });
   });
 
+  it("only closes the addressed campaign, even for identical choices", () => {
+    const turns = [offer("a", "1"), offer("b", "2")];
+    const files = { ...said("upload", "3", null, [{}]), input: { replyTo: null } };
+    const reply = { ...said("answer", "4", CHOICES[0].reply), input: { replyTo: "a" } };
+    expect(decisions([...turns, files]).get("a")).toEqual({ state: "open" });
+    const result = decisions([...turns, files, reply]);
+    expect(result.get("a")).toEqual({ state: "answered", picked: 0 });
+    expect(result.get("b")).toEqual({ state: "open" });
+  });
+
   it("settles on a message sent since it arrived, before the record has it", () => {
     const turns = [offer("d1", "2026-12-10T10:00:00Z")];
-    expect(decisions(turns, [{ text: "Merge nypi/fix into main.", sentAt: "2026-12-10T10:00:30Z" }]).get("d1")).toEqual({ state: "answered", picked: 0 });
+    expect(decisions(turns, [{ replyTo: "d1", text: "Merge nypi/fix into main.", sentAt: "2026-12-10T10:00:30Z" }]).get("d1")).toEqual({ state: "answered", picked: 0 });
     // A message sent before the decision arrived does not answer it.
     expect(decisions(turns, [{ text: "hello", sentAt: "2026-12-10T09:59:00Z" }]).get("d1")).toEqual({ state: "open" });
   });

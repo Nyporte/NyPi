@@ -615,3 +615,96 @@ async fn listing_on_device_asks_about_every_call_made_through_it() {
         "refused as a call the user would be asked about, not as one the guard forbids"
     );
 }
+
+/// Two P0 signals name the same folder on different devices. Hold the first Principal
+/// request until the second is queued; both tasks omit any explicit place in start_task.
+#[tokio::test]
+async fn two_chat_handoffs_start_tasks_on_their_own_devices() {
+    use nypi_ai::providers::faux::FauxStep;
+    use nypi_core::chat::{self, ChatOptions};
+    use nypi_core::ledger::Ledger;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let (home, work, node_home) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    let folder = work.path().join("notes on lab");
+    std::fs::create_dir(&folder).unwrap();
+    let node_paths = Paths { home: node_home.path().into() };
+    let mini = nypi_core::device::this_computer(&node_paths, Some("mini")).unwrap();
+    let devices = Arc::new(Devices { nodes: vec![Arc::new(mini)], away: Mutex::default() });
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: checked.")));
+    let runtime = Runtime::new(RuntimeOptions {
+        cwd: work.path().into(),
+        paths: Some(paths.clone()),
+        devices: Some(devices),
+        model: Some("faux/faux-1".into()),
+        extra_model: Some(faux_model()),
+        stream_fn: Some(worker.stream_fn()),
+        session: SessionMode::Ephemeral,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = Arc::new(Notify::new());
+    let start =
+        |topic: &str| FauxResponse::tool_call("start", "start_task", json!({ "topic": topic, "workspace": false }));
+    let mut first = start("Inspect local");
+    first.steps.insert(0, FauxStep::Hold(gate.clone()));
+    let principal = FauxProvider::new(vec![
+        first,
+        FauxResponse::text("Started."),
+        start("Inspect remote"),
+        FauxResponse::text("Started."),
+    ]);
+    let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("Checking. [[PRINCIPAL]]")));
+    let (chat, mut events) = chat::start(
+        runtime,
+        ChatOptions {
+            stream_fn: Some(chat_model.stream_fn()),
+            principal_stream_fn: Some(principal.stream_fn()),
+            reads: None,
+        },
+    );
+    let local = Focus::here(&folder);
+    let remote = Focus { device: Some("mini".into()), ..local.clone() };
+    let a = chat.say_from("Inspect local", Some(local.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while principal.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let b = chat.say_from("Inspect remote", Some(remote.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while chat.principal().status().queued.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the other device gets its own activation");
+    gate.notify_one();
+    let ledger = Ledger::new(paths.ledger());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ledger.snapshot().len() < 2 {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let tasks = ledger.snapshot();
+    let turns = chat::turns(&paths);
+    for (trace, focus) in [(a, local), (b, remote)] {
+        let turn = turns.iter().find(|t| t.turn_id == trace).unwrap();
+        assert_eq!(turn.focus.as_ref(), Some(&focus));
+        let activation = &turn.signals_fired[0].activation_id;
+        let task = tasks
+            .values()
+            .find(|t| t.spawned_by_activation.as_ref() == Some(activation))
+            .expect("task of this handoff");
+        assert_eq!(task.remote.as_ref().map(|r| &r.device), focus.device.as_ref());
+        let actual = task.remote.as_ref().map_or(task.cwd.as_path(), |r| Path::new(&r.folder));
+        assert_eq!(actual, Path::new(&focus.folder));
+    }
+}

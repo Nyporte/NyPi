@@ -1858,7 +1858,7 @@ async fn the_limits_asked_for_are_clamped() {
 
 /// Decisions D146, D152: the inbox is the one list of what waits on the user. A task's own
 /// question is never in it raw, whatever the settings name: what waits is the decision the
-/// Principal asked in the conversation, from its turn until the user says anything after it or
+/// Principal asked in the conversation, from its turn until the user answers that decision or
 /// dismisses it, scrubbed like every answer. The task that waits is in the tree of work.
 #[tokio::test]
 async fn the_inbox_holds_the_decision_asked_in_chat_and_never_a_tasks_raw_question() {
@@ -1920,29 +1920,56 @@ async fn the_inbox_holds_the_decision_asked_in_chat_and_never_a_tasks_raw_questi
     let now: Now = client.json("/api/now").await;
     assert!(now.inbox.is_empty(), "{:?}", now.inbox);
 
-    // Asked again later: it waits anew, until the user says anything after it.
-    append_line(&paths.chat_turns(), &asked("c-3", 5, "The importer fix still waits"));
-    let now = client.now_until("the new decision", |now| !now.inbox.is_empty()).await;
-    assert_eq!(keys(&now), ["decision:c-3"]);
+    // An old user turn retains its historical meaning. New unrelated turns leave both
+    // questions waiting, even when the earlier card is outside the recent chat window.
+    append_line(&paths.chat_turns(), &asked("c-3", 5, "An older question"));
+    client.now_until("the new decision", |now| keys(now) == ["decision:c-3"]).await;
     append_line(&paths.chat_turns(), &user_turn("c-4"));
-    client.now_until("the decision answered", |now| now.inbox.is_empty()).await;
-
-    // What waits is always a bubble of the conversation: a decision nobody answered leaves with
-    // its turn, once the conversation as the page is sent it no longer holds that turn.
-    append_line(&paths.chat_turns(), &asked("c-5", 4, "An old question"));
-    client.now_until("the old question", |now| keys(now) == ["decision:c-5"]).await;
+    client.now_until("the legacy answer", |now| now.inbox.is_empty()).await;
+    append_line(&paths.chat_turns(), &asked("c-a", 4, "Campaign A"));
+    append_line(&paths.chat_turns(), &asked("c-b", 3, "Campaign B"));
     for n in 0..planes::CHAT_TURNS {
-        let update = json!({ "turnId": format!("c-u{n}"), "at": at(3), "origin": "principalStimulus",
-            "stimulus": { "activation": "a-2", "kind": "result", "headline": "An update" }, "replyText": "An update." });
+        let mut update = user_turn(&format!("c-u{n}"));
+        update["input"] = json!({ "replyTo": null });
         append_line(&paths.chat_turns(), &update);
     }
-    client.now_until("the question past the conversation's turns", |now| now.inbox.is_empty()).await;
+    let mut file = user_turn("c-file");
+    file["input"] = json!({ "replyTo": null });
+    file["userText"] = json!("");
+    file["userAttachments"] = json!([{ "path": "attachments/report.txt", "name": "report.txt",
+        "mimeType": "text/plain", "bytes": 4 }]);
+    append_line(&paths.chat_turns(), &file);
+    client.now_until("both campaigns", |now| keys(now) == ["decision:c-a", "decision:c-b"]).await;
+    let chat: nypi_board_proto::ChatView = client.json("/api/chat").await;
+    assert_eq!([&chat.turns[0].turn_id, &chat.turns[1].turn_id], ["c-a", "c-b"]);
+    // Start with both pinned questions, then observe the removal without a fresh snapshot.
+    let stream = client.get("/api/live?chat=1").send().await.unwrap().bytes_stream();
+    let mut events = Events { stream, buffer: String::new() };
+    let timeout = Duration::from_secs(5);
+    events.until(timeout, |read| read.iter().any(|(name, _)| name == "chat")).await.expect("initial cards");
+    let removed = |read: &[(String, Value)], id: &str| {
+        read.iter().any(|(name, data)| {
+            name == "chatTurns" && data["removed"].as_array().is_some_and(|ids| ids.contains(&json!(id)))
+        })
+    };
+    let mut answer = user_turn("c-answer");
+    answer["input"] = json!({ "replyTo": "c-a" });
+    append_line(&paths.chat_turns(), &answer);
+    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, vec!["c-answer".into()]);
+    events.until(timeout, |read| removed(read, "c-a")).await.expect("A retired from the chat window");
+    client.now_until("only B", |now| keys(now) == ["decision:c-b"]).await;
+    let cleared = client.act(&csrf, json!({ "action": "acknowledge", "key": "decision:c-b" })).await;
+    assert_eq!(cleared["ok"], true);
+    events.until(timeout, |read| removed(read, "c-b")).await.expect("B retired by dismissal alone");
+    client.now_until("B dismissed", |now| now.inbox.is_empty()).await;
 
     // A home that names no model at all says so (the page then leads to Settings), and still no
     // task is put before the user: what was asked in the conversation is what waits.
     append_line(&paths.chat_turns(), &asked("c-6", 1, "Asked before the settings were emptied"));
+    // With a live reader the hub publishes on the writer's hint, including the settings edit.
+    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, vec!["c-6".into()]);
     client.now_until("the last question", |now| keys(now) == ["decision:c-6"]).await;
-    std::fs::write(paths.settings(), "{}").unwrap();
+    nypi_core::config::Settings::save_global(&paths, &["defaultModel"], Value::Null).unwrap();
     let now = client.now_until("no model named", |now| !now.planes.chat.has_model).await;
     assert_eq!(keys(&now), ["decision:c-6"]);
     let wire = client.get("/api/now").send().await.unwrap().text().await.unwrap();

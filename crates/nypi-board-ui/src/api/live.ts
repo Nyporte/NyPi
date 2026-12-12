@@ -94,7 +94,7 @@ export function takeLive(event: LiveEvent): void {
       board.setChat(event.chat);
       break;
     case "chatTurns":
-      board.takeChatTurns(event.turns);
+      board.takeChatTurns(event.turns, event.removed);
       break;
     case "plane":
       board.takePlane(event.live);

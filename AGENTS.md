@@ -58,6 +58,9 @@ before changing what a rule protects. Code is named only where a change must go 
 - **Device tools are the node's** (D129): called through the thread's `Place`, made with `create_device_tools`.
   Lucia's own tools (memory, schedules, goals, delegation) stay with the runtime (`create_own_tools`). One local node
   per runtime: never build a second.
+- **Input keeps its destination** (D162). Carry folder, device and decision target as fields. Group queued inputs
+  only at the same destination and within one turn's attachment limit. A P0 for a different destination gets
+  its own activation and task defaults. Format a place only for display.
 - **Focus travels with the call** (D129), in its `ToolContext`, and reaches every gate. Never keep a run's focus on
   the place or on anything two planes share.
 - **`Place::resolve` alone** reads a call's device, folder, tool name, and arguments, for the gate and the execution
@@ -317,7 +320,9 @@ before changing what a rule protects. Code is named only where a change must go 
   badge, the window's title, and NyPi.app's menu-bar item read its length; NyPi.app posts no banner for a `Decision`).
   It never holds a task's raw note, and never reads the ledger (D152): what a task asks is the Principal's to decide
   or to ask as a decision, and a task that has not ended stays in `Now.graph` until it ends. What Lucia asked and
-  nobody answered is an `InboxItem::Decision`, gone by one rule the service and the page share. Never add a second
+  nobody answered is an `InboxItem::Decision` addressed by its turn id (D162). Keep its bubble reachable until
+  that turn is answered or acknowledged. Interpret untargeted legacy user records only in the turn-log fold and
+  historical choice display. Never add a second
   place that lists or counts what waits, draw an item twice, or work out on the page what waits.
 
 ## The hub: shell, records, channels

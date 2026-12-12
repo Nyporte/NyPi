@@ -4,7 +4,8 @@
 //
 // An `@` opens the menu only where a word begins (the start of the box, or after a space or a line
 // break), so an address such as `user@example.com` never does.
-import type { TaskStanding } from "@/api/types";
+import { focusLabel, placeKey } from "./places";
+import type { Focus, TaskStanding } from "@/api/types";
 import { STATUS } from "./words";
 
 /** The `@word` the caret is in: where its `@` is, where it ends (the caret, or the rest of the word
@@ -56,16 +57,15 @@ export interface MentionItem {
   terms?: readonly string[];
   /** What is put in the box in place of the `@word`. */
   insert: string;
-  /** Where on disk it is, as a chat turn's `focus` reads (`folder` or `folder on device`): taken as
-   * the composer's place when none is set. */
-  spot?: string;
+  /** Its structured place, taken as the composer's place when none is set. */
+  spot?: Focus;
 }
 
 /** What the menu is drawn from, each list in its own order of recency or relevance. */
 export interface MentionSources {
-  goals?: readonly { id: string; text: string; done: boolean; project: string | null; plan: string | null; spot?: string }[];
-  spots?: readonly { label: string }[];
-  tasks?: readonly { id: string; goal: string; state: TaskStanding; place: string }[];
+  goals?: readonly { id: string; text: string; done: boolean; project: string | null; plan: string | null; spot?: Focus }[];
+  spots?: readonly Focus[];
+  tasks?: readonly { id: string; goal: string; state: TaskStanding; place: Focus }[];
   notes?: readonly { path: string }[];
 }
 
@@ -84,21 +84,20 @@ export function mentionItems(sources: MentionSources): MentionItem[] {
       kind: "goal",
       key: `goal:${g.id}`,
       label: g.text,
-      detail: [g.done ? "已完成" : null, g.spot ?? g.project].filter(Boolean).join(" · ") || undefined,
-      terms: [g.id, ...(g.project ? [g.project] : []), ...(g.spot ? [g.spot] : [])],
+      detail: [g.done ? "已完成" : null, g.spot ? focusLabel(g.spot) : g.project].filter(Boolean).join(" · ") || undefined,
+      terms: [g.id, ...(g.project ? [g.project] : []), ...(g.spot ? [focusLabel(g.spot)] : [])],
       insert: `「${oneLine(g.text)}」(${g.id})`,
       ...(g.spot ? { spot: g.spot } : {}),
     });
   }
-  for (const s of sources.spots ?? []) {
-    const label = s.label.trim();
-    if (label) push({ kind: "folder", key: `folder:${label}`, label, insert: folderOf(label), spot: label });
-  }
-  for (const g of goals) {
-    if (g.spot && !seen.has(`folder:${g.spot}`)) push({ kind: "folder", key: `folder:${g.spot}`, label: g.spot, detail: oneLine(g.text), insert: folderOf(g.spot), spot: g.spot });
-  }
+  // Keep the selection independent of its possibly ambiguous display label.
+  const folderItem = (spot: Focus, detail?: string) => push({
+    kind: "folder", key: `folder:${placeKey(spot)}`, label: focusLabel(spot), detail, insert: spot.folder, spot,
+  });
+  for (const spot of sources.spots ?? []) folderItem(spot);
+  for (const goal of goals) if (goal.spot) folderItem(goal.spot, oneLine(goal.text));
   for (const t of sources.tasks ?? []) {
-    push({ kind: "task", key: `task:${t.id}`, label: t.goal || t.id, detail: [t.id, STATUS[t.state], t.place].filter(Boolean).join(" · "), terms: [t.id], insert: t.id });
+    push({ kind: "task", key: `task:${t.id}`, label: t.goal || t.id, detail: [t.id, STATUS[t.state], focusLabel(t.place)].filter(Boolean).join(" · "), terms: [t.id], insert: t.id });
   }
   for (const n of sources.notes ?? []) {
     push({ kind: "note", key: `note:${n.path}`, label: n.path, insert: n.path });
@@ -109,12 +108,6 @@ export function mentionItems(sources: MentionSources): MentionItem[] {
 function oneLine(text: string): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > 60 ? `${line.slice(0, 59)}…` : line;
-}
-
-/** The folder of a spot (`folder on device` names the device after it). */
-function folderOf(spot: string): string {
-  const i = spot.lastIndexOf(" on ");
-  return i > 0 && !spot.slice(i + 4).includes("/") ? spot.slice(0, i) : spot;
 }
 
 /** How well `query` matches `text`, lower is better: 0 the whole text or an id begins with it, 1 a

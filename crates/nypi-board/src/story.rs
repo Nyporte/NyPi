@@ -5,7 +5,6 @@
 //! is read from, whichever page asked.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use nypi_board_proto::{
     EvidenceAction, EvidenceEntry, EvidenceManifest, NoteWhat, PinnedNote, StoryStep, TaskDetail, TaskRef, Tone,
@@ -268,13 +267,7 @@ fn beside(
 ) {
     detail.goal_id = task.goal_id.clone();
     detail.activation = task.spawned_by_activation.clone();
-    let folder = |path: &str| {
-        Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
-    };
-    detail.place = match &task.remote {
-        Some(remote) => format!("{} on {}", folder(&remote.folder), remote.device),
-        None => task.cwd.display().to_string(),
-    };
+    detail.place = super::planes::task_place(task);
     inputs.read(paths.goals());
     let vault = Vault::open_existing(&paths.vault()).ok();
     // Read from disk through the vault's own checks, not through its index: a worker writes these

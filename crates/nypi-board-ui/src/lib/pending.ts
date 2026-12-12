@@ -7,14 +7,13 @@
 //
 // A message with files (decision D141) is known by them: each upload is kept under a path of its
 // own, so a turn naming one of its paths is its turn, whatever the words; its words, if any, still
-// claim their stretch there, so the same words sent again alone wait for their own. The hub keeps
-// no more than eight files a turn; a message whose files all fell past that is known by its words
-// (one of files alone is then never known, and its bubble stays until the view is opened again).
+// claim their stretch there. Each file-bearing message keeps all its paths in one turn.
 
 /** What is matched of a message sent: its words (trimmed as sent, empty with files alone), the files
  * it named, the newest user turn when it was sent, and when. */
 export interface Sent {
   text: string;
+  replyTo?: string;
   attachments?: readonly { path: string }[];
   lastUserTurnId: string | null;
   sentAt: string;
@@ -23,14 +22,12 @@ export interface Sent {
 /** What is matched of a turn. */
 export interface RecordedTurn {
   turnId: string;
+  input?: import("@/api/types").UserInput;
   at: string;
   origin: string;
   userText: string | null;
   userAttachments: readonly { path: string }[];
 }
-
-/** The most files the hub keeps in one turn (`attachments::MAX_PER_MESSAGE`). */
-const TURN_FILES = 8;
 
 /** How far into each turn's words messages have claimed, by turn id. Kept between reconciliations:
  * a message dropped once must not leave its stretch for the next one to claim. */
@@ -69,16 +66,15 @@ export function reconcile<P extends Sent>(pending: readonly P[], turns: readonly
 function claimIn(p: Sent, turns: readonly RecordedTurn[], said: readonly RecordedTurn[], claims: Claims): { turnId: string; end: number } | null {
   const paths = p.attachments?.map((a) => a.path) ?? [];
   for (const turn of after(p, turns, said)) {
+    if ((p.replyTo ?? null) !== (turn.input?.replyTo ?? null)) continue;
     const words = turn.userText ?? "";
     const from = claims.get(turn.turnId) ?? 0;
     if (paths.length) {
-      if (turn.userAttachments.some((a) => paths.includes(a.path))) {
+      if (paths.every((path) => turn.userAttachments.some((a) => a.path === path))) {
         const end = p.text ? stretchEnd(words, from, p.text) : null;
         return { turnId: turn.turnId, end: end ?? from };
       }
-      // Files are told by their paths: only a full turn may have dropped these, and then only the
-      // words can tell (files alone cannot: another message's files may fill the turn).
-      if (turn.userAttachments.length < TURN_FILES || !p.text) continue;
+      continue;
     }
     const end = stretchEnd(words, from, p.text);
     if (end !== null) return { turnId: turn.turnId, end };

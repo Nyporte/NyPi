@@ -457,10 +457,14 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
     let voice = voice.expect("the hub gives its board a voice");
     let gone = home.path().join("gone").display().to_string();
     assert!(
-        matches!(voice.say(&Place::Folder(gone), "lost", &[]), Said::Refused(why) if why.contains("is not a folder"))
+        matches!(voice.say(&Place::Folder(gone), "lost", &[], None), Said::Refused(why) if why.contains("is not a folder"))
     );
     voice.typing("note the dep");
-    assert_eq!(voice.say(&Place::Hub, "note the deploy", &[]), Said::Sent);
+    let folder = work.path().join("notes on lab");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let place = Place::of(None, folder.to_str());
+    assert_eq!(voice.say(&place, "note the deploy", &[], Some("c-question".into())), Said::Sent);
     // Nobody reads the conversation: chat's answer is posted for the user.
     let mut told = Vec::new();
     for _ in 0..100 {
@@ -472,9 +476,13 @@ async fn the_hosted_boards_voice_is_heard_its_place_checked_and_it_counts_as_nob
     }
     assert_eq!(told.len(), 1, "an answer nobody saw reaches the user");
     assert_eq!(told[0].text, "Noted the deploy.");
+    let turns = nypi_core::chat::turns(&paths);
+    let sent = turns.iter().find(|t| t.origin == "userSay").unwrap();
+    assert_eq!(sent.focus, Some(nypi_core::place::Focus::here(&folder)));
+    assert_eq!(sent.input.as_ref().unwrap().reply_to.as_deref(), Some("c-question"));
     shutdown.cancel();
     daemon.await.unwrap();
-    assert_eq!(voice.say(&Place::Hub, "after", &[]), Said::NoHub, "a stopped hub's voice says so");
+    assert_eq!(voice.say(&Place::Hub, "after", &[], None), Said::NoHub, "a stopped hub's voice says so");
 }
 
 #[tokio::test]

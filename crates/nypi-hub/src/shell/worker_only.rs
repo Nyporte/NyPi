@@ -212,7 +212,11 @@ impl Planes for WorkerOnly {
         text: String,
         attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
+        reply_to: Option<String>,
     ) {
+        if reply_to.is_some() {
+            return shell.records.error(&id, "prompt", "A decision reply needs the conversation");
+        }
         if self.runtime().is_none() {
             return shell.records.error(&id, "prompt", "Agent is already running");
         }

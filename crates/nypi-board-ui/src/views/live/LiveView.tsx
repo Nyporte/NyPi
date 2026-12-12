@@ -207,8 +207,7 @@ export function LiveView() {
   const moveImage = useCallback((index: number) => setShown((s) => (s ? { ...s, index } : s)), []);
 
   const turns = chat?.turns ?? EMPTY;
-  // Whether each thing Lucia was asked to tell is still open: answered by anything the user said
-  // after it (a turn, or a message on its way).
+  // Match each recorded or pending reply to the decision it addresses.
   const decided = useMemo(() => decisions(turns, pending), [turns, pending]);
   // What waits on the user (decision D146), placed. The inbox is the board's; the page only knows
   // sooner what is settled already (dismissed here, or a decision answered since), and says so to
@@ -268,8 +267,8 @@ export function LiveView() {
   const byTurn = traceIndex.byTurn;
   // A choice picked goes out through the composer; one at a time, so a double click sends once.
   const [sendingChoice, setSendingChoice] = useState<string | null>(null);
-  const [pickChoice] = useState(() => choiceSender((reply) => composer.current?.say(reply) ?? Promise.resolve(false), setSendingChoice));
-  const editChoice = useCallback((reply: string) => composer.current?.fill(reply, { keep: true }), []);
+  const [pickChoice] = useState(() => choiceSender((reply, turnId) => composer.current?.say(reply, turnId) ?? Promise.resolve(false), setSendingChoice));
+  const editChoice = useCallback((reply: string, turnId: string) => composer.current?.fill(reply, { keep: true, replyTo: turnId }), []);
   const decide = useMemo<Decide>(() => ({ pick: pickChoice, edit: editChoice, sending: sendingChoice }), [pickChoice, editChoice, sendingChoice]);
   const fillComposer = useCallback((text: string) => composer.current?.fill(text), []);
 

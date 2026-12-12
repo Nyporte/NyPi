@@ -9,6 +9,7 @@ use nypi_board_proto::{
     ActivityKind, ActivityRow, ActivityWhat, DeviceCard, InboxItem, TaskNode, TaskRef, TaskStanding, VaultNote,
     read_tag,
 };
+#[cfg(test)]
 use nypi_core::chat::TurnRecord;
 use nypi_core::ledger::{Standing, TaskId, TaskRecord, TaskState};
 use nypi_core::read_model::audit::AlertNote;
@@ -34,7 +35,7 @@ pub struct Waiting<'a> {
     pub approvals: &'a [Approval],
     pub alerts: &'a [AlertNote],
     /// Chat's turns, oldest first (`chat/turns.jsonl`).
-    pub turns: &'a [TurnRecord],
+    pub decisions: &'a [InboxItem],
 }
 
 /// What waits on the user (decision D146): approvals first; then what Lucia asked in the
@@ -54,7 +55,7 @@ pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>) -> Vec<Inbox
             since: a.since.clone(),
         })
         .collect();
-    items.extend(open_decisions(waiting.turns).into_iter().filter(|item| !acknowledged.contains(&item.key())));
+    items.extend(waiting.decisions.iter().filter(|item| !acknowledged.contains(&item.key())).cloned());
     // The same alert raised again shows once, at its newest.
     let mut seen = HashSet::new();
     for alert in waiting.alerts.iter().rev() {
@@ -74,24 +75,11 @@ pub fn inbox(waiting: &Waiting<'_>, acknowledged: &HashSet<String>) -> Vec<Inbox
     items
 }
 
-/// Whether a turn is the user saying something: words or files of theirs. The page's rule too
-/// (`lib/decisions.ts`), so a decision settles in the inbox and in its bubble by the same turn.
-fn user_said(turn: &TurnRecord) -> bool {
-    turn.origin == "userSay"
-        && (turn.user_text.as_deref().is_some_and(|text| !text.trim().is_empty()) || !turn.user_attachments.is_empty())
-}
-
-/// What Lucia asked the user in the conversation that is still unanswered (decision D146),
-/// oldest first: each turn in which the Principal had chat ask for a decision (answers to pick
-/// from, or a question in words) and that the user was shown, with nothing said by the user
-/// after it. Whatever they say next answers every one before it, in a choice's words or their
-/// own: the conversation moved on, and what is still open then is the Principal's to ask again.
-pub fn open_decisions(turns: &[TurnRecord]) -> Vec<InboxItem> {
-    let mut open: Vec<InboxItem> = turns
-        .iter()
-        .rev()
-        .take_while(|turn| !user_said(turn))
-        .filter(|turn| turn.origin == "principalStimulus" && !turn.skipped && !turn.reply_text.trim().is_empty())
+/// The chat log owns the decision fold. The board projects the outstanding turns to
+/// the same inbox consumed by the page and the menu bar.
+pub fn open_decisions(log: &nypi_core::chat::ChatLog) -> Vec<InboxItem> {
+    log.visible(0, |_| true)
+        .into_iter()
         .filter_map(|turn| {
             let stimulus = turn.stimulus.as_ref()?;
             let question = stimulus.ask_user.as_deref().map(str::trim).filter(|asked| !asked.is_empty());
@@ -103,9 +91,7 @@ pub fn open_decisions(turns: &[TurnRecord]) -> Vec<InboxItem> {
                 since: turn.at.clone(),
             })
         })
-        .collect();
-    open.reverse();
-    open
+        .collect()
 }
 
 /// An alert record's level, message, and time, whichever way it was recorded.
@@ -142,18 +128,12 @@ pub fn graph(
         Standing::Recorded(state) if state.is_terminal() => recent(task),
         _ => true,
     };
-    let folder = |path: &std::path::Path| {
-        path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
-    };
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
         goal: task.title(),
         state: standing(task.standing(&alive)),
         depth,
-        place: match &task.remote {
-            Some(remote) => format!("{} on {}", folder(std::path::Path::new(&remote.folder)), remote.device),
-            None => folder(&task.cwd),
-        },
+        place: super::planes::task_place(task),
         // Only a waiting task names any: a later state clears them (`ledger::apply`).
         waits: task.wake.clone(),
         workspace: task.workspace.clone(),
@@ -423,6 +403,15 @@ mod tests {
     use super::super::fixture::task;
     use super::*;
 
+    /// Exercise the same append fold used by the service when the turn log grows.
+    fn decisions_of(turns: &[TurnRecord]) -> Vec<InboxItem> {
+        let mut log = nypi_core::chat::ChatLog::default();
+        for turn in turns {
+            log.push(turn.clone());
+        }
+        open_decisions(&log)
+    }
+
     /// A task is named by what it asks, not by a coding agent's standing first sentence.
     #[test]
     fn a_task_title_skips_the_agents_preamble_and_the_topic_label() {
@@ -468,7 +457,7 @@ mod tests {
     #[test]
     fn the_inbox_holds_what_waits_and_forgets_what_was_acknowledged() {
         let day = [alert_note(1, "disk"), alert_note(2, "disk"), alert_note(3, "network")];
-        let waiting = Waiting { approvals: &[], alerts: &day, turns: &[] };
+        let waiting = Waiting { approvals: &[], alerts: &day, decisions: &[] };
         let keys: Vec<String> = inbox(&waiting, &HashSet::new()).iter().map(|i| i.key()).collect();
         assert_eq!(keys, ["alert:s1:3", "alert:s1:2"]);
         let acknowledged = HashSet::from(["alert:s1:2".to_string()]);
@@ -496,7 +485,7 @@ mod tests {
             user_turn("c-1", "2026-12-10T08:00:00Z", "Fix the importer"),
             stimulus_turn("c-2", "2026-12-10T09:30:00Z", merge_or_keep()),
         ];
-        let waiting = Waiting { approvals: &approvals, alerts: &day, turns: &turns };
+        let waiting = Waiting { approvals: &approvals, alerts: &day, decisions: &decisions_of(&turns) };
         let items = inbox(&waiting, &HashSet::new());
         let keys: Vec<String> = items.iter().map(|i| i.key()).collect();
         assert_eq!(keys, ["approval:ap-1", "decision:c-2", "alert:s1:1"]);
@@ -549,13 +538,12 @@ mod tests {
         );
     }
 
-    /// Decision D146: a decision waits from the turn that asked it until the user says anything
-    /// after it (the page's rule, `lib/decisions.ts`) or dismisses it, and only a turn that asks
-    /// (choices, or a question) and that the user was shown is one.
+    /// Historical user turns have no target metadata. Preserve D146 when reading those
+    /// records, including files-only messages and explicit per-turn acknowledgements.
     #[test]
-    fn a_decision_waits_until_the_user_says_anything_after_it_or_dismisses_it() {
+    fn legacy_user_turns_retain_their_original_decision_semantics() {
         let asked = |id: &str, at: &str| stimulus_turn(id, at, merge_or_keep());
-        let keys = |turns: &[TurnRecord]| -> Vec<String> { open_decisions(turns).iter().map(|i| i.key()).collect() };
+        let keys = |turns: &[TurnRecord]| -> Vec<String> { decisions_of(turns).iter().map(|i| i.key()).collect() };
         let first = [user_turn("c-1", "2026-12-10T08:00:00Z", "Fix it"), asked("c-2", "2026-12-10T09:00:00Z")];
         assert_eq!(keys(&first), ["decision:c-2"]);
 
@@ -574,7 +562,7 @@ mod tests {
         let mut turns: Vec<TurnRecord> = first.to_vec();
         turns.extend([update, words_only]);
         assert_eq!(keys(&turns), ["decision:c-2", "decision:c-4"]);
-        let Some(InboxItem::Decision { question, choices, headline, .. }) = open_decisions(&turns).pop() else {
+        let Some(InboxItem::Decision { question, choices, headline, .. }) = decisions_of(&turns).pop() else {
             panic!("the question in words is a decision")
         };
         assert_eq!((question.as_deref(), choices.len()), (Some("What should it be called?"), 0));
@@ -582,7 +570,7 @@ mod tests {
 
         // Dismissed: out of the inbox, and the other one stays.
         let waiting = |turns: &'_ [TurnRecord]| -> Vec<String> {
-            let waiting = Waiting { approvals: &[], alerts: &[], turns };
+            let waiting = Waiting { approvals: &[], alerts: &[], decisions: &decisions_of(turns) };
             let acknowledged = HashSet::from(["decision:c-2".to_string()]);
             inbox(&waiting, &acknowledged).iter().map(|i| i.key()).collect()
         };
@@ -652,7 +640,10 @@ mod tests {
         assert_eq!(tree[1].waits, ["s-1", "s-2"], "the schedules it waits on, by id");
         assert!(tree[0].waits.is_empty() && tree[2].waits.is_empty(), "only a waiting task names any");
         assert_eq!(tree[1].workspace.as_deref(), Some("10-workspaces/261119-deploy"));
-        assert_eq!((tree[2].place.as_str(), tree[2].process.as_deref()), ("app on mini", Some("p2")));
+        assert_eq!(
+            ((&tree[2].place.folder[..], tree[2].place.device.as_deref()), tree[2].process.as_deref()),
+            (("/srv/app", Some("mini")), Some("p2"))
+        );
 
         let report = nypi_node::proto::Report {
             relay: false,

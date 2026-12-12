@@ -296,11 +296,12 @@ impl Planes for ThreePlanes {
         text: String,
         attachments: Vec<UserAttachment>,
         focus: Option<Focus>,
+        reply_to: Option<String>,
     ) {
         // Said once, by the shell's side: the modules' own transcripts also hold notes that are
         // not the user's words.
         shell.records.emit(FromHub::UserSaid { text: super::said_text(&text, &attachments) });
-        let trace = self.chat.say_from_with(text, focus, attachments);
+        let trace = self.chat.say_to(text, focus, attachments, reply_to);
         shell.records.started(&id, "prompt", Some(trace));
     }
 

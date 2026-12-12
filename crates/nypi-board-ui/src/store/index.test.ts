@@ -4,7 +4,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, Step, TaskDetail, ToolLive } from "@/api/types";
 import { recoverFlight } from "@/api/live";
-import { CHAT_TURNS, upsertTurns, useBoard } from "./index";
+import { upsertTurns, useBoard } from "./index";
 import { initialDrawer } from "./drawer";
 import { FlightTimes } from "./flightTimes";
 
@@ -124,13 +124,15 @@ describe("the conversation's turns, one by one (decision D127)", () => {
     expect(turns[0]).toBe(held[0]);
   });
 
-  it("never grows past the length a whole conversation has", () => {
-    const many = Array.from({ length: CHAT_TURNS }, (_, i) => turn(`t-${i}`, new Date(Date.UTC(2026, 10, 30, 0, 0, i)).toISOString()));
-    const next = upsertTurns(many, [turn("t-new", "2026-12-01T00:00:00Z")]);
-    expect(next).toHaveLength(CHAT_TURNS);
-    expect(next[0].turnId).toBe("t-1");
-    expect(next[CHAT_TURNS - 1].turnId).toBe("t-new");
-    expect(upsertTurns(many, [])).toBe(many);
+  it("keeps an older decision until the stream removes its own turn", () => {
+    const asked = turn("question", "2026-11-30T09:00:00Z");
+    const old = turn("old", "2026-11-30T10:00:00Z");
+    const fresh = turn("new", "2026-12-01T00:00:00Z");
+    const next = upsertTurns([asked, old], [fresh], ["old"]);
+    expect(next).toEqual([asked, fresh]);
+    expect(next[0]).toBe(asked);
+    expect(upsertTurns(next, [], ["question"])).toEqual([fresh]);
+    expect(upsertTurns(next, [])).toBe(next);
   });
 });
 

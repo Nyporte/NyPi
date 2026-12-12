@@ -146,11 +146,11 @@ describe("reconcile with files", () => {
     expect(ids(reconcile(one.pending, [...first, withFiles("u2", "", ["attachments/shot-2.png"])], one.claims).pending)).toEqual([]);
   });
 
-  it("knows words and files whose files the hub left out of a full turn by their words", () => {
+  it("keeps the ninth file pending even if its words match the full turn", () => {
     const eight = Array.from({ length: 8 }, (_, i) => `attachments/p${i}.png`);
     const pending = [sentFiles(1, "", eight), sentFiles(2, "还有这个", ["attachments/p8.png"])];
     const turns = [hello, withFiles("u1", "还有这个", eight)];
-    expect(ids(reconcile(pending, turns, NONE).pending)).toEqual([]);
+    expect(ids(reconcile(pending, turns, NONE).pending)).toEqual([2]);
   });
 
   it("never takes a full turn of another message's files for a message of files alone", () => {

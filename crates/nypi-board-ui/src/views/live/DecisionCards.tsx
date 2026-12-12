@@ -1,7 +1,7 @@
 // The choices the Principal offers beneath one of Lucia's replies (decision D144). While the
 // decision is open they are cards: one click sends a choice's words as the user's message (the one
 // recommended carries a mark), and the pencil beside each puts its words in the composer to be
-// changed first. Once the user has said anything since, they settle into one quiet line, the choice
+// changed first. Once the user has answered or dismissed that turn, they settle into one quiet line, the choice
 // picked marked, each still able to fill the composer, so scrolling back past old decisions shows no
 // call to act.
 import clsx from "clsx";
@@ -23,7 +23,7 @@ export function DecisionCards({ turnId, choices, decision }: { turnId: string; c
             <button
               key={i}
               type="button"
-              onClick={() => edit(choice.reply)}
+              onClick={() => edit(choice.reply, turnId)}
               title={`放入输入框：${choice.reply}`}
               className={clsx(
                 "inline-flex h-6 max-w-full items-center gap-1 rounded-full px-2 transition-colors hover:bg-ink/[0.05] hover:text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30",
@@ -57,7 +57,7 @@ export function DecisionCards({ turnId, choices, decision }: { turnId: string; c
               type="button"
               disabled={busy}
               aria-busy={mine || undefined}
-              onClick={() => pick(key, choice.reply)}
+              onClick={() => pick(key, choice.reply, turnId)}
               title={`发送：${choice.reply}`}
               className="flex min-w-0 flex-1 items-start gap-2.5 rounded-l-lg px-3.5 py-2.5 text-left transition-colors hover:bg-ink/[0.025] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/35 disabled:cursor-default disabled:hover:bg-transparent"
             >
@@ -81,7 +81,7 @@ export function DecisionCards({ turnId, choices, decision }: { turnId: string; c
             </button>
             <button
               type="button"
-              onClick={() => edit(choice.reply)}
+              onClick={() => edit(choice.reply, turnId)}
               aria-label={`修改后发送：${choice.label}`}
               title="修改后发送"
               className="grid w-9 shrink-0 place-items-center rounded-r-lg border-l text-ink-3 transition-colors hover:bg-ink/[0.04] hover:text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/35"

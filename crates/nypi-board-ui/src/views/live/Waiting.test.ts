@@ -102,7 +102,7 @@ describe("a decision Lucia asked for", () => {
   });
   const item: Of<"decision"> = { kind: "decision", key: "decision:c-9", turnId: "c-9", headline: "The importer fix is ready", question: "Merge it now?", choices: ["Merge", "Not now"], since: asked.at };
   /** The bubble as the Live view draws it from the inbox, the turns, and what was sent or dismissed. */
-  const bubble = (held: InboxItem[], turns: ChatTurn[], sent: { text: string; sentAt: string }[] = [], dismissed: ReadonlySet<string> = NONE) => {
+  const bubble = (held: InboxItem[], turns: ChatTurn[], sent: { replyTo?: string; text: string; sentAt: string }[] = [], dismissed: ReadonlySet<string> = NONE) => {
     const decided = decisions(turns, sent);
     const waiting = waitingDecisions(held, settledNeeds(held, decided, dismissed));
     return draw(createElement(Turn, { turn: asked, decision: decided.get(asked.turnId), waiting: waiting.get(asked.turnId) }));
@@ -121,24 +121,24 @@ describe("a decision Lucia asked for", () => {
   });
 
   it("loses the mark and the Dismiss the moment a choice is on its way, and its cards settle", () => {
-    const html = bubble([item], [asked], [{ text: "Merge nypi/fix-importer into main.", sentAt: "2026-12-10T10:00:30Z" }]);
+    const html = bubble([item], [asked], [{ replyTo: "c-9", text: "Merge nypi/fix-importer into main.", sentAt: "2026-12-10T10:00:30Z" }]);
     expect(html).not.toContain("待你处理");
     expect(html).not.toContain(">忽略<");
     expect(html).toContain('aria-label="已回答的选项"');
   });
 
-  it("loses them once the user said anything after it, whatever the inbox still holds", () => {
+  it("recognizes the implicit answer in a legacy user turn", () => {
     const reply = turn({ turnId: "c-10", at: "2026-12-10T10:02:00Z", origin: "userSay", userText: "Let me think.", replyText: "Sure." });
     const html = bubble([item], [asked, reply]);
     expect(html).not.toContain("待你处理");
     expect(html).toContain('aria-label="已回答的选项"');
   });
 
-  it("loses them when dismissed, its choices still there to pick", () => {
+  it("loses them when dismissed, its choices retained in history", () => {
     const html = bubble([item], [asked], [], new Set([item.key]));
     expect(html).not.toContain("待你处理");
     expect(html).not.toContain(">忽略<");
-    expect(html).toContain('role="group" aria-label="请选择"');
+    expect(html).toContain('aria-label="已回答的选项"');
   });
 
   it("wears no mark when the inbox does not hold it (acknowledged, or answered before)", () => {

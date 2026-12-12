@@ -1,5 +1,6 @@
 // The Active Pool: the Principal and a large card per running Worker, in the same shape, then what
 // waits and what settled lately.
+import { focusLabel } from "@/lib/places";
 import clsx from "clsx";
 import { Layers } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -19,7 +20,7 @@ function TaskLine({ t }: { t: TaskNode }) {
         <span className="block truncate text-sm font-medium text-ink">{t.goal}</span>
         {t.waits?.length ? <span className="block truncate text-xs text-ink-3">{waitsOn(t.waits)}</span> : null}
       </span>
-      <span className="hidden max-w-[30%] truncate text-xs text-ink-3 sm:block">{t.place}</span>
+      <span className="hidden max-w-[30%] truncate text-xs text-ink-3 sm:block">{focusLabel(t.place)}</span>
       <span className="hidden font-mono text-2xs text-ink-3 md:block">{t.id}</span>
     </Link>
   );

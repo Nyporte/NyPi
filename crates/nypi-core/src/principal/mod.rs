@@ -105,6 +105,9 @@ pub enum Trigger {
         /// What chat looked up in that turn, in brief.
         gathered: String,
         focus: Option<Focus>,
+        /// The decision this request answers, when explicitly targeted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         /// The user's turn that began the trace (decision D121); None in activations logged
         /// before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +258,7 @@ impl Trigger {
             conversation,
             gathered,
             focus,
+            reply_to: None,
             trace_id: None,
             attachments: Vec::new(),
         }
@@ -270,6 +274,23 @@ impl Trigger {
             *attachments = given;
         }
         self
+    }
+
+    /// Preserve the addressed decision across journal recovery and both Principal runners.
+    pub(crate) fn with_reply_to(mut self, target: Option<String>) -> Self {
+        if let Self::UserSignal { reply_to, .. } = &mut self {
+            *reply_to = target;
+        }
+        self
+    }
+
+    /// A joined signal uses the running activation's task defaults. Keep requests with
+    /// distinct destinations or a new bundle of files in their own activation.
+    fn can_join(&self, active: &Self) -> bool {
+        matches!((self, active),
+            (Self::UserSignal { focus, reply_to, attachments, .. },
+             Self::UserSignal { focus: here, reply_to: decision, .. })
+                if focus == here && reply_to == decision && attachments.is_empty())
     }
 
     /// What the user attached to the message that woke it.
@@ -397,7 +418,7 @@ impl Trigger {
         matches!(self, Trigger::UserSignal { urgency, .. } if urgency == "interrupt")
     }
 
-    fn focus(&self) -> Option<Focus> {
+    pub fn focus(&self) -> Option<Focus> {
         match self {
             Trigger::UserSignal { focus, .. } | Trigger::SchedulePrompt { focus, .. } => focus.clone(),
             _ => None,

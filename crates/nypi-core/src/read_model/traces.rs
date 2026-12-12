@@ -137,7 +137,7 @@ impl Links {
     /// The links of `paths`' logs as they stand, each log recorded in `inputs` before it is read.
     fn read(paths: &Paths, inputs: &mut Inputs) -> std::io::Result<Links> {
         inputs.read(paths.chat_turns());
-        let turns = crate::jsonl::records::<TurnRecord>(&paths.chat_turns())?;
+        let turns = crate::chat::turn_log(paths).read(crate::chat::ChatLog::snapshot)?;
         let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
         let mut signalled = HashMap::new();
         for (index, turn) in turns.iter().enumerate() {

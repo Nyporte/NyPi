@@ -11,11 +11,6 @@ import { drawerReduce, initialDrawer, type DrawerEvent, type DrawerState } from 
 
 export type Conn = "connecting" | "live" | "down";
 
-/** The conversation's length as the stream sends it (`CHAT_TURNS` on the board): one length
- * everywhere, so a read and the stream never swap 120 turns for 200 and back, and the turns that
- * come one by one (`chatTurns`) never grow it past what a whole `chat` would hold. */
-export const CHAT_TURNS = 200;
-
 export type InspectorTarget =
   | { kind: "span"; traceId: string; span: TraceSpan }
   | { kind: "turn"; turn: ChatTurn }
@@ -77,7 +72,7 @@ interface BoardState {
   /** The whole conversation (a `chat` event or read): it replaces the list. */
   setChat(chat: ChatView): void;
   /** Turns added or changed since (`chatTurns`, decision D127), each whole, put in by `turnId`. */
-  takeChatTurns(turns: ChatTurn[]): void;
+  takeChatTurns(turns: ChatTurn[], removed?: readonly string[]): void;
   takePlane(live: PlaneLive): void;
   takeDelta(plane: Plane, id: string, seq: number, thinking: boolean, text: string): void;
   takeTool(plane: Plane, id: string, seq: number, tool: ToolLive): void;
@@ -124,21 +119,15 @@ function byTime(a: ChatTurn, b: ChatTurn): number {
   return a.at < b.at ? -1 : a.at > b.at ? 1 : 0;
 }
 
-/** The newest `CHAT_TURNS`, oldest first, by time: a record written out of order still reads in
- * order. (The sort is stable, so turns of the same second keep the order they came in.) */
-function inOrder(turns: ChatTurn[], sorted: boolean): ChatTurn[] {
-  const list = sorted ? turns : turns.sort(byTime);
-  return list.length > CHAT_TURNS ? list.slice(list.length - CHAT_TURNS) : list;
-}
-
 /** The turns `held`, with each of `incoming` put in by its `turnId`: a changed one replaces its
  * old self where it stood, a new one is added. Turns not named keep their objects, so what draws
  * them (memoized by object) is not drawn again when one turn arrives. */
-export function upsertTurns(held: ChatTurn[], incoming: ChatTurn[]): ChatTurn[] {
-  if (!incoming.length) return held;
+export function upsertTurns(held: ChatTurn[], incoming: ChatTurn[], removed: readonly string[] = []): ChatTurn[] {
+  if (!incoming.length && !removed.length) return held;
+  const gone = new Set(removed);
+  const next = held.filter((turn) => !gone.has(turn.turnId));
   const index = new Map<string, number>();
-  held.forEach((turn, i) => index.set(turn.turnId, i));
-  const next = held.slice();
+  next.forEach((turn, i) => index.set(turn.turnId, i));
   let sorted = true;
   for (const turn of incoming) {
     const at = index.get(turn.turnId);
@@ -151,7 +140,7 @@ export function upsertTurns(held: ChatTurn[], incoming: ChatTurn[]): ChatTurn[] 
       next[at] = turn;
     }
   }
-  return inOrder(next, sorted);
+  return sorted ? next : next.sort(byTime);
 }
 
 /** A whole conversation whose unchanged turns are the very objects held before. It comes whole
@@ -282,16 +271,16 @@ export const useBoard = create<BoardState>((set, get) => ({
   },
   setChat(chat) {
     const s = get();
-    const turns = shareTurns(s.chat?.turns, inOrder([...chat.turns], false));
+    const turns = shareTurns(s.chat?.turns, [...chat.turns].sort(byTime));
     const live = chat.live !== undefined ? fromNow(s.flightTimes, "chatLive", s.chatLive, chat.live) : s.chatLive;
     set((state) => ({ chat: { ...chat, turns }, ...settleChat(state, turns, live) }));
   },
-  takeChatTurns(incoming) {
+  takeChatTurns(incoming, removed = []) {
     const s = get();
     // Every stream sends the whole conversation first; turns before it have no list to go into,
     // and the whole one that follows holds them.
-    if (!s.chat || !incoming.length) return;
-    const turns = upsertTurns(s.chat.turns, incoming);
+    if (!s.chat || (!incoming.length && !removed.length)) return;
+    const turns = upsertTurns(s.chat.turns, incoming, removed);
     set((state) => ({ chat: { ...s.chat!, turns }, ...settleChat(state, turns, state.chatLive) }));
   },
   takePlane(live) {

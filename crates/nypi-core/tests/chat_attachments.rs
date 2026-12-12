@@ -213,3 +213,28 @@ async fn attachments_alone_are_a_message() {
     until("the turn was logged", || !turns(home.path()).is_empty()).await;
     assert_eq!(turns(home.path())[0]["userAttachments"][0]["name"], "shot.png");
 }
+
+/// Two valid messages cannot spend each other's attachment allowance, including files-only
+/// messages. Both traces settle and the turn log keeps the ninth file in its own turn.
+#[tokio::test]
+async fn eight_files_then_one_keep_their_turns_and_traces() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let files: Vec<_> = (0..9).map(|n| stored(home.path(), &format!("note-{n}.txt"), b"a note")).collect();
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("Noted.")));
+    let options =
+        ChatOptions { stream_fn: Some(model.stream_fn()), principal_stream_fn: Some(model.stream_fn()), reads: None };
+    let (chat, mut events) = chat::start(runtime(home.path(), work.path(), &model), options);
+    let first = chat.say_from_with("", None, files[..8].to_vec());
+    let second = chat.say_from_with("", None, files[8..].to_vec());
+    assert_ne!(first, second);
+    replied(&mut events).await;
+    replied(&mut events).await;
+    until("both turns recorded", || turns(home.path()).len() == 2).await;
+    let recorded = turns(home.path());
+    for (turn, id, expected) in [(&recorded[0], first, &files[..8]), (&recorded[1], second, &files[8..])] {
+        assert_eq!(turn["turnId"], id);
+        assert_eq!(turn["userAttachments"], serde_json::to_value(expected).unwrap());
+        assert_eq!(turn["input"], serde_json::json!({ "replyTo": null }));
+    }
+    until("attachment-only turns settle their queued messages", || !chat.is_busy()).await;
+}

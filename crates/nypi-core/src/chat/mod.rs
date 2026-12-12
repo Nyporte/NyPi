@@ -57,7 +57,7 @@ mod state;
 mod stimuli;
 mod turn;
 
-pub use log::{SignalFired, ToolStep, TurnRecord, read_turns, turns};
+pub use log::{ChatLog, SignalFired, ToolStep, TurnRecord, UserInput, read_turns, turn_log, turns};
 pub(crate) use render::self_section;
 
 use history::load_history;
@@ -187,11 +187,22 @@ impl ChatHandle {
         focus: Option<crate::place::Focus>,
         attachments: Vec<crate::attachments::UserAttachment>,
     ) -> String {
+        self.say_to(text, focus, attachments, None)
+    }
+
+    /// A user message addressed to a particular decision, or to the conversation.
+    pub fn say_to(
+        &self,
+        text: impl Into<String>,
+        focus: Option<crate::place::Focus>,
+        attachments: Vec<crate::attachments::UserAttachment>,
+        reply_to: Option<String>,
+    ) -> String {
         let attaching = self.attaching.clone();
         let message = move |text: &str, attachments: &[crate::attachments::UserAttachment], focus: Option<&_>| {
             attaching.message(text, attachments, focus)
         };
-        self.live.say(&text.into(), attachments, focus, message, |said| {
+        self.live.say(&text.into(), attachments, focus, reply_to, message, |said| {
             let _ = self.inputs.send(ChatInput::Say(said));
         })
     }
@@ -619,33 +630,26 @@ fn start_planes(
             if let Some(at) = says {
                 let input = pending.remove(at).expect("found");
                 match input {
-                    ChatInput::Say(Said { text, mut focus, aborts, trace, mut attachments, .. }) => {
-                        // Everything said before chat took this up is one turn, its trace's
-                        // (decision D136), unless the user aborted, or something joined the
-                        // history, between them (`Live::say`). It is all queued by now; a
-                        // stimulus that arrived between two of them waits behind.
-                        module.live.take_up(&trace);
+                    ChatInput::Say(mut said) => {
+                        // Live assigns traces under its lock. Each trace has one destination and
+                        // fits one turn, including every attachment supplied by the user.
+                        module.live.take_up(&said.trace);
                         while let Ok(input) = inbox.try_recv() {
                             pending.push_back(input);
                         }
-                        let mut texts = vec![text];
-                        while let Some(more) = pending
+                        let mut texts = vec![said.text];
+                        while let Some(at) = pending
                             .iter()
-                            .position(|input| matches!(input, ChatInput::Say(more) if more.trace == trace))
+                            .position(|input| matches!(input, ChatInput::Say(more) if more.trace == said.trace))
                         {
-                            let Some(ChatInput::Say(more)) = pending.remove(more) else { break };
+                            let Some(ChatInput::Say(more)) = pending.remove(at) else { unreachable!() };
                             texts.push(more.text);
-                            attachments.extend(more.attachments);
-                            focus = more.focus.or(focus);
+                            said.attachments.extend(more.attachments);
                         }
-                        // Messages said together are one turn, with what each attached, once each
-                        // and no more than one message may carry (decision D141).
-                        let mut seen = std::collections::HashSet::new();
-                        attachments.retain(|attachment| seen.insert(attachment.path.clone()));
-                        attachments.truncate(crate::attachments::MAX_PER_MESSAGE);
+                        let count = texts.len();
                         texts.retain(|text| !text.trim().is_empty());
-                        module.live.set_focus(focus);
-                        let left = module.turn(&mut agent, &texts.join("\n\n"), attachments, aborts, &trace).await;
+                        said.text = texts.join("\n\n");
+                        let left = module.turn(&mut agent, said).await;
                         // What joined the answer too late for it is the next turn, from where
                         // it was said.
                         for said in left.into_iter().rev() {
@@ -678,7 +682,7 @@ fn start_planes(
                                 .await;
                             }
                         }
-                        module.live.answered(texts.len());
+                        module.live.answered(count);
                     }
                     ChatInput::Reset(session) => {
                         // The history and the session it is of change together, so nothing said

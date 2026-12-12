@@ -1268,7 +1268,7 @@ impl Runner {
             *suspended_by = Some(wake.id.clone());
             self.queued_front(wake);
             handle.abort();
-        } else if from_user && activation.priority == Priority::P0 && suspended_by.is_none() {
+        } else if suspended_by.is_none() && wake.trigger.can_join(&activation.trigger) {
             // More from the user while theirs runs: it joins.
             self.join(activation, wake, handle);
         } else {
@@ -1390,20 +1390,7 @@ impl Runner {
             }
             other => other.message(&prompts, self.parts.max_rounds, &[]),
         };
-        let mut message = Message::user_text(text);
-        let attachments = wake.trigger.attachments();
-        if !attachments.is_empty() {
-            self.attach(&mut message, attachments, &prompts);
-            // A task the activation starts from here on takes them too.
-            if let Some(current) = self.current.lock().unwrap().as_mut() {
-                for attachment in attachments {
-                    if !current.attachments.iter().any(|kept| kept.path == attachment.path) {
-                        current.attachments.push(attachment.clone());
-                    }
-                }
-            }
-        }
-        handle.steer(message);
+        handle.steer(Message::user_text(text));
         // Whoever waits for what comes of it follows the activation that takes it up from here
         // (decision D136): nothing more carries its own trace.
         (self.parts.finished)(Decision {
