@@ -290,3 +290,79 @@ async fn an_open_dropped_while_the_harness_starts_is_let_go() {
     assert!(!nodes.acp.lock().unwrap().contains_key("a-3"), "the session is let go with its open");
     device.shutdown_background();
 }
+
+/// The remote program accepts one prompt, asks permission while its link is away, and finishes
+/// on the original session. The mock host can only start once.
+#[tokio::test]
+async fn a_dispatched_prompt_survives_disconnect_without_a_second_dispatch() {
+    struct Once(std::sync::Mutex<Option<nypi_node::HarnessProcess>>);
+    #[async_trait]
+    impl nypi_node::HarnessHost for Once {
+        fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
+            EchoHost.declarations()
+        }
+        async fn spawn(&self, _: &str, _: &str, _: Option<&str>) -> Result<nypi_node::HarnessProcess, String> {
+            self.0.lock().unwrap().take().ok_or_else(|| "second process".into())
+        }
+    }
+    let (device_pipe, program) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(device_pipe);
+    let host = Once(std::sync::Mutex::new(Some(nypi_node::HarnessProcess {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        stderr: None,
+        killer: None,
+    })));
+    let home = tempfile::tempdir().unwrap();
+    let nodes = Nodes::open_with(&Paths { home: home.path().into() }, Duration::from_secs(5));
+    let node = Arc::new(Node::this_computer().named("vps").with_harnesses(Arc::new(host)));
+    let connect = || {
+        let (hub, device) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(device);
+        tokio::spawn(nypi_node::link::serve(node.clone(), read, write));
+        let (read, write) = tokio::io::split(hub);
+        let nodes = nodes.clone();
+        tokio::spawn(async move { nodes.link_as(read, write, Some("vps")).await })
+    };
+    let first = connect();
+    until("first link", || nodes.get("vps").is_some()).await;
+    let mut session = nodes
+        .open_acp_on(
+            "vps",
+            nypi_node::AcpOpenRequest {
+                session_id: "s".into(),
+                agent: "agy".into(),
+                cwd: "/tmp".into(),
+                task: None,
+                fabric_server_name: None,
+                fabric_transport: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (read, mut write) = tokio::io::split(program);
+    let mut read = BufReader::new(read);
+    let prompt = r#"{"id":1,"method":"session/prompt"}"#;
+    session.tx_lines.send(prompt.into()).unwrap();
+    assert_eq!(nypi_node::lines::read_line(&mut read, 65536).await.unwrap().as_deref(), Some(prompt));
+    first.abort();
+    let _ = first.await;
+    until("disconnected", || nodes.get("vps").is_none()).await;
+    let question = r#"{"id":2,"method":"session/request_permission"}"#;
+    write.write_all(format!("{question}\n").as_bytes()).await.unwrap();
+    let second = connect();
+    let line = tokio::time::timeout(Duration::from_secs(3), session.rx_lines.recv()).await.unwrap();
+    assert_eq!(line, Some(nypi_node::AcpIncoming::Line(question.into())));
+    let denial = r#"{"id":2,"result":{"outcome":"cancelled"}}"#;
+    session.tx_lines.send(denial.into()).unwrap();
+    assert_eq!(nypi_node::lines::read_line(&mut read, 65536).await.unwrap().as_deref(), Some(denial));
+    second.abort();
+    let _ = second.await;
+    until("disconnected again", || nodes.get("vps").is_none()).await;
+    let reply = r#"{"id":1,"result":{"stopReason":"end_turn"}}"#;
+    write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+    let third = connect();
+    let line = tokio::time::timeout(Duration::from_secs(3), session.rx_lines.recv()).await.unwrap();
+    assert_eq!(line, Some(nypi_node::AcpIncoming::Line(reply.into())));
+    third.abort();
+}

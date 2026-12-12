@@ -337,7 +337,7 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   relay, the board, channels, updates, the entry, the task runner and coding agents, the planes) comes from the user's
   own settings only; what a folder tried to set is named in one warning when the runtime starts
   (`Settings::ignored_project`). `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the
-  reviewer's limits, `tasks.agy`, `tasks.acpAgents`, `tasks.fabric`, who runs the Principal and what happens when that
+  reviewer's limits, `tasks.agy`, `tasks.codex`, `tasks.acpAgents`, `tasks.fabric`, who runs the Principal and what happens when that
   fails (`principal.runner`, `principal.fallbackToNative`, `principal.fallbackCooldownSeconds`, `principal.acpModel`;
   decision D137), the Global Duty Review's switch (`globalReview`, decision D145), and the rest), and a test keeps the two apart.
   `~/.nypi/trust.json` maps canonical paths to true, false, or `{trusted, settingsSha256}`; the nearest ancestor with
@@ -1097,7 +1097,7 @@ observer around its calls. It never speaks to the user. Its activations run on a
 default) or in NyPi's own loop on `principal.model` (the worker's by default), at `principal.thinking` (`high`) either
 way; everything below holds for both.
 
-- **What it runs on** (decision D137, `fallback.rs`). `principal.runner` is a coding agent's name (`agy`, or one under
+- **What it runs on** (decision D137, `fallback.rs`). `principal.runner` is a coding agent's name (`agy`, `codex`, or one under
   `tasks.acpAgents`), `native` for NyPi's own loop, or `auto` for what `tasks.defaultRunner` names (`agy` when that is
   `auto` too; `PrincipalSettings::runner_for`). It is read at the start of every activation, so a change needs no
   restart. `principal.acpModel` names the agent's own model (without one, what the agent chooses), and
@@ -1110,7 +1110,7 @@ way; everything below holds for both.
   (`RuntimeOptions::principal_acp`).
 - **One warm program, a session for each activation** (`acp.rs`). This computer's node starts the agent as it does a
   task's (the agent's own settings, NyPi's sandbox, NyPi's keys taken out), in an empty temporary folder. The program
-  is kept between activations and let go when it fails or the runner is turned to `native`; one found ended is started
+  is kept between activations. An unresponsive transport is closed and switching to `native` releases it. A process found ended is started
   again. Each activation opens its own session and closes it at its end, so nothing of one is in another's context;
   what the program sends is sorted by `sessionId` alone. A suspended activation keeps its session while the user's
   runs in another, and goes on in it. The first prompt is `principal-acp-opening`: the charter (the whole system
@@ -1145,7 +1145,7 @@ way; everything below holds for both.
   result, after `principal-handover`, which says what was done stands, so nothing is done twice. One whose last call
   had ended the activation is finished. The agent is then left alone for `principal.fallbackCooldownSeconds` (300),
   doubled with each failure in a row up to an hour (0 tries it every time), so an outage costs one activation its wait
-  and not each; the activations it held suspended go to the loop too. The user is told once when an outage begins and
+  for each new activation. Suspended sessions on a healthy transport can resume during cooldown (D163). The user is told once when an outage begins and
   once when it is over. With the fallback off the activation fails as one whose model failed does (below), and the
   agent is tried again at the next. The audit log has `acpSession`, `acpFailed`, and `acpRecovered` for `principal`, with
   the activation and its trace where there is one, and `inspect_system`'s `health` says what it runs on and how the
@@ -1326,6 +1326,10 @@ way; everything below holds for both.
 
 #### 4.2.4 The task pool and its workers
 
+One pool semaphore admits both initial and continued rounds before preparation. A queued send-back claims the
+settled round and restores it if cancelled. The worker releases its permit on every exit. A device call whose
+consumer ignores progress requests only its final result (D163).
+
 The task pool (`task_pool.rs`, decision D78) runs the Principal's tasks, up to `tasks.maxConcurrent` (32, decision
 D159) at once,
 counting what the conversation's own worker runs (`worker.rs`: the whole `Runtime` in a Tokio task of its own, which
@@ -1355,7 +1359,7 @@ own worker; interfaces mark a task's records with its lane.
   specialist's own runtime has no `delegate`.
 
 **Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
-Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`) out of the box (`tasks.agy`), or any agent the user sets up
+Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`, `tasks.agy`), OpenAI Codex (`codex app-server`, `tasks.codex`), or any agent the user sets up
 under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::route` decides by
 the brief's `runner` (`auto`, `native`, or an agent's name), else `tasks.defaultRunner` (`agy`), on the device the task's
 place is (decision D110): a device of the hub's register runs the agent when it is connected and declares the harness
@@ -1391,7 +1395,7 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
 
 - **Hosted by nodes, the same everywhere** (decision D110). A coding harness is a node's: this computer's node in the
   hub's process and every `nypi node` host theirs through the same `device::LocalHarnessHost`, which reads only that
-  device's own settings (`tasks.agy`, `tasks.acpAgents`) and starts the harness with `acp_worker::launch` in that
+  device's own settings (`tasks.agy`, `tasks.codex`, `tasks.acpAgents`) and starts the harness with `acp_worker::launch` in that
   device's sandbox. The hub names a harness and a folder (`NodeLink::open_acp`, `ToNode::AcpOpen`), never a program or
   a flag. The session's JSON-RPC lines travel the node link (`AcpSend`, `AcpRecv`, `AcpClosed`; in process for this
   computer), and are the agent's client's own channels (`AcpConnection`, decision D134: nothing turns them into bytes
@@ -1409,8 +1413,19 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   fitted only with what the task's fabric offers (the device tools, `on_device`, the vault, `http_request`), reads the
   model catalog of the conversation's runtime rather than loading one, carries none of the hub's MCP servers, loads
   no skills, specialists, or memory, and never compacts; its turns skip the memory valve, the MCP and place-context
-  refreshes, the system prompt, and the compaction check, which only a model NyPi prompts itself needs. A prompt that finds its session gone before a word came back (the harness ended between
-  turns) is sent once more on a new session.
+  refreshes, the system prompt, and the compaction check, which only a model NyPi prompts itself needs. If the transport never accepted the prompt, a new session may take it once.
+  A prompt already handed to the transport can have effects even before any output arrives. An uncertain outcome ends
+  the round as an error. A legacy node that has sent unnumbered output closes its session on reconnect. Node stdout frames carry sequence numbers and remain owed until the hub acknowledges them.
+  A reconnect replays those frames on the same session and reconciles its stdin watermark. The node retains at most
+  1,024 frames and 16 MiB of payload across sessions. Overflow closes the affected session. A node link writer
+  holds at most 2,048 queued frames and 64 MiB; a stalled writer disconnects so the next link can collect owed frames (D163).
+- **Codex on the device** (`codex/`, D163). The adapter translates ACP initialization, sessions, prompts, steering
+  and cancellation into app-server v2 model discovery, threads and turns. A task takes `tasks.codex.model` and
+  `thinking` from the device's profile. The Principal uses `principal.acpModel` and `principal.thinking`.
+  An existing `tasks.acpAgents.codex` profile takes precedence over the preset. A bare `codex` uses the newer working PATH or macOS ChatGPT-bundled executable. An explicit path selects that file.
+  A worker allowed to skip questions uses the never-ask policy and full access inside NyPi's outer sandbox.
+  Other workers send command and file approvals to the Inspector. The Principal has an empty execution environment
+  and its session's MCP tools. Only ACP `end_turn` finishes normally. Unknown stop reasons retain their original text.
 - **The device fabric** (decision D110, `fabric.rs`). Every session gets the task's Fabric MCP server: an endpoint the
   harness's node serves on its own loopback (`nypi_node::fabric_mcp`: HTTP/1.1 on `127.0.0.1` and a port of its own, a
   256-bit bearer compared in constant time, 404 to OAuth discovery, -32601 to `server/discover` and unknown methods,
@@ -2578,7 +2593,7 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   link closing (the machine removed, the hub stopped) ends a move not yet applied, and a standby copy whose machine
   stops answering is given up after ten minutes.
   *Settings on a move* (decision D134; the lists are `nypi_hub::mesh`'s, handed over in `MeshSettings`). What says
-  how this computer is used stays its own, set or unset: `sandbox`, `relay`, `update`, `tasks.agy`, `tasks.acpAgents`,
+  how this computer is used stays its own, set or unset: `sandbox`, `relay`, `update`, `tasks.agy`, `tasks.codex`, `tasks.acpAgents`,
   `hub.publicAddress`. `entry`, `hub.cwd`, and `hub.listen` are its own where it has them, else the old hub's. All else
   is the user's and comes with the hub (approvals, trusted credentials, channels, notices, the board, the fabric). An
   env file's copy is taken only from `env/` in the copy, and a file's bytes are held only as they arrive.

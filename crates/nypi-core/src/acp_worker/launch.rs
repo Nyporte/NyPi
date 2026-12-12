@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::acp::AcpLaunch;
+use crate::acp::{AcpLaunch, CodexMode};
 use crate::config::AcpAgentSettings;
 use crate::inspector::ApprovalMode;
 use crate::ledger::TaskId;
@@ -22,15 +22,21 @@ const NEVER_FLAGS: [&str; 5] = [
     "--allow-all",
 ];
 
+/// The device decides startup policy from the caller's role, independently of model input.
+#[derive(Clone, Copy)]
+pub enum LaunchRole<'a> {
+    Task(&'a TaskId),
+    Principal,
+    Check,
+}
+
 /// The command that starts the agent named `agent`, inside NyPi's sandbox when there is one.
 pub struct LaunchInputs<'a> {
     pub agent: &'a str,
     pub settings: &'a AcpAgentSettings,
     pub sandbox: &'a crate::sandbox::Sandbox,
     pub cwd: PathBuf,
-    /// The task it runs; None for the Principal's agent and `nypi acp check`, which never skip
-    /// a question.
-    pub task: Option<&'a TaskId>,
+    pub role: LaunchRole<'a>,
     /// NyPi's own provider keys (`ANTHROPIC_API_KEY`, ...), never passed whatever `passEnv` says.
     pub own_keys: &'a HashSet<String>,
     /// The device's own `approval.mode` and `sandbox` mode, as its user set them.
@@ -43,14 +49,20 @@ impl LaunchInputs<'_> {
     /// task's, when its user turned NyPi's approvals off or allowed it for this agent. The
     /// Principal's never (decision D137).
     pub fn skips_questions(&self) -> bool {
-        self.task.is_some() && (self.approval == ApprovalMode::Off || self.settings.skip_permissions)
+        matches!(self.role, LaunchRole::Task(_))
+            && (self.approval == ApprovalMode::Off || self.settings.skip_permissions)
     }
 }
 
-pub fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
+pub async fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
     let settings = inputs.settings;
     let binary = resolve_binary(&settings.binary)
         .ok_or_else(|| format!("the {} agent's program ({:?}) was not found", inputs.agent, settings.binary))?;
+    let binary = if inputs.settings.protocol == crate::config::HarnessProtocol::Codex && settings.binary == "codex" {
+        preferred_codex(&inputs, binary).await?
+    } else {
+        binary
+    };
     let skips = inputs.skips_questions();
     let kept = |arg: &&String| skips || !never_flag(arg);
     let mut args: Vec<String> = settings.args.iter().filter(kept).cloned().collect();
@@ -75,8 +87,33 @@ pub fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
     {
         args.push(flag.clone());
     }
+    if settings.protocol == crate::config::HarnessProtocol::Codex {
+        // Inherited MCP servers and plugins would provide paths outside the session's own gate.
+        args.extend(
+            [
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.hooks=false",
+            ]
+            .map(String::from),
+        );
+    }
     let command = inputs.sandbox.command(&binary);
     let mut launch = AcpLaunch {
+        codex: (settings.protocol == crate::config::HarnessProtocol::Codex).then_some(
+            if matches!(inputs.role, LaunchRole::Principal) {
+                CodexMode::Principal
+            } else if skips {
+                CodexMode::Skip
+            } else {
+                CodexMode::Inspect
+            },
+        ),
         program: command.get_program().to_os_string(),
         args: command.get_args().map(|arg| arg.to_os_string()).collect(),
         env: Vec::new(),
@@ -104,7 +141,7 @@ pub fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
         launch.env_clear.push(name.clone());
     }
     // Its children are the task's: the hub refuses them its sockets as it refuses NyPi's own.
-    if let Some(task) = inputs.task {
+    if let LaunchRole::Task(task) = inputs.role {
         launch.env.push((crate::ledger::PARENT_TASK_ENV.to_string(), task.0.clone()));
     }
     Ok(launch)
@@ -112,6 +149,56 @@ pub fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
 
 fn never_flag(arg: &str) -> bool {
     NEVER_FLAGS.iter().any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
+}
+
+/// Probe only at launch. The board's readiness read never executes a configured program.
+async fn preferred_codex(inputs: &LaunchInputs<'_>, found: PathBuf) -> Result<PathBuf, String> {
+    let Some(bundled) = bundled_codex().filter(|path| path != &found) else { return Ok(found) };
+    let version = |path: PathBuf| async move {
+        let mut command = inputs.sandbox.command(path);
+        command
+            .arg("--version")
+            .current_dir(&inputs.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        for key in inputs.own_keys {
+            command.env_remove(key);
+        }
+        let mut child = crate::child::GroupChild::spawn(&mut command.into()).ok()?;
+        let mut out = tokio::io::BufReader::new(child.pipes().1?);
+        let line = nypi_node::lines::read_line(&mut out, 512).await.ok()??;
+        if !child.wait().await.ok()?.success() {
+            return None;
+        }
+        semver::Version::parse(line.strip_prefix("codex-cli ")?.trim()).ok()
+    };
+    let probe = |path| tokio::time::timeout(std::time::Duration::from_secs(3), version(path));
+    let (a, b) = tokio::join!(probe(found.clone()), probe(bundled.clone()));
+    match (a.ok().flatten(), b.ok().flatten()) {
+        (None, None) => Err("neither Codex installation answered --version".into()),
+        (a, b) if b > a => Ok(bundled),
+        _ => Ok(found),
+    }
+}
+
+/// Discovery reports a launchable file; a directory or ordinary data file is unavailable.
+fn executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = path.metadata() else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn bundled_codex() -> Option<PathBuf> {
+    let path = PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+    (cfg!(target_os = "macos") && executable(&path)).then_some(path)
 }
 
 /// The program a setting names: a path as it is, else a name found on `PATH`.
@@ -122,13 +209,14 @@ pub fn resolve_binary(binary: &str) -> Option<PathBuf> {
     }
     let given = crate::config::expand_home(binary);
     if given.components().count() > 1 {
-        return given.is_file().then_some(given);
+        return executable(&given).then_some(given);
     }
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| executable(candidate))
+        .or_else(|| (binary == "codex").then(bundled_codex).flatten())
 }
 
 #[cfg(test)]
@@ -147,7 +235,7 @@ mod tests {
 
     /// The flags agy is started with: a program that exists stands in for it, NyPi's sandbox
     /// absent as on a system with none.
-    fn flags(
+    async fn flags(
         task: bool,
         approval: ApprovalMode,
         sandbox_mode: SandboxMode,
@@ -163,11 +251,12 @@ mod tests {
             settings: &settings,
             sandbox: &crate::sandbox::Sandbox::default(),
             cwd: std::env::temp_dir(),
-            task: task.then_some(&id),
+            role: if task { LaunchRole::Task(&id) } else { LaunchRole::Principal },
             own_keys: &HashSet::new(),
             approval,
             sandbox_mode,
         })
+        .await
         .unwrap();
         launch.args.iter().map(|arg| arg.to_string_lossy().to_string()).collect()
     }
@@ -175,42 +264,43 @@ mod tests {
     /// Decision D159: a task's agent skips its questions when the user turned approvals off or
     /// allowed it for the agent, its extra flags then kept; the Principal's never does, whatever
     /// the settings say (decision D137); and a task under approvals keeps them.
-    #[test]
-    fn a_tasks_agent_skips_its_questions_only_when_the_user_allowed_it_and_the_principals_never() {
+    #[tokio::test]
+    async fn a_tasks_agent_skips_its_questions_only_when_the_user_allowed_it_and_the_principals_never() {
         let auto = SandboxMode::Auto;
-        let off = flags(true, ApprovalMode::Off, auto, |_| {});
+        let off = flags(true, ApprovalMode::Off, auto, |_| {}).await;
         assert!(off.contains(&SKIP.to_string()) && off.contains(&"--yolo".to_string()), "{off:?}");
         assert_eq!(off.iter().filter(|arg| *arg == SKIP).count(), 1);
 
-        let allowed = flags(true, ApprovalMode::Risky, auto, |s| s.skip_permissions = true);
+        let allowed = flags(true, ApprovalMode::Risky, auto, |s| s.skip_permissions = true).await;
         assert!(allowed.contains(&SKIP.to_string()), "{allowed:?}");
 
-        let given = flags(true, ApprovalMode::Off, auto, |s| s.extra_args.push(SKIP.into()));
+        let given = flags(true, ApprovalMode::Off, auto, |s| s.extra_args.push(SKIP.into())).await;
         assert_eq!(given.iter().filter(|arg| *arg == SKIP).count(), 1, "not passed twice: {given:?}");
 
         let principal = flags(false, ApprovalMode::Off, auto, |s| {
             s.skip_permissions = true;
             s.extra_args.push(SKIP.into());
             s.args.push("--allow-all".into());
-        });
+        })
+        .await;
         assert!(principal.iter().all(|arg| !never_flag(arg)), "the Principal's agent asks: {principal:?}");
         assert!(principal.contains(&"--verbose".to_string()));
 
-        let risky = flags(true, ApprovalMode::Risky, auto, |_| {});
+        let risky = flags(true, ApprovalMode::Risky, auto, |_| {}).await;
         assert!(risky.iter().all(|arg| !never_flag(arg)), "{risky:?}");
-        assert!(flags(true, ApprovalMode::All, auto, |_| {}).iter().all(|arg| !never_flag(arg)));
-        let unnamed = flags(true, ApprovalMode::Off, auto, |s| s.skip_permissions_flag = None);
+        assert!(flags(true, ApprovalMode::All, auto, |_| {}).await.iter().all(|arg| !never_flag(arg)));
+        let unnamed = flags(true, ApprovalMode::Off, auto, |s| s.skip_permissions_flag = None).await;
         assert!(!unnamed.contains(&SKIP.to_string()) && unnamed.contains(&"--yolo".to_string()), "{unnamed:?}");
     }
 
     /// Decision D159: the agent's own sandbox flag stands in for NyPi's only where it was asked
     /// for and the system has none; a sandbox the user turned off is off for the agent too.
-    #[test]
-    fn the_agents_sandbox_flag_is_passed_only_where_a_sandbox_was_asked_for() {
+    #[tokio::test]
+    async fn the_agents_sandbox_flag_is_passed_only_where_a_sandbox_was_asked_for() {
         let with = |mode| flags(true, ApprovalMode::Risky, mode, |_| {});
-        assert!(with(SandboxMode::Auto).contains(&"--sandbox".to_string()));
-        assert!(!with(SandboxMode::Off).contains(&"--sandbox".to_string()));
-        let unsandboxed = flags(true, ApprovalMode::Risky, SandboxMode::Auto, |s| s.sandbox = false);
+        assert!(with(SandboxMode::Auto).await.contains(&"--sandbox".to_string()));
+        assert!(!with(SandboxMode::Off).await.contains(&"--sandbox".to_string()));
+        let unsandboxed = flags(true, ApprovalMode::Risky, SandboxMode::Auto, |s| s.sandbox = false).await;
         assert!(!unsandboxed.contains(&"--sandbox".to_string()));
     }
 }

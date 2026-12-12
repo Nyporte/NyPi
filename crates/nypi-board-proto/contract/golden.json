@@ -1457,6 +1457,7 @@
           "appliesFrom": "takeover"
         }
       ],
+      "harnesses": [{"name":"codex","binary":"codex","readiness":"installed","check":{"at":"2026-01-01T00:00:00Z","passed":true}}],
       "catalog": [
         {
           "reference": "provider/model-a",
@@ -1517,6 +1518,7 @@
     },
     {
       "models": [],
+      "harnesses": [{"name":"codex","binary":"codex","readiness":"installed","check":{"at":"2026-01-01T00:00:00Z","passed":true}}],
       "catalog": [],
       "levels": [],
       "prompts": [],
@@ -1671,6 +1673,7 @@
     "reflection",
     "board"
   ],
+  "HarnessReadiness": ["disabled", "missing", "installed"],
   "RunnerProblem": ["notSetUp", "off"],
   "GoalTerm": ["short", "medium", "long"],
   "BriefingKind": [

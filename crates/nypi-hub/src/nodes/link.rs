@@ -178,7 +178,28 @@ impl Nodes {
         }
         // Another link of this name may have been put in while this one probed the earlier: the
         // one it displaces ends now, rather than run on beside it unseen by the register.
-        let displaced = self.connected.lock().unwrap().insert(name.clone(), node.clone());
+        // A node can lose its harness while absent (including a full replay buffer).
+        // Its retained frames arrive before the answer to this probe.
+        let displaced = {
+            let mut connected = self.connected.lock().unwrap();
+            self.acp.lock().unwrap().retain(|id, session| {
+                if session.device != name {
+                    return true;
+                }
+                if session.legacy {
+                    // An old node cannot prove delivery across links. End only this session.
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Closed {
+                        reason: Some("legacy ACP link disconnected; prompt outcome unknown".into()),
+                        stderr_tail: None,
+                    });
+                    let _ = to_node.send(ToNode::AcpClose { id: id.clone() });
+                    return false;
+                }
+                let _ = to_node.send(ToNode::AcpResume { id: id.clone(), sent: session.sent });
+                true
+            });
+            connected.insert(name.clone(), node.clone())
+        };
         if let Some(displaced) = displaced.filter(|displaced| !Arc::ptr_eq(displaced, &node)) {
             displaced.gone.cancel();
         }

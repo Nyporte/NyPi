@@ -66,6 +66,8 @@ pub use crate::flight::ToolState;
 /// The task the worker is running.
 #[derive(Clone, Debug)]
 pub struct TaskInfo {
+    /// The scope the actor installs when it takes this command.
+    cancel: tokio_util::sync::CancellationToken,
     /// The task's id in the ledger, when it was named before the run began.
     pub id: Option<crate::ledger::TaskId>,
     pub task: String,
@@ -91,7 +93,17 @@ impl TaskInfo {
             ),
             crate::flight::Keeping::CurrentReply,
         );
-        TaskInfo { id, task, pulse, trace_id, started: now, flight, tails: Default::default(), last_progress: now }
+        TaskInfo {
+            cancel: Default::default(),
+            id,
+            task,
+            pulse,
+            trace_id,
+            started: now,
+            flight,
+            tails: Default::default(),
+            last_progress: now,
+        }
     }
 
     /// Its newest tool calls, oldest first.
@@ -126,13 +138,27 @@ impl TaskInfo {
 type WorkerJob = Box<dyn for<'a> FnOnce(&'a mut Runtime) -> BoxFuture<'a, ()> + Send>;
 
 enum Command {
-    Run { text: String, pulse: PulseId, request: RunRequest },
-    Resume { text: String, pulse: PulseId, id: TaskId, trace_id: Option<String> },
+    Run {
+        text: String,
+        pulse: PulseId,
+        request: RunRequest,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
+    Resume {
+        cancel: tokio_util::sync::CancellationToken,
+        text: String,
+        pulse: PulseId,
+        id: TaskId,
+        trace_id: Option<String>,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
     With(WorkerJob),
 }
 
 #[derive(Clone)]
 pub struct WorkerHandle {
+    /// A conversation's primary worker and its pool share the same capacity.
+    pool_slots: Arc<std::sync::OnceLock<Arc<tokio::sync::Semaphore>>>,
     commands: mpsc::UnboundedSender<Command>,
     state: Arc<Mutex<Option<TaskInfo>>>,
     agent: AgentHandle,
@@ -251,6 +277,22 @@ impl WorkerHandle {
         }
     }
 
+    pub(crate) fn pool_slots(&self, max: usize) -> Arc<tokio::sync::Semaphore> {
+        self.pool_slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(max.clamp(1, tokio::sync::Semaphore::MAX_PERMITS))))
+            .clone()
+    }
+
+    /// A synchronous primary-worker command reports a full pool to its caller before acceptance.
+    fn own_slot(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
+        self.pool_slots
+            .get()
+            .map(|slots| {
+                slots.clone().try_acquire_owned().map_err(|_| "The worker pool is at tasks.maxConcurrent".to_owned())
+            })
+            .transpose()
+    }
+
     /// Start a task. Fails when one is already running, so a second request is never silently
     /// merged into the first; the caller steers or queues instead.
     pub fn start(&self, task: &str, source: PulseSource, cause: Option<PulseId>) -> Result<PulseId, String> {
@@ -265,14 +307,29 @@ impl WorkerHandle {
         cause: Option<PulseId>,
         request: RunRequest,
     ) -> Result<PulseId, String> {
+        self.start_in_slot(text, source, cause, request, self.own_slot()?)
+    }
+
+    /// The pool's reservation travels with the command through preparation and execution.
+    pub(crate) fn start_in_slot(
+        &self,
+        text: &str,
+        source: PulseSource,
+        cause: Option<PulseId>,
+        request: RunRequest,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<PulseId, String> {
         let mut state = self.state.lock().unwrap();
         if let Some(current) = state.as_ref() {
             return Err(format!("The worker is busy: {}", current.describe()));
         }
         let pulse = self.bus.publish(source.clone(), cause, instruction(&source, Delivery::Prompt, text));
-        *state = Some(TaskInfo::new(request.task.clone(), text.to_string(), pulse.clone(), request.trace_id.clone()));
+        let mut info = TaskInfo::new(request.task.clone(), text.to_string(), pulse.clone(), request.trace_id.clone());
+        let mut request = request;
+        info.cancel = request.cancel.get_or_insert_default().clone();
+        *state = Some(info);
         drop(state);
-        if self.commands.send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request }).is_err() {
+        if self.commands.send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request, slot }).is_err() {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -286,13 +343,16 @@ impl WorkerHandle {
         if let Some(current) = state.as_ref() {
             return Err(format!("The worker is busy: {}", current.describe()));
         }
+        let slot = self.own_slot()?;
         // The resumed run traces back to the pulse that started the task.
         let pulse = record.pulse.clone().unwrap_or_else(|| PulseId(record.id.0.clone()));
         let text = format!("(resumed) {}", record.goal);
         let (id, trace_id) = (record.id.clone(), record.trace_id.clone());
-        *state = Some(TaskInfo::new(Some(id.clone()), text.clone(), pulse.clone(), trace_id.clone()));
+        let info = TaskInfo::new(Some(id.clone()), text.clone(), pulse.clone(), trace_id.clone());
+        let cancel = info.cancel.clone();
+        *state = Some(info);
         drop(state);
-        if self.commands.send(Command::Resume { text, pulse, id, trace_id }).is_err() {
+        if self.commands.send(Command::Resume { cancel, text, pulse, id, trace_id, slot }).is_err() {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -362,11 +422,15 @@ impl WorkerHandle {
     /// Cancel the running task, or the running job (a user's shell command, a compaction);
     /// returns false when there was neither.
     pub fn abort(&self) -> bool {
-        let running = self.current().is_some() || self.job_running.load(Ordering::SeqCst);
-        if running {
+        let state = self.state.lock().unwrap();
+        if let Some(info) = state.as_ref() {
+            info.cancel.cancel();
+        }
+        let job = self.job_running.load(Ordering::SeqCst);
+        if job {
             self.agent.abort();
         }
-        running
+        state.is_some() || job
     }
 
     /// Run `job` on the runtime once the worker is idle (commands such as /model or /compact).
@@ -434,6 +498,7 @@ pub fn spawn_then(
     // reads at the time, since a worker runs for days.
     let scrubber = crate::shared::live_scrubber(&runtime.paths.home);
     let handle = WorkerHandle {
+        pool_slots: Arc::default(),
         commands,
         state: state.clone(),
         agent: runtime.handle(),
@@ -452,11 +517,13 @@ pub fn spawn_then(
         let inspector = runtime.inspector();
         apart(&mut runtime, Box::new(first), &job_running, &inspector).await;
         while let Some(command) = inbox.recv().await {
-            let (text, pulse, trace_id, work) = match command {
-                Command::Run { text, pulse, request } => {
-                    (text, pulse, request.trace_id.clone(), Work::Task(Box::new(request)))
+            let (text, pulse, trace_id, work, slot) = match command {
+                Command::Run { text, pulse, request, slot } => {
+                    (text, pulse, request.trace_id.clone(), Work::Task(Box::new(request)), slot)
                 }
-                Command::Resume { text, pulse, id, trace_id } => (text, pulse, trace_id, Work::Resume(id)),
+                Command::Resume { cancel, text, pulse, id, trace_id, slot } => {
+                    (text, pulse, trace_id, Work::Resume(id, cancel), slot)
+                }
                 Command::With(job) => {
                     apart(&mut runtime, job, &job_running, &inspector).await;
                     *session.lock().unwrap() = runtime.session_id();
@@ -481,6 +548,7 @@ pub fn spawn_then(
             let outcome = AssertUnwindSafe(ran).catch_unwind().await;
             reporting.outcome =
                 Some(outcome.unwrap_or_else(|panic| Err(format!("the run ended in a fault: {}", said(&*panic)))));
+            drop(slot);
             drop(reporting);
             *session.lock().unwrap() = runtime.session_id();
         }
@@ -531,7 +599,7 @@ fn said(panic: &(dyn std::any::Any + Send)) -> &str {
 
 enum Work {
     Task(Box<RunRequest>),
-    Resume(TaskId),
+    Resume(TaskId, tokio_util::sync::CancellationToken),
 }
 
 async fn run(
@@ -548,7 +616,9 @@ async fn run(
     let run = async {
         match work {
             Work::Task(request) => runtime.prompt_caused(Message::user_text(text), pulse, *request, &tx).await,
-            Work::Resume(id) => runtime.run_job(&Job::Resume(id), RunRequest::default(), &tx).await,
+            Work::Resume(id, cancel) => {
+                runtime.run_job(&Job::Resume(id), RunRequest { cancel: Some(cancel), ..Default::default() }, &tx).await
+            }
         }
     };
     tokio::pin!(run);

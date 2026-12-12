@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nypi_agent::{AgentEvent, ExecutionMode, Tool, ToolContext, ToolOutput};
+#[cfg(test)]
+use nypi_agent::AgentEvent;
+use nypi_agent::{ExecutionMode, Tool, ToolContext, ToolOutput};
 use nypi_ai::{ContentBlock, ToolDefinition};
 use nypi_node::proto::{Block, Call, CallResult, FromNode, Report, ToolDeclaration};
 use nypi_node::{CallContext, NodeLink, NodeTool};
@@ -42,9 +44,6 @@ pub use nypi_agent::Focus;
 /// The tools every computer's node offers (docs/devices.md section 8), besides the command
 /// tools its settings add.
 pub const DEVICE_TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-
-/// How long a finished tool's last partial outputs get to be passed on.
-const FLUSH: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A folder on another device, by the device's name: where a conversation at that device works.
 /// Its tasks and schedules record it, so a resumed task or a fired prompt goes back to the device
@@ -502,6 +501,7 @@ impl Place {
         // New for every call: a node carries out an id once, and a model may repeat its own.
         let id = format!("c-{}", uuid::Uuid::now_v7().simple());
         let call = Call {
+            quiet: !ctx.observes_progress(),
             id: id.clone(),
             task: self.task.lock().unwrap().as_ref().map(|task| task.0.clone()),
             tool: tool.to_string(),
@@ -603,25 +603,16 @@ impl NodeTool for OnNode {
 
     async fn run(&self, arguments: Value, call: CallContext) -> CallResult {
         // What the tool streams as partial output goes out as the call's output.
-        let (sink, mut updates) = mpsc::unbounded_channel::<AgentEvent>();
-        let name = self.0.definition().name;
-        let context = ToolContext::new(call.id.clone(), name, call.cancel.clone(), sink);
-        let relay = tokio::spawn({
-            let call = call.clone();
-            async move {
-                while let Some(event) = updates.recv().await {
-                    if let AgentEvent::ToolExecutionUpdate { partial, .. } = event {
-                        call.output(result_of(partial));
-                    }
-                }
-            }
-        });
+        let context = ToolContext::with_progress(
+            call.id.clone(),
+            self.0.definition().name,
+            call.cancel.clone(),
+            call.observes_progress().then(|| Arc::new(move |partial| call.output(result_of(partial))) as _),
+        );
         let output = match self.0.execute(arguments, context).await {
             Ok(output) => output,
             Err(error) => ToolOutput::error(format!("{error:#}")),
         };
-        // The tool is done and has let go of its context: what it sent last is passed on first.
-        let _ = tokio::time::timeout(FLUSH, relay).await;
         result_of(output)
     }
 }

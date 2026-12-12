@@ -27,6 +27,11 @@ impl GroupChild {
         (self.child.stdin.take(), self.child.stdout.take(), self.child.stderr.take())
     }
 
+    /// Wait for the group leader's exit status while its descendants remain under the guard.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
     /// Whether the program still runs. One found to have ended has its group killed at once: what
     /// it left behind is nobody's, and later its number may be another program's.
     pub fn is_running(&mut self) -> bool {

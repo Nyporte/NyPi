@@ -9,6 +9,8 @@ use crate::Plane;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Telemetry {
+    /// Distinct worker rounds and Principal activations with external harness activity in the window.
+    pub external_runs: usize,
     pub days: u32,
     /// Oldest first, one per local day, the days with nothing included.
     pub daily: Vec<DailyBucket>,

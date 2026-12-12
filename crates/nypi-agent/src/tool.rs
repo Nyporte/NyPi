@@ -76,21 +76,46 @@ pub struct ToolContext {
     pub wait_at_most: Option<std::time::Duration>,
     /// Where the run works, when the harness set it; None for the tool's own place.
     pub focus: Option<Focus>,
-    sink: EventSink,
+    progress: Option<std::sync::Arc<dyn Fn(ToolOutput) + Send + Sync>>,
 }
 
 impl ToolContext {
     pub fn new(call_id: String, tool_name: String, cancel: CancellationToken, sink: EventSink) -> Self {
-        ToolContext { call_id, tool_name, cancel, wait_at_most: None, focus: None, sink }
+        let (id, name) = (call_id.clone(), tool_name.clone());
+        Self::with_progress(
+            call_id,
+            tool_name,
+            cancel,
+            Some(std::sync::Arc::new(move |partial| {
+                let _ = sink.send(AgentEvent::ToolExecutionUpdate {
+                    call_id: id.clone(),
+                    tool_name: name.clone(),
+                    partial,
+                });
+            })),
+        )
     }
 
-    /// Stream a partial result to observers (UI, Inspector).
+    /// A node forwards progress directly. Fabric requests only a final result.
+    pub fn with_progress(
+        call_id: String,
+        tool_name: String,
+        cancel: CancellationToken,
+        progress: Option<std::sync::Arc<dyn Fn(ToolOutput) + Send + Sync>>,
+    ) -> Self {
+        Self { call_id, tool_name, cancel, wait_at_most: None, focus: None, progress }
+    }
+
+    /// A routed device call can suppress progress before it crosses the node link.
+    pub fn observes_progress(&self) -> bool {
+        self.progress.is_some()
+    }
+
+    /// Stream a partial result when the caller observes progress.
     pub fn update(&self, partial: ToolOutput) {
-        let _ = self.sink.send(AgentEvent::ToolExecutionUpdate {
-            call_id: self.call_id.clone(),
-            tool_name: self.tool_name.clone(),
-            partial,
-        });
+        if let Some(progress) = &self.progress {
+            progress(partial);
+        }
     }
 }
 

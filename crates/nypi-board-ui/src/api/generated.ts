@@ -412,6 +412,21 @@ export type HarnessBadge = {
   available: boolean,
 };
 
+export type HarnessCheck = {
+  at: string,
+  passed: boolean,
+};
+
+/** Local configuration and the latest explicit end-to-end check, when one was performed. */
+export type HarnessHealth = {
+  name: string,
+  binary: string,
+  readiness: HarnessReadiness,
+  check?: HarnessCheck,
+};
+
+export type HarnessReadiness = "disabled" | "missing" | "installed";
+
 /** Something that waits on the user. A task's own question or standstill is never one (decisions D146, D152): it is the Principal's to decide, or to ask as a `Decision`, and what the watchdog finds of a task comes as an `Alert`. */
 export type InboxItem = { key: string, } & (
   | { "kind": "approval", id: string, process: string, agent: string, tool: string, summary: string, reason: string, task: TaskRef | null, since: string, }
@@ -892,6 +907,7 @@ export type SelfView = {
 export type SettingsView = {
   models: Array<ModelSetting>,
   catalog: Array<ModelChoice>,
+  harnesses: Array<HarnessHealth>,
   /** The thinking levels there are, lowest first. */
   levels: Array<string>,
   prompts: Array<PromptSetting>,
@@ -1082,6 +1098,8 @@ export type TaskStanding =
   | "interrupted";
 
 export type Telemetry = {
+  /** Distinct worker rounds and Principal activations with external harness activity in the window. */
+  externalRuns: number,
   days: number,
   /** Oldest first, one per local day, the days with nothing included. */
   daily: Array<DailyBucket>,

@@ -19,6 +19,7 @@ import type {
   CommandWhen,
   EvidenceAction,
   GoalTerm,
+  HarnessReadiness,
   InboxItem,
   ModelSlot,
   NoteWhat,
@@ -587,3 +588,6 @@ export function outcomeWords(outcome: Outcome): string {
       return "看板未能保存该文件";
   }
 }
+
+// Installation and a completed protocol check are independent observations.
+export const HARNESS_READINESS: Record<HarnessReadiness, string> = { disabled: "已停用", missing: "找不到程序", installed: "已安装" };

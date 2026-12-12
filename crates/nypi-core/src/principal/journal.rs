@@ -142,6 +142,8 @@ pub enum ActivationEvent {
         call_id: String,
     },
     AssistantTurn {
+        #[serde(default)]
+        external: bool,
         at: String,
         thinking: String,
         text: String,
@@ -597,6 +599,7 @@ mod tests {
         assert!(line.contains(r#""cacheReadTokens":900"#), "{line}");
         assert_eq!(serde_json::from_str::<Decision>(&line).unwrap(), new);
         let event = ActivationEvent::AssistantTurn {
+            external: false,
             at: "t".into(),
             thinking: String::new(),
             text: "ok".into(),

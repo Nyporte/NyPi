@@ -36,8 +36,9 @@ export function Economics({ t }: { t: Telemetry }) {
   const hit = cacheHit(sum.input, sum.read, sum.write);
   return (
     <div className="space-y-10">
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Tile label="花费" value={cost(sum.cost)} sub={t.days > 1 ? `日均 ${cost(sum.cost / t.days)}` : "今日累计"} />
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <Tile label="外部编码 Agent" value={plural(t.externalRuns, "次运行")} sub="由 Agent 账户结算，订阅费用单独支付" />
+        <Tile label="NyPi API 花费" value={cost(sum.cost)} sub={t.days > 1 ? `日均 ${cost(sum.cost / t.days)}` : "今日累计"} />
         <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} 读自缓存`} />
         <Tile label="Token" value={tokens(sum.input + sum.read + sum.write + sum.output)} sub={`未缓存输入 ${tokens(sum.input)} · 输出 ${tokens(sum.output)}`} />
         <Tile label="错误" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`完成 ${plural(sum.done, "个任务")} · 失败 ${sum.failed} 个`} />

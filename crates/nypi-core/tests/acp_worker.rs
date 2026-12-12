@@ -41,6 +41,8 @@ enum Step {
     Ask(Value),
     /// Wait, unless the prompt is cancelled meanwhile.
     Sleep(u64),
+    /// Only an acknowledged mid-turn steer releases this prompt.
+    WaitForSteer(Arc<Notify>),
     End(&'static str),
     /// Answer the prompt with a JSON-RPC error, staying alive.
     Fail(&'static str),
@@ -81,6 +83,7 @@ struct Agent {
     passing_failures: Arc<AtomicUsize>,
     /// It says at `initialize` that it takes images in a prompt.
     takes_images: bool,
+    steering: Option<Arc<Notify>>,
 }
 
 impl Agent {
@@ -98,7 +101,12 @@ impl Agent {
                 let (outgoing, heard) = mpsc::unbounded_channel();
                 let behind = agent.held.clone();
                 tokio::spawn(agent.serve(heard, say));
-                Ok(AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind: Box::new(behind) })
+                Ok(AcpConnection {
+                    incoming: nypi_node::AcpInput::Registered(incoming),
+                    outgoing,
+                    mcp_servers: Vec::new(),
+                    behind: Box::new(behind),
+                })
             })
         })
     }
@@ -123,7 +131,15 @@ impl Agent {
                     if self.takes_images {
                         result["agentCapabilities"] = json!({ "promptCapabilities": { "image": true } });
                     }
+                    if self.steering.is_some() {
+                        result["agentCapabilities"]["_meta"]["nypiSteer"] = json!(true);
+                    }
                     let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+                }
+                Some("_nypi/steer") => {
+                    assert_eq!(message["params"]["prompt"][0]["text"], "also check the count");
+                    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                    self.steering.as_ref().unwrap().notify_one();
                 }
                 Some("session/new") => {
                     self.log.lock().unwrap().new_asked += 1;
@@ -240,6 +256,7 @@ async fn play(
                     }
                 }
             }
+            Step::WaitForSteer(signal) => signal.notified().await,
             Step::End(stop) => {
                 let _ = out.send(end(stop));
                 return;
@@ -411,7 +428,7 @@ async fn an_agent_task_is_recorded_reviewed_and_continued_like_natives() {
     assert_eq!(usage.map(|u| (u.input, u.cache_read, u.output)), Some((120, 900, 30)));
 
     // Sent back, it goes on in the same agent session.
-    s.pool.continue_task(&task.0, "Show the file's content.", 2, PulseSource::module("test"), None).unwrap();
+    s.pool.continue_task(&task.0, "Show the file's content.", 2, PulseSource::module("test"), None).await.unwrap();
     let (_, again) = settled(&mut s.events).await;
     assert_eq!(again.unwrap().status.kind, StatusKind::Done);
     let log = agent.log.lock().unwrap();
@@ -440,7 +457,9 @@ async fn an_agents_empty_round_is_not_reviewed_by_an_earlier_report() {
         .unwrap();
     let folder = s.home.path().join("vault").join(started.workspace.unwrap());
     let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
-    let back = |pool: &TaskPool| pool.continue_task(&started.task.0, "More.", 3, PulseSource::module("test"), None);
+    let back = async |pool: &TaskPool| {
+        pool.continue_task(&started.task.0, "More.", 3, PulseSource::module("test"), None).await
+    };
 
     let (task, outcome) = settled(&mut s.events).await;
     s.pool.settled(&task, &outcome).unwrap();
@@ -450,7 +469,7 @@ async fn an_agents_empty_round_is_not_reviewed_by_an_earlier_report() {
     // the same.
     let lock = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
     lock(0o500);
-    let sent = back(&s.pool);
+    let sent = back(&s.pool).await;
     lock(0o700);
     assert_eq!(sent.unwrap().0, 1);
     assert!(read("report.md").is_some());
@@ -462,7 +481,7 @@ async fn an_agents_empty_round_is_not_reviewed_by_an_earlier_report() {
     until_alert(&s.alerts, "round 0's report could not be set aside").await;
 
     // The next round has nothing to set aside, and its own report stays.
-    assert_eq!(back(&s.pool).unwrap().0, 2);
+    assert_eq!(back(&s.pool).await.unwrap().0, 2);
     let (_, outcome) = settled(&mut s.events).await;
     s.pool.settled(&task, &outcome).unwrap();
     assert!(read("report.md").unwrap().contains("the third report"));
@@ -681,6 +700,41 @@ async fn an_error_from_a_live_agent_is_its_answer_and_is_not_retried() {
     assert_eq!((log.sessions, log.prompts.len(), log.launches.len()), (1, 1, 1), "not reopened, not sent again");
 }
 
+/// The worker drains its real steering queue while the first prompt is still in progress.
+#[tokio::test]
+async fn negotiated_live_steering_stays_in_the_original_turn() {
+    let signal = Arc::new(Notify::new());
+    let mut agent = Agent::new(vec![vec![
+        Step::Update(json!({"sessionUpdate":"_nypi_turn_started"})),
+        Step::WaitForSteer(signal.clone()),
+        said("Done: counted."),
+        Step::End("end_turn"),
+    ]]);
+    agent.steering = Some(signal);
+    let mut setup = setup(Some(agent.connector()), &FauxProvider::new(vec![]), json!({}));
+    let started = setup.pool.start(brief("Check the files"), PulseSource::module("test"), None).await.unwrap();
+    while agent.log.lock().unwrap().prompts.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    setup.pool.steer(Some(&started.task.0), "also check the count", false, PulseSource::module("test"), None).unwrap();
+    let (_, outcome) = settled(&mut setup.events).await;
+    assert_eq!(outcome.unwrap().final_stop, Some(nypi_ai::StopReason::Stop));
+    assert_eq!(agent.log.lock().unwrap().prompts.len(), 1);
+}
+
+/// A direct round can omit a status line only after a genuine end_turn.
+#[tokio::test]
+async fn an_unknown_stop_reason_fails_a_direct_task() {
+    let agent = Agent::new(vec![vec![said("finished"), Step::End("quota_exceeded")]]);
+    let mut setup = setup(Some(agent.connector()), &FauxProvider::new(vec![]), json!({}));
+    let brief = TaskBrief { review_policy: nypi_core::task_pool::ReviewPolicy::Direct, ..brief("Count files") };
+    setup.pool.start(brief, PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut setup.events).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.final_stop, Some(nypi_ai::StopReason::Error));
+    assert!(outcome.error.unwrap().contains("quota_exceeded"));
+}
+
 /// agy 1.5.26's answer to `session/new`: its model list, and the same as two options.
 fn agy_session() -> Value {
     let listed = ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh"];
@@ -809,15 +863,15 @@ async fn a_scripted_runtime_never_starts_a_real_agent() {
     assert!(s.alerts.lock().unwrap().is_empty(), "and nobody is warned about it");
 }
 
-#[test]
-fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
+#[tokio::test]
+async fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths { home: home.path().to_path_buf() };
     let protected = nypi_core::protected::Protected::new(&paths, &[]);
     let off = nypi_core::sandbox::SandboxSettings { mode: nypi_core::sandbox::SandboxMode::Off, allow_env: vec![] };
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&off, &protected);
     let bin = home.path().join("agy");
-    std::fs::write(&bin, "").unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();
     let settings = AcpAgentSettings {
         binary: bin.display().to_string(),
         extra_args: vec!["--dangerously-skip-permissions".into(), "--yolo".into(), "--verbose".into()],
@@ -830,12 +884,13 @@ fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
         settings: &settings,
         sandbox: &sandbox,
         cwd: home.path().to_path_buf(),
-        task: Some(&TaskId("t-1".into())),
+        role: nypi_core::acp_worker::LaunchRole::Task(&TaskId("t-1".into())),
         own_keys: &own,
         // A sandbox asked for that this system lacks, with approvals on (decision D159).
         approval: nypi_core::inspector::ApprovalMode::Risky,
         sandbox_mode: nypi_core::sandbox::SandboxMode::Auto,
     })
+    .await
     .unwrap();
     let args: Vec<String> = launch.args.iter().map(|a| a.to_string_lossy().to_string()).collect();
     assert_eq!(
@@ -853,11 +908,12 @@ fn an_agent_starts_sandboxed_without_nypis_keys_or_flags_that_skip_questions() {
         settings: &missing,
         sandbox: &sandbox,
         cwd: home.path().to_path_buf(),
-        task: None,
+        role: nypi_core::acp_worker::LaunchRole::Check,
         own_keys: &own,
         approval: nypi_core::inspector::ApprovalMode::Risky,
         sandbox_mode: nypi_core::sandbox::SandboxMode::Off,
-    });
+    })
+    .await;
     assert!(refused.unwrap_err().contains("was not found"));
 }
 
@@ -874,6 +930,7 @@ async fn the_check_command_finds_an_agent_that_asks_and_holds_a_refusal() {
     ]);
     let folder = tempfile::tempdir().unwrap();
     let launch = AcpLaunch {
+        codex: None,
         program: "played".into(),
         args: vec![],
         env: vec![],
@@ -1095,6 +1152,7 @@ impl Driven {
         let worker = nypi_core::acp_worker::AcpWorker::new(nypi_core::acp_worker::AcpWorkerSetup {
             agent: "agy".into(),
             launch: AcpLaunch {
+                codex: None,
                 program: "played".into(),
                 args: vec![],
                 env: vec![],

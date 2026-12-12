@@ -131,10 +131,10 @@ pub struct SessionWants {
 }
 
 impl SessionWants {
-    /// What a task asks of the agent `name` (`tasks.agy`, or one under `tasks.acpAgents`).
+    /// What a task asks of the agent `name` (`tasks.agy`, `tasks.codex`, or one under `tasks.acpAgents`).
     pub fn for_task(name: &str, profile: &AcpAgentSettings) -> SessionWants {
         let at = match name {
-            "agy" => "tasks.agy".to_string(),
+            "agy" | "codex" => format!("tasks.{name}"),
             other => format!("tasks.acpAgents.{other}"),
         };
         let named =
@@ -396,7 +396,12 @@ mod tests {
                 }
             }
         });
-        let connection = AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind: Box::new(()) };
+        let connection = AcpConnection {
+            incoming: nypi_node::AcpInput::Registered(incoming),
+            outgoing,
+            mcp_servers: Vec::new(),
+            behind: Box::new(()),
+        };
         let (client, _incoming) = AcpClient::start(connection);
         (client, heard)
     }

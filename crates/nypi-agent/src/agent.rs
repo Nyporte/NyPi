@@ -74,6 +74,7 @@ pub enum QueueMode {
 /// Thread-safe FIFO of user messages waiting for a drain point.
 #[derive(Clone, Default)]
 pub struct MessageQueue {
+    ready: Arc<tokio::sync::Notify>,
     inner: Arc<Mutex<VecDeque<Message>>>,
     /// Shared by every clone, so a front end can change it while a run drains the queue.
     mode: Arc<Mutex<QueueMode>>,
@@ -81,7 +82,7 @@ pub struct MessageQueue {
 
 impl MessageQueue {
     pub fn new(mode: QueueMode) -> Self {
-        MessageQueue { inner: Arc::default(), mode: Arc::new(Mutex::new(mode)) }
+        MessageQueue { ready: Arc::default(), inner: Arc::default(), mode: Arc::new(Mutex::new(mode)) }
     }
 
     pub fn mode(&self) -> QueueMode {
@@ -94,13 +95,22 @@ impl MessageQueue {
 
     pub fn push(&self, message: Message) {
         self.inner.lock().unwrap().push_back(message);
+        self.ready.notify_one();
     }
 
     /// Put back what a drain took and the run did not get to, before whatever came since.
-    fn put_back(&self, messages: Vec<Message>) {
+    pub fn put_back(&self, messages: Vec<Message>) {
         let mut queue = self.inner.lock().unwrap();
         for message in messages.into_iter().rev() {
             queue.push_front(message);
+        }
+        self.ready.notify_one();
+    }
+
+    /// Wait for steering without periodically waking an idle driver. The consumer drains it.
+    pub async fn ready(&self) {
+        while self.is_empty() {
+            self.ready.notified().await;
         }
     }
 
@@ -181,7 +191,11 @@ impl AgentHandle {
     /// Begin a new abort scope, for a run and what prepares it, or for a job between runs (a
     /// compaction, the user's own command): what `abort` cancels from now on.
     pub fn begin_scope(&self) -> CancellationToken {
-        let token = CancellationToken::new();
+        self.use_scope(CancellationToken::new())
+    }
+
+    /// Install the token reserved at worker admission, including a cancellation while queued.
+    pub fn use_scope(&self, token: CancellationToken) -> CancellationToken {
         *self.cancel.lock().unwrap() = token.clone();
         token
     }

@@ -218,26 +218,26 @@ each device have the last word about itself.
   no durable jobs, no reattach, and no pairing, and those are what make a sleeping laptop or a phone in a pocket
   harmless.
 
-**Coding harnesses** (decision D110). A computer's node hosts the ACP agents its own settings name (agy, or any under
-`tasks.acpAgents`). The hub sends `acp_open` (session id, the harness's name, the folder, the task, and the Fabric
+**Coding harnesses** (D110, D163). A computer's node hosts agy, Codex and custom agents configured under
+`tasks.acpAgents`. Codex speaks app-server on that device. The hub sends `acp_open` (session id, the harness's name, the folder, the task, and the Fabric
 server's name and transport), never a program or a flag; the node starts the harness in its sandbox and answers
 `acp_opened` (with the ACP `McpServer` that reaches the task's Fabric endpoint) or `acp_open_failed`. The session's
-JSON-RPC lines travel as `acp_send` and `acp_recv`, its end as `acp_closed` (with the last of its stderr) or the hub's
-`acp_close`. The Fabric endpoint runs on the node's loopback for the session's life; what the harness asks of it comes
+JSON-RPC lines travel as numbered `acp_send` and `acp_delivery` frames, and its end as `acp_closed` (with the last
+of its stderr) or the hub's `acp_close`. The Fabric endpoint runs on the node's loopback for the session's life. What the harness asks of it comes
 to the hub as `fabric_request` and goes back as `fabric_response`, after the hub has judged and carried out the call.
-None of these is a word on a call: they are never acknowledged, journaled, or reattached. A session is the hub's, not
-a link's (decision D111): it carries on when its device's link is replaced (the relay by a direct link) or comes back
-within the reconnect grace, and ends only when the device stays away longer; the node stops a harness when its lease
-runs out with no link up. A frame for a session the hub does not know is answered `acp_close`, so a harness the hub
+The hub acknowledges each delivered line with `acp_ack`. During reconnect grace the node keeps unacknowledged
+output in memory, up to 1,024 frames and 16 MiB across sessions. This includes terminal replies and permission
+requests. Overflow closes the affected session. On reconnect the hub checks its stdin sequence with `acp_resume`.
+A mismatch leaves the prompt's outcome uncertain and ends that session. The node stops its harnesses when the
+lease expires. Older nodes use `acp_recv` and lose the session on disconnect. A frame for an unknown session is
+answered `acp_close`, so a harness the hub
 gave up on is stopped as soon as it speaks again, and a close that comes while a harness starts stops it. Each node
 declares, with each harness, how it reaches the Fabric endpoint (`mcpTransport`, from its own settings); the hub
 leaves that to the device. The model and thinking level a session is set to are the hub's to ask (`tasks.<agent>.model`
 and `thinking` of its own settings, decision D139), since the hub speaks the session; the node only carries it.
 
-**Delegated specialists.** A long piece of autonomous work is not driven call by call. Lucia delegates it to a
-specialist on that device (Codex, Claude Code), which the node starts as a durable job; its loop runs beside the
-files, its progress streams back as output, and its report is the result. A native specialist is a NyPi loop, so it
-runs in the hub and uses the place's node like any thread.
+**Delegated specialists.** A native specialist runs its NyPi loop at the hub and uses its task's node for device
+calls. A task assigned to a coding harness runs the harness beside the files on the chosen device.
 
 ## 8. Nodes differ: what each reports, and what the hub does with it
 

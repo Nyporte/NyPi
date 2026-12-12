@@ -63,6 +63,9 @@ impl CallResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Call {
+    /// Only a final result is consumed. Older clients receive progress by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
     /// New for every call: a node carries out an id once and never again.
     pub id: String,
     /// The ledger task it belongs to.
@@ -129,6 +132,9 @@ pub enum ToNode {
     /// started is the device's. With `fabric_server_name`, the node also serves the task's
     /// Fabric MCP endpoint on its loopback and says how the harness reaches it.
     AcpOpen {
+        /// This hub understands sequenced deliveries and acknowledges them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
         id: String,
         agent: String,
         cwd: String,
@@ -142,8 +148,21 @@ pub enum ToNode {
     },
     /// One line of ACP JSON-RPC for the harness's stdin.
     AcpSend {
+        /// Counts stdin frames handed to this session. Older hubs leave this zero.
+        #[serde(default)]
+        sequence: u64,
         id: String,
         line: String,
+    },
+    /// The hub took this numbered harness frame, including a duplicate after reconnect.
+    AcpAck {
+        id: String,
+        sequence: u64,
+    },
+    /// Check that a retained session still exists on this device after a link replacement.
+    AcpResume {
+        id: String,
+        sent: u64,
     },
     /// End the session: the harness and its endpoint are stopped.
     AcpClose {
@@ -164,7 +183,7 @@ pub enum ToNode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessDeclaration {
-    /// The profile's name: `agy`, or a name under `tasks.acpAgents` on that device.
+    /// The profile's name: `agy`, `codex`, or a name under `tasks.acpAgents` on that device.
     pub name: String,
     /// The protocol it speaks: `acp`.
     pub protocol: String,
@@ -349,6 +368,12 @@ pub enum FromNode {
         id: String,
         line: String,
     },
+    /// A retained JSON-RPC frame. The hub consumes each sequence once per session.
+    AcpDelivery {
+        id: String,
+        sequence: u64,
+        line: String,
+    },
     /// The harness ended, with the last of what it wrote to stderr.
     AcpClosed {
         id: String,
@@ -382,6 +407,7 @@ impl FromNode {
             | FromNode::Updated { .. }
             | FromNode::AcpOpened { .. }
             | FromNode::AcpOpenFailed { .. }
+            | FromNode::AcpDelivery { .. }
             | FromNode::AcpRecv { .. }
             | FromNode::AcpClosed { .. }
             | FromNode::FabricRequest { .. } => None,
@@ -393,6 +419,7 @@ impl FromNode {
         match self {
             FromNode::AcpOpened { id, .. }
             | FromNode::AcpOpenFailed { id, .. }
+            | FromNode::AcpDelivery { id, .. }
             | FromNode::AcpRecv { id, .. }
             | FromNode::AcpClosed { id, .. } => Some(id),
             FromNode::FabricRequest { session_id, .. } => Some(session_id),
@@ -459,6 +486,7 @@ mod tests {
     #[test]
     fn calls_and_what_comes_back_keep_their_wire_shape() {
         let call = ToNode::Call(Call {
+            quiet: false,
             id: "c-1".into(),
             task: Some("t-9".into()),
             tool: "bash".into(),
@@ -526,6 +554,7 @@ mod tests {
     #[test]
     fn acp_sessions_and_fabric_requests_keep_their_wire_shape() {
         let open = ToNode::AcpOpen {
+            replay: false,
             id: "a-1".into(),
             agent: "agy".into(),
             cwd: "/srv/app".into(),
@@ -545,7 +574,7 @@ mod tests {
             serde_json::from_value(json!({ "type": "acp_open", "id": "a-2", "agent": "agy", "cwd": "/" })).unwrap();
         assert!(matches!(bare, ToNode::AcpOpen { fabric_server_name: None, fabric_transport: None, .. }));
         for message in [
-            ToNode::AcpSend { id: "a-1".into(), line: "{}".into() },
+            ToNode::AcpSend { sequence: 1, id: "a-1".into(), line: "{}".into() },
             ToNode::AcpClose { id: "a-1".into() },
             ToNode::FabricResponse {
                 session_id: "a-1".into(),

@@ -21,8 +21,8 @@ per-user name (the default is **Lucia**). It started as a reimplementation of [P
   of you learned from your own words, and reflections after tasks.
 - **Goals and schedules**: goals with campaigns and reviews, reminders, recurring tasks, condition triggers, and idle
   time spent on what is due.
-- **Specialists and tools**: native specialists and external agent CLIs (Codex, Claude Code), MCP servers (stdio and
-  HTTP), and your own programs as tools.
+- **Specialists and tools** include native specialists, the built-in Codex and Antigravity (`agy`) runners,
+  custom ACP agents, MCP servers over stdio or HTTP, and command tools.
 - **Safety**: an Inspector with an append-only audit log, a guard, approvals for risky calls, the OS sandbox (Seatbelt
   on macOS, bubblewrap on Linux), protected paths no tool can read or write, and a secret store whose values the
   model never sees.
@@ -71,6 +71,10 @@ nypi -p "summarize README.md"
 ```bash
 nypi hub up                  # keep Lucia running, with the board, as a service
 ```
+
+With Codex installed and signed in, `nypi acp check codex` checks a session, a streamed reply, and access to the
+task's Fabric tools. Set `tasks.defaultRunner` or `principal.runner` to `"codex"` in your settings to use it
+for workers or the Principal. Board Settings shows the latest check and Health shows external harness usage.
 
 A second machine on the same network joins the hub, and shows a code you confirm on the hub:
 

@@ -625,6 +625,7 @@ async fn observe_on_device(
     let node = devices.node(&remote.device).ok()?;
     let id = format!("c-{}", uuid::Uuid::now_v7().simple());
     let call = Call {
+        quiet: false,
         id: id.clone(),
         task: None,
         tool: "bash".into(),

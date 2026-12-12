@@ -13,6 +13,7 @@ use crate::brain::ReviewOutcome;
 pub struct SettingsView {
     pub models: Vec<ModelSetting>,
     pub catalog: Vec<ModelChoice>,
+    pub harnesses: Vec<HarnessHealth>,
     /// The thinking levels there are, lowest first.
     pub levels: Vec<String>,
     pub prompts: Vec<PromptSetting>,
@@ -20,6 +21,35 @@ pub struct SettingsView {
     /// The Global Duty Review (`globalReview`, decision D145): its one switch, and what it does.
     #[serde(default)]
     pub global_review: GlobalReviewSetting,
+}
+
+/// Local configuration and the latest explicit end-to-end check, when one was performed.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessHealth {
+    pub name: String,
+    pub binary: String,
+    pub readiness: HarnessReadiness,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<HarnessCheck>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HarnessReadiness {
+    Disabled,
+    Missing,
+    Installed,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessCheck {
+    pub at: String,
+    pub passed: bool,
 }
 
 /// The Global Duty Review on the Settings page (decision D145): the one switch there is to set,

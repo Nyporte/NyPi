@@ -175,7 +175,10 @@ impl Runner {
         }
         let base = Duration::from_secs(principal.fallback_cooldown_seconds);
         let fallback = principal.fallback_to_native;
-        if fallback && self.standing.lock().unwrap().pause_left(&name, base, Instant::now()).is_some() {
+        if activation.acp.is_none()
+            && fallback
+            && self.standing.lock().unwrap().pause_left(&name, base, Instant::now()).is_some()
+        {
             return None;
         }
         let profile = settings.tasks.acp_agent(&name).cloned().unwrap_or_default();
@@ -273,20 +276,14 @@ impl Runner {
         }
     }
 
-    /// The agent failed `activation`. The program is let go, so it starts afresh when it is tried
-    /// again. With a fallback it is left alone for a while, the sessions it holds for suspended
-    /// activations are given up for NyPi's own loop, and the user is told once per outage.
+    /// Record this activation's failure. New activations observe the cooldown; sessions that
+    /// were suspended in the same live process keep their own turn histories.
     pub(super) fn agent_failed(&mut self, acp: &Acp, activation: &Activation, native: &str, why: &str) {
         let agent = &acp.plan.agent;
         let why = one_line(&self.logs.scrubber.scrub(why), WHY_CHARS);
-        if let Some(warm) = self.warm.as_mut() {
-            warm.let_go();
-        }
+        // Session failures leave the other activations on their own sessions. Open checks transport liveness.
         let (mut failures, mut first) = (0, false);
         if acp.fallback {
-            for waiting in self.suspended.iter_mut().filter(|waiting| waiting.acp.is_some()) {
-                (waiting.acp, waiting.native) = (None, true);
-            }
             let mut standing = self.standing.lock().unwrap();
             first = standing.failed(agent, why.clone(), Instant::now());
             failures = standing.failures;

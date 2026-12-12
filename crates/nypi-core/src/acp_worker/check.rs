@@ -13,6 +13,31 @@ use super::PROTOCOL_VERSION;
 use super::translate::chunk_text;
 use crate::acp::{AcpClient, AcpConnector, AcpLaunch, Incoming};
 
+/// A completed local check. Keep only its typed outcome, never output from a harness.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct HarnessCheck {
+    pub agent: String,
+    pub at: String,
+    pub passed: bool,
+}
+
+impl HarnessCheck {
+    fn path(paths: &crate::config::Paths) -> std::path::PathBuf {
+        paths.home.join("run/harness-checks.jsonl")
+    }
+
+    pub fn record(paths: &crate::config::Paths, agent: String, passed: bool) -> std::io::Result<()> {
+        crate::jsonl::append(&Self::path(paths), &Self { agent, at: chrono::Utc::now().to_rfc3339(), passed })
+    }
+
+    pub fn latest(paths: &crate::config::Paths) -> std::io::Result<std::collections::HashMap<String, Self>> {
+        Ok(crate::jsonl::records::<Self>(&Self::path(paths))?
+            .iter()
+            .map(|check| (check.agent.clone(), check.clone()))
+            .collect())
+    }
+}
+
 /// One line of `nypi acp check`: what was checked and whether it held.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckLine {

@@ -188,7 +188,12 @@ impl Agent {
                 let (say, incoming) = mpsc::unbounded_channel();
                 let (outgoing, heard) = mpsc::unbounded_channel();
                 tokio::spawn(agent.serve(heard, say));
-                Ok(AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind: Box::new(()) })
+                Ok(AcpConnection {
+                    incoming: nypi_node::AcpInput::Registered(incoming),
+                    outgoing,
+                    mcp_servers: Vec::new(),
+                    behind: Box::new(()),
+                })
             })
         })
     }
@@ -944,31 +949,33 @@ async fn an_agent_that_fails_half_way_leaves_what_it_did() {
     assert!(handover.contains("overloaded") && handover.contains("Do not make a call again"), "{handover}");
 }
 
-/// A suspended activation whose session died with the program comes back on NyPi's own loop, with
-/// its steps and what was decided meanwhile.
+/// A turn-level limit or RPC error in P0 leaves the suspended activation on its own warm thread.
 #[tokio::test]
-async fn a_suspended_activation_goes_on_natively_when_its_session_is_gone() {
-    let agent = Agent::new(|prompt: Prompt| async move {
-        if prompt.session == "s1" {
-            prompt.call("goals", json!({ "action": "list" })).await;
-            prompt.think("which is next?");
-            return prompt.held().await;
-        }
-        prompt.call("conclude_activation", noted("a date is needed")).await;
-        // Gone right after the user's answer was had.
-        Err("crashed")
-    });
-    let native = native();
-    let planes = Planes::start(Some(&agent), &native, json!({}));
-    let event = planes.fires("Review the goals.");
-    until("its step", || planes.tools(&event) == ["goals"]).await;
-    let user = planes.asks("Plan me a flight");
-    assert_eq!(planes.decided(&user).await.disposition, "noted_only: a date is needed");
-    assert_eq!(planes.decided(&event).await.disposition, "noted_only: the native way");
-    let request = &native.requests()[0];
-    assert!(request.messages.iter().any(|message| matches!(message, Message::ToolResult(_))), "its steps are kept");
-    let last = users(request).pop().unwrap();
-    assert!(last.contains("<resumption_delta>") && last.contains("Plan me a flight"), "{last}");
+async fn a_failed_sibling_preserves_the_review_session() {
+    for ending in [Ok("max_tokens"), Ok("max_turn_requests"), Ok("quota_exceeded"), Err("turn error")] {
+        let agent = Agent::new(move |prompt: Prompt| async move {
+            if prompt.session == "s1" {
+                if prompt.text.contains("<resumption_delta>") {
+                    prompt.call("conclude_activation", noted("review finished")).await;
+                    return Ok("end_turn");
+                }
+                prompt.call("goals", json!({ "action": "list" })).await;
+                return prompt.held().await;
+            }
+            prompt.call("conclude_activation", noted("a date is needed")).await;
+            ending
+        });
+        let native = never();
+        let planes = Planes::start(Some(&agent), &native, json!({}));
+        let review =
+            planes.chat.principal().wake(Trigger::Idle { why: "manual".into(), digest: String::new() }).unwrap();
+        until("its step", || planes.tools(&review) == ["goals"]).await;
+        let user = planes.asks("Plan me a flight");
+        assert_eq!(planes.decided(&user).await.disposition, "noted_only: a date is needed");
+        assert_eq!(planes.decided(&review).await.disposition, "noted_only: review finished");
+        agent.log(|log| assert_eq!((log.launches.len(), log.opened), (1, 2)));
+        assert!(native.requests().is_empty());
+    }
 }
 
 /// The same when the program ends while the activation waits, with nothing else wrong: that it is

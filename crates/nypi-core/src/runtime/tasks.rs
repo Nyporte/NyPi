@@ -46,6 +46,7 @@ impl Runtime {
         if let Some(connector) = self.made_from.acp.clone() {
             let cwd = self.folder_at(focus.as_ref());
             let launch = crate::acp::AcpLaunch {
+                codex: None,
                 program: name.into(),
                 args: Vec::new(),
                 env: Vec::new(),
@@ -83,6 +84,7 @@ impl Runtime {
         let connector =
             node_connector(node, name, folder.clone(), task.cloned(), server.clone(), transport, session.clone());
         let launch = crate::acp::AcpLaunch {
+            codex: None,
             program: name.into(),
             args: Vec::new(),
             env: Vec::new(),
@@ -284,6 +286,15 @@ impl Runtime {
     /// and the run picks up from the session's transcript. Past `RESTART_LIMIT` attempts the task
     /// fails instead, so work that keeps killing the process ends.
     pub async fn resume_task(&mut self, id: &TaskId, sink: &RuntimeSink) -> anyhow::Result<RunOutcome> {
+        self.resume_in_scope(id, CancellationToken::new(), sink).await
+    }
+
+    pub(super) async fn resume_in_scope(
+        &mut self,
+        id: &TaskId,
+        cancel: CancellationToken,
+        sink: &RuntimeSink,
+    ) -> anyhow::Result<RunOutcome> {
         let record = self.ledger.get(id).ok_or_else(|| anyhow!("No task {id} in the ledger"))?;
         if record.session_id != self.session_id() {
             return Err(anyhow!("Task {id} belongs to another session; open that session to resume it"));
@@ -330,6 +341,7 @@ impl Runtime {
         let request = RunRequest {
             task: Some(id.clone()),
             round: record.round,
+            cancel: Some(cancel),
             workspace: record.workspace.clone(),
             goal: record.goal_id.clone(),
             activation: record.spawned_by_activation.clone(),
@@ -374,6 +386,7 @@ impl Runtime {
         }
         // A reply cut off mid-stream ends in an aborted or errored message; it is not replayed.
         if let Some(Message::Assistant(last)) = self.agent.messages.last()
+            && last.api != "acp"
             && matches!(last.stop_reason, StopReason::Error | StopReason::Aborted)
         {
             self.agent.messages.pop();
@@ -383,7 +396,10 @@ impl Runtime {
             // The reply was complete; only its end state was lost.
             Some(Message::Assistant(last)) if last.tool_calls().is_empty() => {
                 let last = last.clone();
-                let status = status::parse(&last.text()).unwrap_or_else(|| status::synthesize(Some(&last)));
+                let status = (last.stop_reason == StopReason::Stop)
+                    .then(|| status::parse(&last.text()))
+                    .flatten()
+                    .unwrap_or_else(|| status::synthesize(Some(&last)));
                 let continuing = status.kind == status::StatusKind::Continuing;
                 let wake = if continuing { self.continuations() } else { Vec::new() };
                 if continuing && wake.is_empty() && self.settings.max_continuations > 0 {

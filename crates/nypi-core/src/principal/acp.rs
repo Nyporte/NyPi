@@ -170,6 +170,7 @@ impl Daemon {
             .tempdir()
             .map_err(|error| format!("no folder for {agent} to run in: {error}"))?;
         let launch = AcpLaunch {
+            codex: None,
             program: agent.into(),
             args: Vec::new(),
             env: Vec::new(),
@@ -565,6 +566,7 @@ impl AcpSession {
                 // How it ended does not matter, only that it did; a connection gone is found next.
                 Ok(_) => None,
                 Err(_) => {
+                    self.daemon.client.terminate();
                     let agent = &self.daemon.agent;
                     Some(End::Failed(format!("{agent} did not end the turn it was asked to stop")))
                 }
@@ -599,6 +601,7 @@ impl AcpSession {
             Stopped,
             Closed,
             Failed(String),
+            Quiet,
             Answered(Result<Value, String>),
         }
         let ended = loop {
@@ -635,7 +638,7 @@ impl AcpSession {
                 }
                 _ = until(closing), if running.is_none() => break Break::Closed,
                 _ = tokio::time::sleep_until(heard + QUIET), if running.is_none() => {
-                    break Break::Failed(format!("{} said nothing for {} s", daemon.agent, QUIET.as_secs()));
+                    break Break::Quiet;
                 }
                 done = &mut answer => {
                     break Break::Answered(done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}"))));
@@ -670,6 +673,13 @@ impl AcpSession {
                 self.stopping = Some(answer);
                 (late.map_or(End::Stopped, scrubbed), Usage::default())
             }
+            Break::Quiet => {
+                // A quiet turn may still answer cancellation; reset its process only if wedged.
+                if tokio::time::timeout(CANCEL_GRACE, &mut answer).await.is_err() {
+                    daemon.client.terminate();
+                }
+                (scrubbed(format!("{} said nothing for {} s", daemon.agent, QUIET.as_secs())), Usage::default())
+            }
             Break::Failed(why) => (scrubbed(why), Usage::default()),
             Break::Closed => {
                 let usage = match tokio::time::timeout(CUT_GRACE, &mut answer).await {
@@ -685,10 +695,10 @@ impl AcpSession {
             Break::Answered(Err(error)) => (scrubbed(late.unwrap_or(error)), Usage::default()),
             Break::Answered(Ok(answer)) => {
                 let usage = usage_of(&answer["usage"]);
-                let end = match answer["stopReason"].as_str().unwrap_or("end_turn") {
+                let end = match crate::acp::TurnStop::read(&answer) {
                     _ if late.is_some() => scrubbed(late.unwrap_or_default()),
-                    "end_turn" => End::Done,
-                    other => scrubbed(format!("{} ended its turn early ({other})", daemon.agent)),
+                    crate::acp::TurnStop::EndTurn => End::Done,
+                    _ => scrubbed(format!("{} ended its turn early ({})", daemon.agent, answer["stopReason"])),
                 };
                 (end, usage)
             }

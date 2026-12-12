@@ -543,7 +543,7 @@ async fn a_send_back_reconnects_and_the_fabric_serves_the_new_round() {
     s.pool.start(on_vps("Read the notes"), PulseSource::module("test"), None).await.unwrap();
     let (task, outcome) = settled(&mut s.events).await;
     let first = s.pool.settled(&task, &outcome).unwrap();
-    s.pool.continue_task(&task.0, "Read them again.", 2, PulseSource::module("test"), None).unwrap();
+    s.pool.continue_task(&task.0, "Read them again.", 2, PulseSource::module("test"), None).await.unwrap();
     let (_, outcome) = settled(&mut s.events).await;
     let second = s.pool.settled(&task, &outcome).unwrap();
     assert_eq!(first.task, second.task, "one task, round after round (decision D129)");
@@ -702,4 +702,18 @@ async fn a_fabric_call_with_streamed_arguments_finds_its_record() {
     assert_eq!((step.fabric.as_deref(), step.device.as_deref()), (Some("nypi_read"), Some("laptop")));
     assert!(step.output.contains("the deploy key is"), "{}", step.output);
     assert_eq!(step.arguments["path"], json!(notes), "{}", step.arguments);
+}
+
+/// A dispatched remote prompt can call Fabric without emitting a single ACP update before EOF.
+#[tokio::test]
+async fn dispatch_without_a_reply_never_starts_a_second_harness() {
+    let mut s = setup(&FauxProvider::new(vec![]));
+    let path = s.laptop_work.path().join("notes.txt");
+    *s.agent.prompts.lock().unwrap() =
+        [vec![Step::Mcp("nypi_read", json!({"device":"laptop","path":path})), Step::Exit]].into();
+    s.pool.start(on_vps("Read once"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    assert_eq!(outcome.unwrap().final_stop, Some(nypi_ai::StopReason::Error));
+    let seen = s.agent.seen.lock().unwrap();
+    assert_eq!((seen.spawned, seen.mcp_results.len()), (1, 1));
 }

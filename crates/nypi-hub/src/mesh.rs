@@ -14,7 +14,8 @@ use nypi_mesh::relay::RelayConfig;
 /// the coding agents on it, and the port its router forwards. All else of the user's (approvals,
 /// trusted credentials, channels, the board, the fabric, the default runner) comes with the hub's
 /// state. `envFiles` are put together in `state::promote`.
-const MACHINE_SETTINGS: &[&str] = &["sandbox", "relay", "update", "tasks.agy", "tasks.acpAgents", "hub.publicAddress"];
+const MACHINE_SETTINGS: &[&str] =
+    &["sandbox", "relay", "update", "tasks.agy", "tasks.codex", "tasks.acpAgents", "hub.publicAddress"];
 
 /// Where this computer's own value goes first, and the hub's stands when it has none: the entry as
 /// it is reached from here, the folder to work in, and the addresses to listen on (dropped, a hub

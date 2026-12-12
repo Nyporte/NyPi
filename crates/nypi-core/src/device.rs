@@ -134,7 +134,7 @@ impl LocalHarnessHost {
     /// The variables NyPi's own provider keys live in, which a harness is never given: every
     /// provider's, and any `apiKeyEnv` the user's `models.json` names. Read again only when that
     /// file changed, never by loading the whole model catalog.
-    fn own_keys(&self) -> std::collections::HashSet<String> {
+    pub fn own_keys(&self) -> std::collections::HashSet<String> {
         let file = self.paths.models();
         let stamp = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
         let mut cached = self.own_keys.lock().unwrap();
@@ -209,11 +209,12 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
             settings: profile,
             sandbox: &sandbox,
             cwd: folder.to_path_buf(),
-            task: task.as_ref(),
+            role: task.as_ref().map_or(crate::acp_worker::LaunchRole::Principal, crate::acp_worker::LaunchRole::Task),
             own_keys: &own_keys,
             approval: settings.approval.mode,
             sandbox_mode: settings.sandbox.mode,
-        })?;
+        })
+        .await?;
         crate::acp::spawn(&launch)
     }
 }
@@ -380,8 +381,14 @@ mod tests {
 
     async fn call(node: &Node, id: &str, tool: &str, arguments: Value, folder: &Path) -> FromNode {
         let (events, mut heard) = mpsc::unbounded_channel();
-        let call =
-            Call { id: id.into(), task: None, tool: tool.into(), arguments, folder: folder.display().to_string() };
+        let call = Call {
+            quiet: false,
+            id: id.into(),
+            task: None,
+            tool: tool.into(),
+            arguments,
+            folder: folder.display().to_string(),
+        };
         node.call(call, events).await;
         std::iter::from_fn(|| heard.try_recv().ok()).last().expect("an answer")
     }

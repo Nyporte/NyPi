@@ -11,6 +11,8 @@ use super::*;
 /// the ledger's origin, and a task of its own.
 #[derive(Clone, Debug, Default)]
 pub struct RunRequest {
+    /// Issued with the request, so an abort between admission and preparation reaches this run.
+    pub cancel: Option<CancellationToken>,
     /// The id the run's task is recorded under, when whoever starts it has already named it.
     pub task: Option<TaskId>,
     /// A send-back round of `task` (decision D129): the task is in the ledger already, and this
@@ -130,13 +132,14 @@ impl Runtime {
     /// stops whatever prepares the run (a compaction) and the run itself.
     pub(super) fn begin_run(&mut self, request: RunRequest, asked: &str) -> RunScope {
         let focus = self.place.focus_of(request.focus.clone());
+        let cancel = self.agent.handle().use_scope(request.cancel.clone().unwrap_or_default());
         let request = RunRequest { focus: focus.clone(), ..request };
         *self.run.lock().unwrap() = RunState { request, asked: asked.to_string(), ..Default::default() };
         // What the approval reviewer reads as the task the user wants (decision D109), for this
         // run alone, a resumed one included (decision D131).
         let context: String = asked.chars().take(4000).collect();
         self.inspector.set_task_context(&context);
-        RunScope { cancel: self.agent.handle().begin_scope(), focus }
+        RunScope { cancel, focus }
     }
 
     /// The run is over: nothing of its request is left for the next, nor its prompt for an
@@ -278,7 +281,7 @@ impl Runtime {
                 );
                 self.prompt_caused(message, pulse, request, sink).await
             }
-            Job::Resume(task) => self.resume_task(task, sink).await,
+            Job::Resume(task) => self.resume_in_scope(task, request.cancel.unwrap_or_default(), sink).await,
             Job::Sourced { text, source, cause } => {
                 let pulse = self.bus.publish(
                     source.clone(),
@@ -323,7 +326,7 @@ impl Runtime {
             self.sync_transcript();
         }
         let mut new_messages = self.run_agent(message, scope, sink).await;
-        if let Some(recovery) = self.recovery_for(&new_messages) {
+        if model && let Some(recovery) = self.recovery_for(&new_messages) {
             new_messages.extend(self.recover(recovery, scope, sink).await);
         }
         let main_answer = last_text(&new_messages);
@@ -464,6 +467,10 @@ impl Runtime {
     /// and in the returned messages; providers never replay an errored reply (transform.rs).
     async fn run_agent(&mut self, prompt: Option<Message>, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
         let mut added = self.run_agent_once(prompt, scope, sink).await;
+        // A coding harness owns its turn. Retrying a provider-looking diagnostic could repeat device effects.
+        if matches!(self.driver, Driver::Acp(_)) {
+            return added;
+        }
         let mut batch = 0;
         loop {
             let retry = self.retry.clone();

@@ -403,10 +403,12 @@ pub struct TaskSettings {
     /// it is reviewed anyway.
     pub batch_hold_seconds: u64,
     /// Where a task the Principal starts runs when its brief does not say (decision D109):
-    /// `native`, or the name of an ACP agent (`agy`, or one under `acpAgents`).
+    /// `native`, or the name of an ACP agent (`agy`, `codex`, or one under `acpAgents`).
     pub default_runner: WorkerRunner,
     /// The Antigravity CLI, the ACP agent NyPi knows out of the box (decision D109).
     pub agy: AcpAgentSettings,
+    /// Codex uses the app-server protocol on its device.
+    pub codex: AcpAgentSettings,
     /// More agents that speak the Agent Client Protocol, by the name a brief's `runner` uses.
     pub acp_agents: std::collections::BTreeMap<String, AcpAgentSettings>,
     /// What NyPi's task-scoped Fabric MCP server offers an ACP agent (decision D110).
@@ -443,6 +445,7 @@ impl Default for TaskSettings {
             batch_hold_seconds: 900,
             default_runner: WorkerRunner::Acp("agy".into()),
             agy: AcpAgentSettings::agy(),
+            codex: AcpAgentSettings::codex(),
             acp_agents: Default::default(),
             fabric: FabricSettings::default(),
         }
@@ -450,18 +453,19 @@ impl Default for TaskSettings {
 }
 
 impl TaskSettings {
-    /// The ACP agent named `name`: `agy`, or one the user set up under `acpAgents`.
+    /// The ACP agent named `name`: `agy`, `codex`, or one the user set up under `acpAgents`.
     pub fn acp_agent(&self, name: &str) -> Option<&AcpAgentSettings> {
         match name {
             "agy" => Some(&self.agy),
+            "codex" => self.acp_agents.get(name).or(Some(&self.codex)),
             other => self.acp_agents.get(other),
         }
     }
 
     /// The names a brief's `runner` may take besides `auto` and `native`.
     pub fn acp_agent_names(&self) -> Vec<String> {
-        let mut names = vec!["agy".to_string()];
-        names.extend(self.acp_agents.keys().filter(|name| name.as_str() != "agy").cloned());
+        let mut names = vec!["agy".to_string(), "codex".to_string()];
+        names.extend(self.acp_agents.keys().filter(|name| !matches!(name.as_str(), "agy" | "codex")).cloned());
         names
     }
 }
@@ -524,6 +528,8 @@ impl<'de> Deserialize<'de> for WorkerRunner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AcpAgentSettings {
+    /// The protocol the executable speaks on stdio.
+    pub protocol: HarnessProtocol,
     pub enabled: bool,
     /// The program: a name looked up on `PATH`, or a path.
     pub binary: String,
@@ -567,10 +573,20 @@ pub struct AcpAgentSettings {
     pub thinking: Option<String>,
 }
 
+/// Custom agents speak ACP unless explicitly configured for the Codex protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HarnessProtocol {
+    #[default]
+    Acp,
+    Codex,
+}
+
 impl Default for AcpAgentSettings {
     fn default() -> Self {
         AcpAgentSettings {
             enabled: true,
+            protocol: HarnessProtocol::Acp,
             binary: String::new(),
             args: Vec::new(),
             sandbox: true,
@@ -591,6 +607,17 @@ impl Default for AcpAgentSettings {
 }
 
 impl AcpAgentSettings {
+    /// Codex exposes its local account and models through app-server over stdio.
+    pub fn codex() -> Self {
+        Self {
+            binary: "codex".into(),
+            args: vec!["app-server".into()],
+            protocol: HarnessProtocol::Codex,
+            mcp_transport: nypi_node::proto::FabricTransport::Http,
+            ..Self::default()
+        }
+    }
+
     /// The Antigravity CLI as its version 1.5 is started (checked with `nypi acp check agy`).
     pub fn agy() -> AcpAgentSettings {
         AcpAgentSettings {

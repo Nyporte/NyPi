@@ -557,7 +557,7 @@ pub(crate) enum AcpCommand {
     List,
     /// Start an agent as a task would and check it works as NyPi uses it (run after it updates).
     Check {
-        /// The agent: agy, or one under tasks.acpAgents; the default runner when left out.
+        /// The agent: agy, codex, or one under tasks.acpAgents; the default runner when left out.
         agent: Option<String>,
         /// Also check that it asks before writing a file and that a refusal holds.
         #[arg(long)]

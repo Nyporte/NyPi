@@ -298,6 +298,7 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 59. Task-scoped schedule ownership and crash-safe handoff (D160). Each worker round keeps its successful schedule adds. The hub recovers outstanding occurrences and the watchdog closes a wait on durable prompt acceptance. | B6, A4, A6 | done |
 | 60. Write-ahead acceptance and honest log reads (D161). Tasks and persistent nodes sync before execution. The single hub recovers accepted activations and held reviews under their original ids. Brain and audit reads surface storage errors. | B6, A4, A6 | done |
 | 61. Addressable decisions and end-to-end input focus (D162). Answer or dismiss one question by turn id. Preserve each input’s device, folder and attachments through Chat and task dispatch. | A4, A5, B6 | done |
+| 62. Transport replay safety, shared task capacity, session-scoped ACP faults, Codex app-server and harness health (D163). | A4, A5, B6 | done |
 
 ## Open items
 

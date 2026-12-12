@@ -97,12 +97,35 @@ pub struct FabricIncoming {
 /// The answer to a `FabricIncoming`, by its `req_id`.
 pub type FabricReply = (String, Option<Value>, Option<FabricError>);
 
+/// Hosted stdout applies backpressure before reading the next bounded line. Hub sessions
+/// receive frames already ordered and acknowledged by their link register.
+pub enum AcpInput {
+    Hosted(mpsc::Receiver<AcpIncoming>),
+    Registered(mpsc::UnboundedReceiver<AcpIncoming>),
+}
+
+impl AcpInput {
+    pub async fn recv(&mut self) -> Option<AcpIncoming> {
+        match self {
+            Self::Hosted(input) => input.recv().await,
+            Self::Registered(input) => input.recv().await,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<AcpIncoming, mpsc::error::TryRecvError> {
+        match self {
+            Self::Hosted(input) => input.try_recv(),
+            Self::Registered(input) => input.try_recv(),
+        }
+    }
+}
+
 /// An ACP session on a node, as the hub holds it: lines both ways, the endpoint's requests and
 /// their answers. Dropping it ends the session (the harness is stopped).
 pub struct NodeAcpSession {
     /// The ACP `McpServer` for `session/new`, when the endpoint was asked for.
     pub mcp_server: Option<McpServerConfig>,
-    pub rx_lines: mpsc::UnboundedReceiver<AcpIncoming>,
+    pub rx_lines: AcpInput,
     pub tx_lines: mpsc::UnboundedSender<String>,
     pub rx_fabric: mpsc::UnboundedReceiver<FabricIncoming>,
     pub tx_fabric: mpsc::UnboundedSender<FabricReply>,
@@ -112,7 +135,7 @@ pub struct NodeAcpSession {
 impl NodeAcpSession {
     pub fn new(
         mcp_server: Option<McpServerConfig>,
-        rx_lines: mpsc::UnboundedReceiver<AcpIncoming>,
+        rx_lines: AcpInput,
         tx_lines: mpsc::UnboundedSender<String>,
         rx_fabric: mpsc::UnboundedReceiver<FabricIncoming>,
         tx_fabric: mpsc::UnboundedSender<FabricReply>,
@@ -162,11 +185,12 @@ pub(crate) async fn host_session(
     let killer = Arc::new(Mutex::new(killer));
     let tail = Tail::default();
     let mut tasks = Vec::new();
-    if let Some(stderr) = stderr {
-        tasks.push(tokio::spawn(tail.clone().keep(stderr)));
-    }
-    let (to_hub, rx_lines) = mpsc::unbounded_channel::<AcpIncoming>();
+    let mut stderr_reader =
+        stderr.map(|stderr| tokio_util::task::AbortOnDropHandle::new(tokio::spawn(tail.clone().keep(stderr))));
+    let (to_hub, rx_lines) = mpsc::channel::<AcpIncoming>(1);
+    let ended = tokio_util::sync::CancellationToken::new();
     {
+        let (ended, to_hub) = (ended.clone(), to_hub.clone());
         let tail = tail.clone();
         tasks.push(tokio::spawn(async move {
             let mut lines = Lines::new(BufReader::new(reader), HARNESS_LINE);
@@ -174,7 +198,7 @@ pub(crate) async fn host_session(
             let reason = loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
-                        if to_hub.send(AcpIncoming::Line(line)).is_err() {
+                        if to_hub.send(AcpIncoming::Line(line)).await.is_err() {
                             return;
                         }
                     }
@@ -183,20 +207,31 @@ pub(crate) async fn host_session(
                 }
             };
             // Its stderr may still be arriving: a moment for the last lines.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            ended.cancel();
+            if let Some(reader) = stderr_reader.as_mut() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(50), reader).await;
+            }
             let text = tail.text();
             let stderr_tail = (!text.trim().is_empty()).then_some(text);
-            let _ = to_hub.send(AcpIncoming::Closed { reason: Some(reason), stderr_tail });
+            let _ = to_hub.send(AcpIncoming::Closed { reason: Some(reason), stderr_tail }).await;
         }));
     }
     let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();
     tasks.push(tokio::spawn(async move {
         let mut writer = writer;
-        while let Some(line) = outgoing.recv().await {
+        while let Some(line) = tokio::select! { biased; _ = ended.cancelled() => None, line = outgoing.recv() => line }
+        {
             if writer.write_all(line.as_bytes()).await.is_err()
                 || writer.write_all(b"\n").await.is_err()
                 || writer.flush().await.is_err()
             {
+                // A partial write may have reached the process. Close the session without replay.
+                let _ = to_hub
+                    .send(AcpIncoming::Closed {
+                        reason: Some("harness stdin closed during dispatch".into()),
+                        stderr_tail: None,
+                    })
+                    .await;
                 break;
             }
         }
@@ -217,7 +252,7 @@ pub(crate) async fn host_session(
             kill();
         }
     });
-    Ok(NodeAcpSession::new(mcp_server, rx_lines, tx_lines, rx_fabric, tx_fabric, close))
+    Ok(NodeAcpSession::new(mcp_server, AcpInput::Hosted(rx_lines), tx_lines, rx_fabric, tx_fabric, close))
 }
 
 #[cfg(test)]

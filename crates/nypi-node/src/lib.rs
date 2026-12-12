@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 pub use harness::{
-    AcpIncoming, AcpOpenRequest, FabricIncoming, FabricReply, HarnessHost, HarnessProcess, NodeAcpSession,
+    AcpIncoming, AcpInput, AcpOpenRequest, FabricIncoming, FabricReply, HarnessHost, HarnessProcess, NodeAcpSession,
 };
 pub use nypi_node_proto as proto;
 use nypi_node_proto::{Call, CallResult, FromNode, Identity, Report, ToolDeclaration};
@@ -46,13 +46,20 @@ pub struct CallContext {
     pub folder: String,
     /// Cancelled when the hub withdraws the call.
     pub cancel: CancellationToken,
-    events: mpsc::UnboundedSender<FromNode>,
+    events: Option<mpsc::UnboundedSender<FromNode>>,
 }
 
 impl CallContext {
+    /// Quiet calls do not need to construct or translate partial output.
+    pub fn observes_progress(&self) -> bool {
+        self.events.is_some()
+    }
+
     /// Say what the call has produced so far.
     pub fn output(&self, partial: CallResult) {
-        let _ = self.events.send(FromNode::Output { id: self.id.clone(), partial });
+        if let Some(events) = &self.events {
+            let _ = events.send(FromNode::Output { id: self.id.clone(), partial });
+        }
     }
 }
 
@@ -140,6 +147,8 @@ pub(crate) enum ActiveAcp {
     },
     Running {
         serial: u64,
+        received: u64,
+        mcp_server: Option<proto::McpServerConfig>,
         tx_lines: mpsc::UnboundedSender<String>,
         tx_fabric: mpsc::UnboundedSender<FabricReply>,
         stop: CancellationToken,
@@ -209,7 +218,7 @@ pub struct Node {
     running: Mutex<HashMap<String, CancellationToken>>,
     /// Where a call's messages go now: the link that is up, which may not be the one the call
     /// came on (`link::serve`).
-    current: Mutex<Option<mpsc::UnboundedSender<FromNode>>>,
+    current: Mutex<Option<link::Output>>,
     /// Counts the links served, so a link that ended can tell whether another took its place.
     links: std::sync::atomic::AtomicU64,
     /// Told what the hub says of itself (`ToNode::Hub`): its epoch, its direct addresses, and the
@@ -228,6 +237,7 @@ pub struct Node {
     /// How this device starts its coding harnesses, when it hosts any (decision D110).
     harnesses: Option<Arc<dyn HarnessHost>>,
     /// The ACP sessions links carry now, by id.
+    pub(crate) replay: Mutex<link::Replay>,
     pub(crate) acp_sessions: Mutex<HashMap<String, ActiveAcp>>,
 }
 
@@ -259,6 +269,7 @@ impl Node {
             relay: AtomicBool::new(false),
             links: std::sync::atomic::AtomicU64::new(0),
             harnesses: None,
+            replay: Mutex::default(),
             acp_sessions: Mutex::default(),
         }
     }
@@ -475,7 +486,12 @@ impl Node {
         // never names a call nothing runs and `update` never waits on one.
         let running = Running { node: self, id: &call.id, cancel: cancel.clone() };
         let _ = events.send(FromNode::Started { id: call.id.clone() });
-        let context = CallContext { id: call.id.clone(), folder: call.folder.clone(), cancel, events: events.clone() };
+        let context = CallContext {
+            id: call.id.clone(),
+            folder: call.folder.clone(),
+            cancel,
+            events: (!call.quiet).then(|| events.clone()),
+        };
         // The hub may not have known this tool's fix-ups (a newer node, a phone's own tool).
         let result = tool.run(tool.prepare(call.arguments.clone()), context).await;
         drop(running);
@@ -499,6 +515,7 @@ impl Node {
         for session in self.acp_sessions.lock().unwrap().values() {
             session.stop().cancel();
         }
+        self.replay.lock().unwrap().clear();
     }
 
     /// Answer the hub's questions about a folder with `reader`.
@@ -557,19 +574,33 @@ mod tests {
                 call.cancel.cancelled().await;
                 return CallResult::error("cancelled");
             }
-            call.output(CallResult::text("working"));
+            for _ in 0..arguments["chunks"].as_u64().unwrap_or(1) {
+                call.output(CallResult::text("working"));
+            }
             CallResult::text(format!("{text} (in {})", call.folder))
         }
     }
 
     fn call(id: &str, tool: &str, arguments: Value) -> Call {
-        Call { id: id.into(), task: None, tool: tool.into(), arguments, folder: "/site".into() }
+        Call { quiet: false, id: id.into(), task: None, tool: tool.into(), arguments, folder: "/site".into() }
     }
 
     async fn all(node: &Node, call: Call) -> Vec<FromNode> {
         let (events, mut heard) = mpsc::unbounded_channel();
         node.call(call, events).await;
         std::iter::from_fn(|| heard.try_recv().ok()).collect()
+    }
+
+    /// The quiet wire disposition suppresses progress at the producer even during a large burst.
+    #[tokio::test]
+    async fn thousands_of_unobserved_chunks_leave_only_the_final_result() {
+        let mut node = Node::this_computer();
+        node.register(Arc::new(Echo));
+        let mut quiet = call("quiet", "echo", json!({"chunks":10000}));
+        quiet.quiet = true;
+        let frames = all(&node, quiet).await;
+        assert!(frames.len() <= 2, "{} frames", frames.len());
+        assert!(frames.iter().any(|f| matches!(f, FromNode::Finished { .. })));
     }
 
     /// Failure to write Taken neither enters the tool nor reserves the id in memory. The

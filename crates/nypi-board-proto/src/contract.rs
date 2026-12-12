@@ -51,7 +51,7 @@ wire_types! {
     // The facts the page has words for (decision D148): every tag of each is in the fixture.
     Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,
     TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,
-    ModelSlot, AppliesFrom, RunnerProblem, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
+    ModelSlot, AppliesFrom, RunnerProblem, HarnessReadiness, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
     ReviewWhy, ReviewOutcome,
     // The facts the page words in place of the service's sentences (decision D158).
     SpanLabel, Busy, Topic, ActivityWhat, AlertLevel, NoteWhat, Outcome,

@@ -24,6 +24,34 @@ pub const LEASE: Duration = Duration::from_secs(120);
 /// The longest line either end takes: a call's result with an image fits, a runaway does not.
 pub const MAX_LINE: usize = 32 << 20;
 
+/// A slow socket consumes bounded memory even when successive ACP sessions overflow and end.
+/// Losing this link leaves durable results and unacknowledged ACP frames available on the next.
+#[derive(Clone)]
+pub(crate) struct Output {
+    frames: mpsc::Sender<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>,
+    bytes: Arc<tokio::sync::Semaphore>,
+    stopped: tokio_util::sync::CancellationToken,
+}
+
+impl Output {
+    fn send(&self, frame: FromNode) -> Result<(), ()> {
+        if self.stopped.is_cancelled() {
+            return Err(());
+        }
+        let Some(line) = crate::frame::line(frame) else { return Err(()) };
+        let sent = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(line.capacity().try_into().unwrap_or(u32::MAX))
+            .ok()
+            .and_then(|permit| self.frames.try_send((line, permit)).ok());
+        if sent.is_none() {
+            self.stopped.cancel();
+        }
+        sent.ok_or(())
+    }
+}
+
 /// Serve `node` over the link until the hub closes it. Calls still running then go on for
 /// `LEASE`; if no other link has come up by then, they are withdrawn.
 pub async fn serve<R, W>(node: Arc<Node>, read: R, write: W) -> std::io::Result<()>
@@ -40,26 +68,46 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (events, mut outgoing) = mpsc::unbounded_channel::<FromNode>();
-    let _ = events.send(FromNode::Hello { report: node.report() });
-    // What ended while no link was up, or before the hub acknowledged it.
-    for result in node.unacknowledged() {
-        let _ = events.send(result);
-    }
+    let (frames, mut outgoing) = mpsc::channel(2048);
+    let stopped = tokio_util::sync::CancellationToken::new();
+    let events = Output { frames, bytes: Arc::new(tokio::sync::Semaphore::new(64 << 20)), stopped: stopped.clone() };
+    let hello = FromNode::Hello { report: node.report() };
+    let journal = node.unacknowledged();
     // Numbered and made current under one lock: two links starting at once can never leave the
     // older one current with the newer number, which would send everything into the old link
     // and let its end take the newer one away.
     let generation = {
         let mut current = node.current.lock().unwrap();
         let generation = node.links.fetch_add(1, Ordering::SeqCst) + 1;
+        // Publish and replay under the same lock used to number outgoing frames. A new
+        // response cannot overtake one that completed while the link was down.
+        for (_, event) in node.replay.lock().unwrap().frames.values() {
+            let _ = events.send(event.clone());
+        }
+        // Reconcile idle sessions too: a hub that cancelled while offline answers with close.
+        if generation > 1 {
+            for (id, session) in node.acp_sessions.lock().unwrap().iter() {
+                if let crate::ActiveAcp::Running { mcp_server, .. } = session {
+                    let _ = events.send(FromNode::AcpOpened { id: id.clone(), mcp_server: mcp_server.clone() });
+                }
+            }
+        }
         *current = Some(events.clone());
         generation
     };
     // One writer, so two calls' messages never interleave within a line.
+    let writer_stop = stopped.clone();
     let writing = tokio::spawn(async move {
-        while let Some(message) = outgoing.recv().await {
-            // Never longer than the other end takes, which would drop the link.
-            let Some(line) = crate::frame::line(message) else { continue };
+        // Journal results are already durable and can be streamed directly before the live queue.
+        let _stop = writer_stop.drop_guard();
+        for frame in std::iter::once(hello).chain(journal) {
+            if let Some(line) = crate::frame::line(frame)
+                && write.write_all(&line).await.is_err()
+            {
+                return;
+            }
+        }
+        while let Some((line, _permit)) = outgoing.recv().await {
             if write.write_all(&line).await.is_err() {
                 break;
             }
@@ -70,13 +118,25 @@ where
     let _end = LinkEnd { node: node.clone(), generation, writing, lease };
     let mut reader = BufReader::new(read);
     loop {
-        let line = match read_line(&mut reader, MAX_LINE).await {
+        let next = tokio::select! {
+            biased;
+            _ = stopped.cancelled() => break Ok(()),
+            next = read_line(&mut reader, MAX_LINE) => next,
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => break Ok(()),
             Err(error) => break Err(error),
         };
         // A line this node does not understand is a newer hub's; the rest still is.
         let Ok(message) = serde_json::from_str::<ToNode>(&line) else { continue };
+        if matches!(
+            message,
+            ToNode::AcpOpen { .. } | ToNode::AcpSend { .. } | ToNode::AcpClose { .. } | ToNode::AcpResume { .. }
+        ) && node.links.load(Ordering::SeqCst) != generation
+        {
+            break Ok(());
+        }
         match message {
             ToNode::Call(call) => {
                 // A call's messages go to whichever link is up when they are said.
@@ -112,7 +172,7 @@ where
                     tell(&node, FromNode::Updated { id, ok, message });
                 });
             }
-            ToNode::AcpOpen { id, agent, cwd, task, fabric_server_name, fabric_transport } => {
+            ToNode::AcpOpen { replay, id, agent, cwd, task, fabric_server_name, fabric_transport } => {
                 let request = crate::AcpOpenRequest {
                     session_id: id.clone(),
                     agent,
@@ -121,17 +181,53 @@ where
                     fabric_server_name,
                     fabric_transport,
                 };
-                tokio::spawn(carry_acp(node.clone(), request));
+                tokio::spawn(carry_acp(node.clone(), request, replay));
             }
-            ToNode::AcpSend { id, line } => {
-                if let Some(crate::ActiveAcp::Running { tx_lines, .. }) = node.acp_sessions.lock().unwrap().get(&id) {
-                    let _ = tx_lines.send(line);
+            ToNode::AcpSend { id, sequence, line } => {
+                let mut sessions = node.acp_sessions.lock().unwrap();
+                if let Some(crate::ActiveAcp::Running { received, tx_lines, .. }) = sessions.get_mut(&id)
+                    && (sequence == 0 || received.checked_add(1) == Some(sequence))
+                    && tx_lines.send(line).is_ok()
+                {
+                    *received = sequence;
+                } else {
+                    if let Some(session) = sessions.get(&id) {
+                        session.stop().cancel();
+                    }
+                    let _ = events.send(FromNode::AcpClosed {
+                        id,
+                        reason: Some("ACP stdin delivery uncertain".into()),
+                        stderr_tail: None,
+                    });
+                }
+            }
+            ToNode::AcpAck { id, sequence } => node.replay.lock().unwrap().ack(&id, sequence),
+            ToNode::AcpResume { id, sent } => {
+                // Never resend stdin. If a write vanished with the old link, its effects are uncertain.
+                let sessions = node.acp_sessions.lock().unwrap();
+                match sessions.get(&id) {
+                    Some(crate::ActiveAcp::Running { received, mcp_server, .. }) if *received == sent => {
+                        let _ = events.send(FromNode::AcpOpened { id, mcp_server: mcp_server.clone() });
+                    }
+                    Some(crate::ActiveAcp::Opening { .. }) if sent == 0 => {}
+                    other => {
+                        if let Some(session) = other {
+                            session.stop().cancel();
+                        }
+                        let _ = events.send(FromNode::AcpClosed {
+                            id,
+                            reason: Some("session or stdin delivery lost during disconnect".into()),
+                            stderr_tail: None,
+                        });
+                    }
                 }
             }
             ToNode::AcpClose { id } => {
-                if let Some(session) = node.acp_sessions.lock().unwrap().get(&id) {
+                let sessions = node.acp_sessions.lock().unwrap();
+                if let Some(session) = sessions.get(&id) {
                     session.stop().cancel();
                 }
+                node.replay.lock().unwrap().forget(&id);
             }
             ToNode::FabricResponse { session_id, req_id, result, error } => {
                 if let Some(crate::ActiveAcp::Running { tx_fabric, .. }) =
@@ -172,20 +268,21 @@ impl Drop for LinkEnd {
         // Calls go on for the lease; withdrawn after it unless another link took this one's
         // place. With no runtime left to wait on, nothing can collect them: withdrawn now.
         let (waiting, generation, lease) = (self.node.clone(), self.generation, self.lease);
+        let expire = move || {
+            // Publishing a new link and expiring the previous lease must have one winner.
+            let current = waiting.current.lock().unwrap();
+            if current.is_none() && waiting.links.load(Ordering::SeqCst) == generation {
+                waiting.cancel_all();
+            }
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     tokio::time::sleep(lease).await;
-                    if waiting.links.load(Ordering::SeqCst) == generation {
-                        waiting.cancel_all();
-                    }
+                    expire();
                 });
             }
-            Err(_) => {
-                if waiting.links.load(Ordering::SeqCst) == generation {
-                    waiting.cancel_all();
-                }
-            }
+            Err(_) => expire(),
         }
     }
 }
@@ -212,9 +309,76 @@ fn tell(node: &Node, event: FromNode) {
     }
 }
 
+/// Frames owed by this node across all sessions. Both bounds include disconnected sessions.
+#[derive(Default)]
+pub(crate) struct Replay {
+    sequence: u64,
+    bytes: usize,
+    frames: std::collections::BTreeMap<u64, (usize, FromNode)>,
+}
+
+impl Replay {
+    const ENTRIES: usize = 1024;
+    const BYTES: usize = 16 << 20;
+
+    fn push(&mut self, id: &str, line: String) -> Option<FromNode> {
+        let size = line.capacity().checked_add(id.len())?;
+        if self.frames.len() >= Self::ENTRIES || size > Self::BYTES - self.bytes {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        let frame = FromNode::AcpDelivery { id: id.into(), line, sequence: self.sequence };
+        if !crate::frame::fits(&frame) {
+            return None;
+        }
+        self.bytes += size;
+        self.frames.insert(self.sequence, (size, frame.clone()));
+        Some(frame)
+    }
+
+    fn ack(&mut self, id: &str, sequence: u64) {
+        if self.frames.get(&sequence).is_some_and(|(_, frame)| frame.acp_id() == Some(id))
+            && let Some((size, _)) = self.frames.remove(&sequence)
+        {
+            self.bytes -= size;
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.frames.retain(|_, (size, frame)| {
+            if frame.acp_id() == Some(id) {
+                self.bytes -= *size;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Harness notifications and answers are ordered together so reconnect preserves the transcript.
+fn say_line(node: &Node, id: &str, serial: u64, line: String) -> bool {
+    let link = node.current.lock().unwrap();
+    let sessions = node.acp_sessions.lock().unwrap();
+    // A queued stdout line from a cancelled or replaced harness cannot refill its cleared outbox.
+    if sessions.get(id).is_none_or(|session| session.serial() != serial || session.stop().is_cancelled()) {
+        return true;
+    }
+    let Some(frame) = node.replay.lock().unwrap().push(id, line) else { return false };
+    if let Some(link) = link.as_ref() {
+        let _ = link.send(frame);
+    }
+    true
+}
+
 /// Start an ACP session's harness on this device and carry it until it ends or is closed: its
 /// lines and its Fabric requests go to the hub on whichever link is up.
-async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
+async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool) {
     let id = request.session_id.clone();
     let Some(host) = node.harness_host() else {
         let reason = format!("{} hosts no coding harnesses", node.name());
@@ -235,6 +399,7 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
     // running unreachable beside the new one.
     if let Some(replaced) = replaced {
         replaced.stop().cancel();
+        node.replay.lock().unwrap().forget(&id);
     }
     // Said only when the entry was still this opening's: one replaced by a later opening of
     // the same id ends quietly, so the hub does not take the new session for closed.
@@ -277,6 +442,8 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
             id.clone(),
             crate::ActiveAcp::Running {
                 serial,
+                received: 0,
+                mcp_server: session.mcp_server.clone(),
                 tx_lines: session.tx_lines.clone(),
                 tx_fabric: session.tx_fabric.clone(),
                 stop: stop.clone(),
@@ -288,17 +455,15 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest) {
         tokio::select! {
             line = session.rx_lines.recv() => match line {
                 Some(crate::AcpIncoming::Line(line)) => {
-                    let said = FromNode::AcpRecv { id: id.clone(), line };
-                    if !crate::frame::fits(&said) {
-                        // Left out, it would be an answer the hub waits for without end: the
-                        // session ends, saying why.
+                    if !replay {
+                        tell(&node, FromNode::AcpRecv { id:id.clone(),line });
+                    } else if !say_line(&node, &id, serial, line) {
                         if forget_acp(&node, &id, serial) {
-                            let reason = Some("the harness sent a message longer than a link carries".into());
-                            tell(&node, FromNode::AcpClosed { id: id.clone(), reason, stderr_tail: None });
+                            node.replay.lock().unwrap().forget(&id);
+                            tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("ACP replay capacity exceeded".into()), stderr_tail: None });
                         }
                         break;
                     }
-                    tell(&node, said)
                 }
                 Some(crate::AcpIncoming::Closed { reason, stderr_tail }) => {
                     if forget_acp(&node, &id, serial) {
@@ -385,7 +550,14 @@ mod tests {
 
         // A call that waits does not hold up the next one.
         let call = |id: &str, arguments: Value| {
-            ToNode::Call(Call { id: id.into(), task: None, tool: "wait".into(), arguments, folder: "/site".into() })
+            ToNode::Call(Call {
+                quiet: false,
+                id: id.into(),
+                task: None,
+                tool: "wait".into(),
+                arguments,
+                folder: "/site".into(),
+            })
         };
         say(&mut to_node, call("c-1", json!({ "forever": true }))).await;
         assert_eq!(next(&mut heard).await, FromNode::Started { id: "c-1".into() });
@@ -460,6 +632,7 @@ mod tests {
             to_node.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
         }
         let call = ToNode::Call(Call {
+            quiet: false,
             id: "c-1".into(),
             task: None,
             tool: "build".into(),
@@ -593,6 +766,7 @@ mod tests {
         assert_eq!(report.harnesses[0].name, "echo", "the node says what it hosts");
 
         let open = |id: &str, agent: &str| ToNode::AcpOpen {
+            replay: true,
             id: id.into(),
             agent: agent.into(),
             cwd: "/srv/app".into(),
@@ -608,10 +782,15 @@ mod tests {
         let FromNode::AcpOpened { id, mcp_server: Some(server) } = next(&mut heard).await else { panic!("opened") };
         let server = server.to_value();
         assert_eq!((id.as_str(), server["name"].as_str()), ("a-1", Some("nypi_0a1b2c3d")));
-        say(&mut to_node, ToNode::AcpSend { id: "a-1".into(), line: "{\"jsonrpc\":\"2.0\"}".into() }).await;
+        say(&mut to_node, ToNode::AcpSend { sequence: 1, id: "a-1".into(), line: "{\"jsonrpc\":\"2.0\"}".into() })
+            .await;
         assert_eq!(
             next(&mut heard).await,
-            FromNode::AcpRecv { id: "a-1".into(), line: "echo: {\"jsonrpc\":\"2.0\"} in /srv/app".into() }
+            FromNode::AcpDelivery {
+                id: "a-1".into(),
+                sequence: 1,
+                line: "echo: {\"jsonrpc\":\"2.0\"} in /srv/app".into()
+            }
         );
 
         // The harness calls the endpoint on the device's loopback; the request reaches the hub,
@@ -665,6 +844,60 @@ mod tests {
         assert!(node.acp_sessions.lock().unwrap().is_empty());
     }
 
+    /// Acks release exactly one entry for the right session. Neither cap evicts another session.
+    #[test]
+    fn unacknowledged_acp_output_is_bounded_in_bytes_and_count() {
+        let mut replay = Replay::default();
+        for _ in 0..Replay::ENTRIES {
+            assert!(replay.push("s", String::new()).is_some());
+        }
+        assert!(replay.push("other", "one more".into()).is_none());
+        replay.ack("other", 1);
+        assert_eq!(replay.frames.len(), Replay::ENTRIES);
+        replay.ack("s", 1);
+        assert!(replay.push("other", "ok".into()).is_some());
+        replay.forget("s");
+        assert_eq!(replay.frames.len(), 1);
+        assert!(replay.push("s", "x".repeat(Replay::BYTES)).is_none());
+        replay.forget("other");
+        assert_eq!(replay.bytes, 0);
+    }
+
+    /// A terminal reply and permission request produced offline are delivered in order on reconnect.
+    #[tokio::test]
+    async fn reconnect_replays_offline_frames_until_the_hub_acknowledges_them() {
+        let node = Arc::new(Node::this_computer());
+        let reply = r#"{"id":7,"result":{"stopReason":"end_turn"}}"#;
+        let ask = r#"{"id":"q","method":"session/request_permission"}"#;
+        let stop = tokio_util::sync::CancellationToken::new();
+        node.acp_sessions
+            .lock()
+            .unwrap()
+            .insert("s".into(), crate::ActiveAcp::Opening { serial: 1, stop: stop.clone() });
+        assert!(say_line(&node, "s", 1, ask.into()));
+        assert!(say_line(&node, "s", 1, reply.into()));
+        let (hub, device) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(device);
+        let serving = tokio::spawn(serve(node.clone(), read, write));
+        let (read, mut write) = tokio::io::split(hub);
+        let mut read = BufReader::new(read);
+        let _hello = read_line(&mut read, MAX_LINE).await.unwrap();
+        for (sequence, expected) in [(1, ask), (2, reply)] {
+            let line = read_line(&mut read, MAX_LINE).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<FromNode>(&line).unwrap(),
+                FromNode::AcpDelivery { id: "s".into(), sequence, line: expected.into() }
+            );
+            let ack = serde_json::to_string(&ToNode::AcpAck { id: "s".into(), sequence }).unwrap();
+            write.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+        }
+        write.shutdown().await.unwrap();
+        serving.await.unwrap().unwrap();
+        stop.cancel();
+        assert!(say_line(&node, "s", 1, reply.into()));
+        assert_eq!(node.replay.lock().unwrap().bytes, 0);
+    }
+
     /// The hub opens a session id that is already open: the earlier harness is stopped, the new
     /// one carries the id, and the earlier one's end says nothing that would close the new one.
     #[tokio::test]
@@ -684,6 +917,7 @@ mod tests {
         }
         assert!(matches!(next(&mut heard).await, FromNode::Hello { .. }));
         let open = || ToNode::AcpOpen {
+            replay: true,
             id: "a-1".into(),
             agent: "echo".into(),
             cwd: "/srv/app".into(),
@@ -703,8 +937,14 @@ mod tests {
         }
         assert_eq!(killed.load(Ordering::SeqCst), 1, "the earlier harness was stopped");
         // The id still reaches the new harness.
-        to_node.write_all(say(ToNode::AcpSend { id: "a-1".into(), line: "hi".into() }).as_bytes()).await.unwrap();
-        assert_eq!(next(&mut heard).await, FromNode::AcpRecv { id: "a-1".into(), line: "echo: hi in /srv/app".into() });
+        to_node
+            .write_all(say(ToNode::AcpSend { sequence: 1, id: "a-1".into(), line: "hi".into() }).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            next(&mut heard).await,
+            FromNode::AcpDelivery { id: "a-1".into(), sequence: 1, line: "echo: hi in /srv/app".into() }
+        );
         assert_eq!(node.acp_sessions.lock().unwrap().len(), 1);
     }
 
@@ -783,6 +1023,7 @@ mod tests {
         let say = |message: ToNode| format!("{}\n", serde_json::to_string(&message).unwrap());
         assert!(heard.next_line().await.unwrap().unwrap().contains("hello"));
         let open = ToNode::AcpOpen {
+            replay: true,
             id: "a-1".into(),
             agent: "slow".into(),
             cwd: "/srv/app".into(),

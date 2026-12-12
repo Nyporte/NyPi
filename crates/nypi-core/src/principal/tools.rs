@@ -531,7 +531,11 @@ impl Tool for TaskTool {
             TaskAction::Status => ToolOutput::text(self.pool.describe(task_id.as_deref())),
             TaskAction::Continue => match (task_id, text("critique")) {
                 (Some(task), Some(critique)) => {
-                    match self.pool.continue_task(&task, &critique, self.max_rounds, source, current.cause.clone()) {
+                    match self
+                        .pool
+                        .continue_task(&task, &critique, self.max_rounds, source, current.cause.clone())
+                        .await
+                    {
                         Ok((round, _)) => {
                             touched(&task);
                             let mut work = current.work.lock().unwrap();

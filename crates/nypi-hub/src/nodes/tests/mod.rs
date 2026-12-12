@@ -53,7 +53,7 @@ async fn until(what: &str, ready: impl Fn() -> bool) {
 
 async fn all(node: &RemoteNode, id: &str, arguments: Value) -> Vec<FromNode> {
     let (events, mut heard) = mpsc::unbounded_channel();
-    let call = Call { id: id.into(), task: None, tool: "echo".into(), arguments, folder: "/site".into() };
+    let call = Call { quiet: false, id: id.into(), task: None, tool: "echo".into(), arguments, folder: "/site".into() };
     node.call(call, events).await;
     std::iter::from_fn(|| heard.try_recv().ok()).collect()
 }

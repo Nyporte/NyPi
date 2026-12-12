@@ -8,6 +8,7 @@
 // closing or reloading the page asks (beforeunload), and so does following a link inside the
 // board (the app uses a `BrowserRouter`, which has no navigation blocker; the browser's own Back
 // button is not asked about).
+import { HARNESS_READINESS } from "@/lib/words";
 import clsx from "clsx";
 import { ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -267,6 +268,15 @@ export function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: Pr
   );
 }
 
+/** The latest explicit check is dated so a previous success cannot imply current sign-in. */
+export function Harnesses({ harnesses }: { harnesses: import("@/api/types").HarnessHealth[] }) {
+  return <section className="mt-12"><SectionTitle>本机编码 Agent</SectionTitle>
+    <ul className="divide-y rounded-lg border bg-raised px-5">{harnesses.map(h => <li key={h.name} className="py-3">
+      <strong>{h.name}</strong> · {HARNESS_READINESS[h.readiness]} · <code>{h.binary}</code>
+      <p className="text-xs text-ink-2">{h.check ? `最近检查${h.check.passed ? "通过" : "失败"} · ${h.check.at}` : "尚未检查"} · <code>nypi acp check {h.name}</code></p>
+    </li>)}</ul></section>;
+}
+
 export function SettingsView() {
   const { data, error, reload } = useApi<SettingsData>("/api/settings");
   const [all, setAll] = useState(false);
@@ -333,6 +343,7 @@ export function SettingsView() {
                 ))}
               </div>
             </section>
+            <Harnesses harnesses={data.harnesses} />
             <AutonomySection className="mt-12" review={data.globalReview} reload={reload} />
             <Specialists className="mt-12" />
             <section className="mt-12">

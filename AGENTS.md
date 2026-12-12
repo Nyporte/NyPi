@@ -384,6 +384,14 @@ before changing what a rule protects. Code is named only where a change must go 
   as a worker's call, then the target node's own guard and sandbox, then the scrubber, then the evidence). Only a
   permission request naming the session's own nonce server is answered without asking. `tasks.fabric` is in
   `USER_ONLY_SETTINGS`.
+- **Dispatch and completion are separate facts** (D163). Retry a prompt only after proven non-dispatch. Bound
+  reconnect frames by count and bytes, sequence and acknowledge them on the same session. Preserve unknown stop
+  reasons. A turn failure ends its session; a broken process ends its connections.
+- **Every worker round takes a pool permit** (D163), including a send-back. A call with no progress listener
+  requests only its final result.
+- **Codex speaks app-server on its node** (D163). Keep model selection, approvals, Fabric and Principal lockdown
+  on the same ACP interfaces as agy. Local executable discovery and a dated protocol check are distinct facts.
+  Count external harness runs separately from NyPi's API spend.
 - **Calls and sessions end separately** (D111): Fabric calls are cancelled per connection and per turn, never by one
   cancel for a session's life. A link's end is not an ACP session's end; a frame of an unknown session is answered
   `acp_close`. A remote device's `mcpTransport` is its own.

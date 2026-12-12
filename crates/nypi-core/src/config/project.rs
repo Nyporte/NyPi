@@ -88,6 +88,7 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "envFiles",
     "tasks.defaultRunner",
     "tasks.agy",
+    "tasks.codex",
     "tasks.acpAgents",
     "tasks.fabric",
     // Who runs the plane that decides: a program, its model, and what happens when it fails.

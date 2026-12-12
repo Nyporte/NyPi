@@ -162,6 +162,7 @@ pub fn created(home: &Home, ago: i64, priority: principal::Priority, topic: &str
 
 pub fn said(home: &Home, ago: i64, duration_ms: u64, used: Usage, calls: &[&str]) -> ActivationEvent {
     ActivationEvent::AssistantTurn {
+        external: false,
         at: home.ago(ago),
         thinking: String::new(),
         text: "Deciding.".into(),

@@ -489,6 +489,7 @@ fn activation_detail_of(
                 cache_write_tokens,
                 output_tokens,
                 cost,
+                ..
             } => ActivationStep::Said {
                 at,
                 thinking,

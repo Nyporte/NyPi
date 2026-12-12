@@ -104,7 +104,7 @@ pub(super) fn slim(record: Value) -> Option<Value> {
 fn message(message: &Value) -> Option<Value> {
     let role = message["role"].as_str()?;
     let mut kept = Map::new();
-    for key in ["role", "stopReason", "timestamp", "provider", "model", "usage", "toolCallId", "isError"] {
+    for key in ["role", "stopReason", "timestamp", "api", "provider", "model", "usage", "toolCallId", "isError"] {
         if !message[key].is_null() {
             kept.insert(key.into(), message[key].clone());
         }
@@ -224,6 +224,7 @@ impl Origin {
 /// One model call of a worker's, from its `message_end`.
 #[derive(Clone)]
 pub struct ModelCall {
+    pub external: bool,
     pub at: i64,
     pub origin: Origin,
     pub model: String,
@@ -377,6 +378,7 @@ impl Scanner {
                     "assistant" => {
                         let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
                         audit.calls.push(ModelCall {
+                            external: message["api"] == "acp",
                             at,
                             origin: origin.clone(),
                             model: model_name(message),

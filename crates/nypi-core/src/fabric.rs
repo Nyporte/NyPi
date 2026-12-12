@@ -309,9 +309,8 @@ impl FabricSession {
             None => ("Operation aborted".to_string(), true),
             Some(Some(block)) => (block.reason, true),
             Some(None) => {
-                let (sink, _updates) = mpsc::unbounded_channel();
                 let cancel = CancellationToken::new();
-                let mut context = ToolContext::new(id.clone(), underlying.clone(), cancel.clone(), sink);
+                let mut context = ToolContext::with_progress(id.clone(), underlying.clone(), cancel.clone(), None);
                 context.focus = self.focus.clone();
                 let running = tool.execute(prepared, context);
                 tokio::pin!(running);

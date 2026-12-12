@@ -235,7 +235,7 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
     let (chat, mut events) = chat::start(runtime, chat_options(&relaying_chat(), &principal_model));
     chat.say("Three things, please.");
     let mut order = Vec::new();
-    while order.len() < 2 {
+    while order.len() < 3 {
         match next(&mut events).await {
             ModuleEvent::Worker(WorkerEvent::Settled { task: None, .. }) => {
                 panic!("a task of the Principal's ran in the conversation's own worker")
@@ -247,15 +247,16 @@ async fn a_second_task_works_beside_the_first_up_to_the_limit() {
             _ => {}
         }
     }
-    assert_eq!(order, ["the quick one is through.", "the slow one is through."], "the quick did not wait for the slow");
-    // The third was refused with the reason, as a result the Principal could read.
-    let refused = principal_model.requests().iter().map(seen).find(|text| text.contains("which is the limit"));
-    assert!(refused.is_some(), "the limit is said to the Principal");
+    assert_eq!(
+        order,
+        ["the quick one is through.", "the quick one is through.", "the slow one is through."],
+        "the queued round takes the first released slot"
+    );
     // Each ran as a task of its own in the ledger, in a session of its own.
     let tasks = nypi_core::ledger::Ledger::new(Paths { home: home.path().to_path_buf() }.ledger()).load();
-    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.len(), 3);
     let sessions: std::collections::BTreeSet<&str> = tasks.values().map(|task| task.session_id.as_str()).collect();
-    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions.len(), 3);
 }
 
 #[tokio::test]
@@ -918,12 +919,12 @@ async fn a_sent_back_tasks_old_report_is_set_aside_before_its_next_round() {
 
     // Refused: nothing is moved.
     vault.write(&note("report.md"), "Zebras of the first round.", replace).unwrap();
-    assert!(back(0).is_err());
+    assert!(back(0).await.is_err());
     assert!(vault.read(&note("report.md")).is_ok());
 
     vault.write(&note("report.round-0.md"), "Someone's own file.", replace).unwrap();
-    assert_eq!(back(2).unwrap().0, 1);
-    assert!(back(2).unwrap_err().contains("still working"));
+    assert_eq!(back(2).await.unwrap().0, 1);
+    assert!(back(2).await.unwrap_err().contains("still working"));
     settle(&pool).await;
     assert_eq!(*seen_there.lock().unwrap(), [false, false], "gone before the round began");
     assert!(vault.read(&note("report.md")).is_err(), "a round that wrote none has none");

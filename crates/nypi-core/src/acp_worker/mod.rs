@@ -48,8 +48,8 @@ pub(crate) mod mcp_call;
 mod session;
 mod translate;
 
-pub use check::{CheckLine, check};
-pub use launch::{LaunchInputs, launch, resolve_binary};
+pub use check::{CheckLine, HarnessCheck, check};
+pub use launch::{LaunchInputs, LaunchRole, launch, resolve_binary};
 pub use session::SessionWants;
 pub(crate) use session::{CANCEL_GRACE, configure, handshake, new_session};
 pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, raw_input, usage_of};
@@ -83,13 +83,14 @@ pub struct AcpWorkerSetup {
     /// The task's Fabric session: each prompt is a turn of it, and stopping or interrupting the
     /// turn withdraws its calls (decision D111).
     pub fabric_session: Option<Arc<crate::fabric::FabricSession>>,
-    /// The model and the thinking level each session is set to (`tasks.agy`, `tasks.acpAgents`).
+    /// The model and the thinking level each session is set to (`tasks.agy`, `tasks.codex`, `tasks.acpAgents`).
     pub wants: SessionWants,
 }
 
 /// An agent session that lives as long as the runtime, so a task sent back goes on where it
 /// stopped.
 struct Live {
+    can_steer: bool,
     client: Arc<AcpClient>,
     id: String,
     incoming: mpsc::UnboundedReceiver<Incoming>,
@@ -180,7 +181,13 @@ impl AcpWorker {
             }
         }
         let capabilities = crate::attachments::PromptCapabilities::of(&init);
-        Ok(Live { client, id, incoming, capabilities })
+        Ok(Live {
+            can_steer: init["agentCapabilities"]["_meta"]["nypiSteer"] == true,
+            client,
+            id,
+            incoming,
+            capabilities,
+        })
     }
 
     /// Warn of what the settings asked of the session and the agent did not offer, once.
@@ -200,9 +207,8 @@ impl AcpWorker {
 
 /// How one prompt ended.
 enum Ended {
-    /// The connection was gone before anything came back on it (the harness had ended between
-    /// turns): the prompt may be sent again on a new session (decision D111). Carries why, scrubbed.
-    Lost(String),
+    /// The transport never accepted the prompt. A fresh session can safely take it.
+    NotDispatched(String),
     /// The agent did not end its turn when told to stop: the session is let go.
     Unresponsive,
     /// The agent finished its turn, or stopped at the user's request.
@@ -352,7 +358,7 @@ impl AcpWorker {
             let Some(mut session) = live.take() else { break };
             let prompt = crate::attachments::acp_prompt(&text, &asked, session.capabilities);
             let ended = self.prompt(&mut session, prompt, run).await;
-            if let Ended::Lost(why) = &ended {
+            if let Ended::NotDispatched(why) = &ended {
                 // Its harness ended since the last turn: once, a new session takes the prompt.
                 drop(session);
                 let opened = match reopened {
@@ -405,7 +411,9 @@ impl AcpWorker {
         let params = json!({ "sessionId": id, "prompt": prompt });
         let mut answer = {
             let client = client.clone();
-            AbortOnDropHandle::new(tokio::spawn(async move { client.request("session/prompt", params).await }))
+            AbortOnDropHandle::new(tokio::spawn(
+                async move { client.request_with_code("session/prompt", params).await },
+            ))
         };
         let mut tr = Translate::new(&self.model(), &self.setup.agent)
             .with_fabric(self.setup.fabric_server_name.as_deref(), self.setup.fabric_log.as_ref());
@@ -415,8 +423,12 @@ impl AcpWorker {
         let mut interrupted = false;
         let mut refused: Option<String> = None;
         let mut unresponsive = false;
-        // Whether anything came back on the connection, and whether it was found gone.
-        let (mut heard, mut lost) = (false, false);
+        // A steer belongs to the current turn. Only an explicit rejection returns it to the queue.
+        let mut can_steer = false;
+        let mut sending = None;
+        let mut steering = Vec::new();
+        let mut steered = Vec::new();
+        use crate::acp::{Dispatch, RequestError, TurnStop};
         // Ask the agent to stop. Nothing the stopped prompt asked or started through the fabric
         // goes on while the agent winds down.
         let stop = || {
@@ -439,26 +451,38 @@ impl AcpWorker {
                 }
                 _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                     unresponsive = true;
-                    break Err(format!("{} did not stop within {} s of being asked to", self.setup.agent, CANCEL_GRACE.as_secs()));
+                    break Err(RequestError::ended(format!("{} did not stop within {} s of being asked to", self.setup.agent, CANCEL_GRACE.as_secs())));
+                }
+                _ = run.handle.steering.ready(), if can_steer && sending.is_none() && cancel_sent.is_none() => {
+                    steering = run.handle.steering.drain();
+                    let blocks = crate::attachments::acp_prompt(&prompt_text(&steering), &steering, session.capabilities);
+                    let params = json!({"sessionId": id, "prompt": blocks});
+                    sending = Some(Box::pin(client.request_with_code("_nypi/steer", params)));
+                }
+                sent = async { sending.as_mut().expect("pending steer").await }, if sending.is_some() => {
+                    sending = None;
+                    match sent {
+                        Err(error) if error.dispatch != Dispatch::DispatchedOutcomeUnknown => {
+                            can_steer = false;
+                            run.handle.steering.put_back(std::mem::take(&mut steering));
+                        }
+                        _ => steered.append(&mut steering),
+                    }
                 }
                 done = &mut answer => {
-                    let task_lost = done.is_err();
-                    let done = done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
-                    // An error from a live agent (sign-in, quota, bad params) is its answer, not a
-                    // lost connection: sending it again on a new session would not change it.
-                    lost = task_lost || (done.is_err() && !client.is_alive());
-                    break done;
+                    break done.unwrap_or_else(|error| Err(RequestError::ended(format!("the prompt was lost: {error}"))));
                 }
                 incoming = session.incoming.recv() => {
                     let Some(incoming) = incoming else {
                         // Closed only after every request on it was answered: with why it ended, or
                         // with the agent's last word when it answered first.
-                        lost = true;
-                        break (&mut answer).await.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}")));
+                        break (&mut answer).await.unwrap_or_else(|error| Err(RequestError::ended(format!("the prompt was lost: {error}"))));
                     };
-                    heard = true;
                     match incoming {
                         Incoming::Notification { method, params } if method == "session/update" => {
+                            if session.can_steer && params["update"]["sessionUpdate"] == "_nypi_turn_started" {
+                                can_steer = true;
+                            }
                             let why = self.update(&mut tr, &params["update"], run, &mut calls, &asked).await;
                             if why.is_some() && refused.is_none() {
                                 refused = why;
@@ -477,12 +501,20 @@ impl AcpWorker {
                 }
             }
         };
+        if let Some(sent) = sending {
+            // A racing turn completion can precede the steer response. Never replay uncertain input.
+            match tokio::time::timeout(CANCEL_GRACE, sent).await {
+                Ok(Err(error)) if error.dispatch != Dispatch::DispatchedOutcomeUnknown => {
+                    run.handle.steering.put_back(steering)
+                }
+                _ => steered.append(&mut steering),
+            }
+        }
         // What was sent before the answer and not read yet. A call the guard refuses counts here
         // as it does during the prompt (decision D134).
         while let Ok(incoming) = session.incoming.try_recv() {
             match incoming {
                 Incoming::Notification { method, params } if method == "session/update" => {
-                    heard = true;
                     let why = self.update(&mut tr, &params["update"], run, &mut calls, &asked).await;
                     refused = refused.or(why);
                 }
@@ -502,6 +534,10 @@ impl AcpWorker {
             self.finish_call(&mut tr, run, &mut calls, &id, tool, ToolOutput::error("Operation aborted")).await;
         }
         drop(calls);
+        // Keep accepted steering outside tool spans, before the assistant's terminal reply.
+        for message in steered {
+            run.turn.append(message);
+        }
         let aborted = run.cancel.is_cancelled();
         let turn = &mut run.turn;
         let over = if unresponsive { Ended::Unresponsive } else { Ended::Over };
@@ -514,14 +550,22 @@ impl AcpWorker {
             return over;
         }
         match result {
-            // Gone before a word came back: nothing of this prompt happened, and it may go again.
-            Err(error) if lost && !heard && !aborted && tr.is_untouched() => Ended::Lost(self.scrubber.scrub(&error)),
+            // Silence after dispatch says nothing about effects on the device.
+            Err(error) if error.dispatch == Dispatch::NotDispatched && !aborted => {
+                Ended::NotDispatched(self.scrubber.scrub(&error.message))
+            }
             // Stopped by the user is how it ended, even when the agent was slow to stop.
             Err(_) if aborted => {
                 tr.close(turn, StopReason::Aborted, None, usage);
                 over
             }
             Err(error) => {
+                let error = match error.dispatch {
+                    Dispatch::DispatchedOutcomeUnknown => {
+                        format!("Prompt outcome unknown after dispatch: {}", error.message)
+                    }
+                    _ => error.message,
+                };
                 let error = self.scrubber.scrub(&error);
                 tr.close(turn, StopReason::Error, Some(error), usage);
                 over
@@ -531,14 +575,21 @@ impl AcpWorker {
                 Ended::Interrupted
             }
             Ok(answer) => {
-                let reason = match answer["stopReason"].as_str().unwrap_or("end_turn") {
-                    _ if aborted => StopReason::Aborted,
-                    "cancelled" => StopReason::Aborted,
-                    "max_tokens" | "max_turn_requests" => StopReason::Length,
-                    _ => StopReason::Stop,
+                let (reason, error) = match TurnStop::read(&answer) {
+                    _ if aborted => (StopReason::Aborted, None),
+                    TurnStop::Cancelled => (StopReason::Aborted, None),
+                    TurnStop::EndTurn => (StopReason::Stop, None),
+                    TurnStop::MaxTokens => (StopReason::Length, None),
+                    TurnStop::MaxTurnRequests => (
+                        StopReason::Error,
+                        Some("The harness reached its turn request limit (max_turn_requests)".into()),
+                    ),
+                    TurnStop::Other(raw) => {
+                        (StopReason::Error, Some(self.scrubber.scrub(&format!("ACP turn stopped: {raw}"))))
+                    }
                 };
-                tr.close(turn, reason, None, usage);
-                if reason == StopReason::Aborted { Ended::Over } else { Ended::Done }
+                tr.close(turn, reason, error, usage);
+                if reason == StopReason::Stop { Ended::Done } else { over }
             }
         }
     }

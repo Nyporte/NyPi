@@ -144,6 +144,7 @@ impl TaskBrief {
     /// What round `round` of this task, under `id`, is run as.
     fn request(&self, id: TaskId, workspace: Option<String>, round: u32) -> RunRequest {
         RunRequest {
+            cancel: None,
             task: Some(id),
             round,
             title: Some(self.name()),
@@ -355,7 +356,7 @@ pub struct TaskView {
 
 struct Inner {
     own: WorkerHandle,
-    max: usize,
+    slots: Arc<tokio::sync::Semaphore>,
     vault: Option<Arc<nypi_vault::store::VaultStore>>,
     runs: Mutex<BTreeMap<TaskId, Run>>,
 }
@@ -367,7 +368,13 @@ impl TaskPool {
     /// The pool of the conversation whose own worker is `own`. `max` tasks run at once; `vault`
     /// is where workspaces are made, when the conversation has one.
     pub fn new(own: WorkerHandle, max: usize, vault: Option<Arc<nypi_vault::store::VaultStore>>) -> TaskPool {
-        TaskPool(Arc::new(Inner { own, max: max.max(1), vault, runs: Mutex::default() }))
+        let slots = own.pool_slots(max);
+        TaskPool(Arc::new(Inner { own, slots, vault, runs: Mutex::default() }))
+    }
+
+    /// Both admission paths wait here. The semaphore lives with the pool and is never closed.
+    async fn slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.0.slots.clone().acquire_owned().await.expect("pool semaphore stays open")
     }
 
     /// The conversation's own worker.
@@ -465,8 +472,7 @@ impl TaskPool {
         }
     }
 
-    /// Hand a task over, in a runtime of its own beside the conversation's; refused when
-    /// `tasks.maxConcurrent` are already working.
+    /// Wait for capacity, then prepare and start the task in its own runtime.
     pub async fn start(
         &self,
         brief: TaskBrief,
@@ -476,13 +482,7 @@ impl TaskPool {
         if brief.what().is_empty() {
             return Err("a task needs a topic or an instruction".into());
         }
-        let working = self.running();
-        if working >= self.0.max {
-            return Err(format!(
-                "{working} tasks are working, which is the limit (tasks.maxConcurrent). Wait for one to settle, \
-                 steer one, or cancel one."
-            ));
-        }
+        let slot = self.slot().await;
         let task = ledger::new_task_id();
         let settings = self.0.own.settings_now().tasks;
         let mut runner = self.route(&brief, &settings)?;
@@ -534,7 +534,7 @@ impl TaskPool {
         // same lock, so one that comes at once waits for the entry rather than finding none, and
         // the run is neither lost nor left holding a `tasks.maxConcurrent` slot for good.
         let mut runs = self.0.runs.lock().unwrap();
-        let pulse = match worker.start_with(&text, source, cause, request) {
+        let pulse = match worker.start_in_slot(&text, source, cause, request, Some(slot)) {
             Ok(pulse) => pulse,
             Err(error) => {
                 drop(runs);
@@ -974,7 +974,7 @@ impl TaskPool {
     /// the same task, under the same id, a round further (decision D129). What the last round
     /// reported is set aside first (decision D135). Returns the round this makes, and the pulse
     /// that starts it.
-    pub fn continue_task(
+    pub async fn continue_task(
         &self,
         task: &str,
         critique: &str,
@@ -983,34 +983,38 @@ impl TaskPool {
         cause: Option<PulseId>,
     ) -> Result<(u32, PulseId), String> {
         let id = TaskId(task.trim().to_string());
-        let mut runs = self.0.runs.lock().unwrap();
-        let Some(run) = runs.get_mut(&id) else { return Err(format!("No task {task} here. {}", list(&runs))) };
-        if run.settled.is_none() {
-            return Err(format!("Task {task} is still working; steer it instead."));
-        }
-        if run.round >= max_rounds {
-            return Err(format!(
-                "Task {task} was already sent back {} times (tasks.maxReviewRounds). Tell the user candidly what \
+        // Claim this settled round before queueing. Cancellation restores its settlement.
+        let (mut back, wrote, round, request) = {
+            let mut runs = self.0.runs.lock().unwrap();
+            let Some(run) = runs.get_mut(&id) else { return Err(format!("No task {task} here. {}", list(&runs))) };
+            if run.settled.is_none() {
+                return Err(format!("Task {task} is still working; steer it instead."));
+            }
+            if run.round >= max_rounds {
+                return Err(format!(
+                    "Task {task} was already sent back {} times (tasks.maxReviewRounds). Tell the user candidly what \
                  was achieved and what is still open.",
-                run.round
-            ));
-        }
-        if critique.trim().is_empty() {
-            return Err("`critique` must say what the report lacks".into());
-        }
-        let round = run.round + 1;
-        let mut back = SendingBack {
-            pool: self,
-            task: id.clone(),
-            settled: run.settled.take(),
-            reported: run.reported,
-            workspace: run.workspace.clone(),
-            aside: None,
+                    run.round
+                ));
+            }
+            if critique.trim().is_empty() {
+                return Err("`critique` must say what the report lacks".into());
+            }
+            let round = run.round + 1;
+            let back = SendingBack {
+                pool: self,
+                task: id.clone(),
+                settled: run.settled.take(),
+                reported: run.reported,
+                workspace: run.workspace.clone(),
+                aside: None,
+            };
+            // An ACP agent's report that is still there may be older than the last round's.
+            let wrote = run.reported.unwrap_or(run.round);
+            let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
+            (back, wrote, round, request)
         };
-        // An ACP agent's report that is still there may be older than the last round's.
-        let wrote = run.reported.unwrap_or(run.round);
-        let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
-        drop(runs);
+        let slot = self.slot().await;
         back.aside = self.set_report_aside(&id, back.workspace.as_deref(), wrote);
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         let round_str = round.to_string();
@@ -1030,7 +1034,7 @@ impl TaskPool {
         // made, so it is let go before `back` puts anything back.)
         let mut runs = self.0.runs.lock().unwrap();
         let run = runs.get_mut(&id).ok_or_else(|| format!("No task {task} here."))?;
-        let pulse = run.worker.start_with(&text, source, cause, request)?;
+        let pulse = run.worker.start_in_slot(&text, source, cause, request, Some(slot))?;
         (run.pulse, run.round) = (pulse.clone(), round);
         if back.aside.is_some() {
             run.reported = None;
@@ -1231,6 +1235,68 @@ mod tests {
         assert!(pool.describe(Some("t-00000000")).starts_with("No task t-00000000 here."));
     }
 
+    /// Starts and send-backs contend for one permit. Cancelling a queued send-back restores its
+    /// claim; unwinding a prepared round releases the permit for the next waiter.
+    #[tokio::test]
+    async fn starts_and_send_backs_share_capacity_even_on_cancel_and_unwind() {
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
+        let home = tempfile::tempdir().unwrap();
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let faux = FauxProvider::new(vec![
+            FauxResponse::text("Done: first."),
+            FauxResponse { steps: vec![FauxStep::Hold(hold)], ..FauxResponse::text("Done: second.") },
+            FauxResponse::text("Done: revised."),
+        ]);
+        let runtime = Runtime::new(crate::runtime::RuntimeOptions {
+            cwd: home.path().into(),
+            paths: Some(crate::config::Paths { home: home.path().into() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(faux.stream_fn()),
+            session: crate::runtime::SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        let (own, mut events) = crate::worker::spawn(runtime);
+        let pool = TaskPool::new(own, 1, None);
+        let brief = TaskBrief { instruction: "count".into(), workspace: Some(false), ..Default::default() };
+        let source = || PulseSource::module("test");
+        let first = pool.start(brief.clone(), source(), None).await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let crate::worker::WorkerEvent::Settled { outcome, .. } = event {
+                pool.settled(&first.task, &outcome).unwrap();
+                break;
+            }
+        }
+        let second = pool.start(brief, source(), None).await.unwrap();
+        let resume = || pool.continue_task(&first.task.0, "recount", 2, source(), None);
+        {
+            let mut queued = Box::pin(resume());
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            assert_eq!(pool.0.slots.available_permits(), 0);
+        }
+        let mut queued = Box::pin(resume());
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        // The scripted hold belongs to the second run; wait until it has consumed that response.
+        while faux.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        pool.0.runs.lock().unwrap()[&second.task].worker.abort();
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), queued).await.unwrap().unwrap().0, 1);
+        // A dropped reservation, including one unwound by a preparation failure, is reusable.
+        let guard = pool.slot().await;
+        assert!(
+            tokio::spawn(async move {
+                let _guard = guard;
+                panic!("simulated worker panic");
+            })
+            .await
+            .unwrap_err()
+            .is_panic()
+        );
+        assert_eq!(pool.0.slots.available_permits(), 1);
+    }
+
     /// A send-back whose round cannot start leaves the task as it was: settled, with its report
     /// under its own name (decision D135).
     #[tokio::test]
@@ -1267,7 +1333,7 @@ mod tests {
 
         let worker = pool.0.runs.lock().unwrap()[&started.task].worker.clone();
         worker.start("something else", source(), None).unwrap();
-        let refused = pool.continue_task(&started.task.0, "count again", 2, source(), None).unwrap_err();
+        let refused = pool.continue_task(&started.task.0, "count again", 2, source(), None).await.unwrap_err();
         assert!(refused.contains("busy"), "{refused}");
         assert_eq!(vault.read(&report).unwrap(), "Three.");
         assert!(vault.read(&format!("{folder}/report.round-0.md")).is_err());

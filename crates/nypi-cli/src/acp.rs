@@ -70,32 +70,48 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
     let Some(profile) = settings.tasks.acp_agent(&name) else {
         anyhow::bail!("no ACP agent is named {name}; the agents: {}", settings.tasks.acp_agent_names().join(", "));
     };
+    let checked = check_profile(paths, &settings, &name, profile, full).await;
+    nypi_core::acp_worker::HarnessCheck::record(paths, name, checked.is_ok())?;
+    checked
+}
+
+async fn check_profile(
+    paths: &Paths,
+    settings: &Settings,
+    name: &str,
+    profile: &nypi_core::config::AcpAgentSettings,
+    full: bool,
+) -> anyhow::Result<()> {
+    if !profile.enabled {
+        anyhow::bail!("the coding harness {name} is disabled");
+    }
     let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
     // In a folder of its own, so a check never touches the user's work.
-    let folder = std::env::temp_dir().join(format!("nypi-acp-check-{}", std::process::id()));
-    std::fs::create_dir_all(&folder)?;
+    let scratch = tempfile::Builder::new().prefix("nypi-acp-check-").tempdir()?;
+    let folder = scratch.path().to_path_buf();
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
     let sandbox = sandbox.in_folder(&folder);
-    let own_keys = Default::default();
+    let own_keys = nypi_core::device::LocalHarnessHost::new(paths.clone()).own_keys();
     let launch = nypi_core::acp_worker::launch(nypi_core::acp_worker::LaunchInputs {
-        agent: &name,
+        agent: name,
         settings: profile,
         sandbox: &sandbox,
         cwd: folder.clone(),
-        task: None,
+        role: nypi_core::acp_worker::LaunchRole::Check,
         own_keys: &own_keys,
         approval: settings.approval.mode,
         sandbox_mode: settings.sandbox.mode,
     })
+    .await
     .map_err(|error| anyhow::anyhow!(error))?;
     println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });
     let fabric = settings.tasks.fabric.enabled.then_some(profile.mcp_transport);
     let lines =
-        nypi_core::acp_worker::check(&name, launch, std::sync::Arc::new(nypi_core::acp::connect), full, fabric).await;
-    let _ = std::fs::remove_dir_all(&folder);
+        nypi_core::acp_worker::check(name, launch, std::sync::Arc::new(nypi_core::acp::connect), full, fabric).await;
+    let scrubber = nypi_core::shared::live_scrubber(&paths.home);
     let mut failed = 0;
     for line in &lines {
-        println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, line.text);
+        println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, scrubber.scrub(&line.text));
         failed += usize::from(!line.ok);
     }
     if failed > 0 {

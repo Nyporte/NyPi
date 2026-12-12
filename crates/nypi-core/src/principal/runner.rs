@@ -1730,6 +1730,7 @@ pub(super) async fn log_steps(
                 let _ = logs.event(
                     &id,
                     &ActivationEvent::AssistantTurn {
+                        external: reply.api == "acp",
                         at: now(),
                         thinking: thinking.join("\n\n"),
                         text: reply.text(),

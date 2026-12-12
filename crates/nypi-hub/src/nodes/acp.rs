@@ -15,10 +15,13 @@ use super::{Nodes, RemoteNode};
 
 /// One ACP session, as the hub's side holds it: whichever link its device is on.
 pub(super) struct RemoteAcp {
-    device: String,
+    pub(super) device: String,
+    received: u64,
+    pub(super) sent: u64,
+    pub(super) legacy: bool,
     /// Waits for the node to say whether the harness started.
     opened: Option<oneshot::Sender<Result<Option<McpServerConfig>, String>>>,
-    lines: mpsc::UnboundedSender<nypi_node::AcpIncoming>,
+    pub(super) lines: mpsc::UnboundedSender<nypi_node::AcpIncoming>,
     fabric: mpsc::UnboundedSender<nypi_node::FabricIncoming>,
 }
 
@@ -86,14 +89,29 @@ impl RemoteNode {
                     let _ = opened.send(Err(reason));
                 }
             }
-            FromNode::AcpRecv { id, line } => match sessions.get(&id) {
+            FromNode::AcpDelivery { id, sequence, line } => match sessions.get_mut(&id) {
                 Some(session) => {
+                    if sequence > session.received {
+                        let _ = session.lines.send(nypi_node::AcpIncoming::Line(line));
+                        session.received = sequence;
+                    }
+                    let _ = self.to_node.send(ToNode::AcpAck { id, sequence });
+                }
+                None => orphan(id),
+            },
+            FromNode::AcpRecv { id, line } => match sessions.get_mut(&id) {
+                Some(session) => {
+                    session.legacy = true;
                     let _ = session.lines.send(nypi_node::AcpIncoming::Line(line));
                 }
                 None => orphan(id),
             },
             FromNode::AcpClosed { id, reason, stderr_tail } => {
-                if let Some(session) = sessions.remove(&id) {
+                if let Some(mut session) = sessions.remove(&id) {
+                    if let Some(opened) = session.opened.take() {
+                        let _ =
+                            opened.send(Err(reason.clone().unwrap_or_else(|| "harness closed while opening".into())));
+                    }
                     let _ = session.lines.send(nypi_node::AcpIncoming::Closed { reason, stderr_tail });
                 }
             }
@@ -121,12 +139,20 @@ impl Nodes {
         let (lines_in, rx_lines) = mpsc::unbounded_channel();
         let (fabric_in, rx_fabric) = mpsc::unbounded_channel();
         let (opened, answer) = tokio::sync::oneshot::channel();
-        let entry =
-            RemoteAcp { device: device.to_string(), opened: Some(opened), lines: lines_in.clone(), fabric: fabric_in };
+        let entry = RemoteAcp {
+            legacy: false,
+            sent: 0,
+            received: 0,
+            device: device.to_string(),
+            opened: Some(opened),
+            lines: lines_in.clone(),
+            fabric: fabric_in,
+        };
         self.acp.lock().unwrap().insert(id.clone(), entry);
         let mut opening =
             Opening { nodes: self.clone(), device: device.to_string(), id: id.clone(), asked: false, opened: false };
         let open = ToNode::AcpOpen {
+            replay: true,
             id: id.clone(),
             agent: request.agent,
             cwd: request.cwd,
@@ -163,7 +189,20 @@ impl Nodes {
             loop {
                 let message = tokio::select! {
                     line = outgoing.recv() => match line {
-                        Some(line) => ToNode::AcpSend { id: sid.clone(), line },
+                        Some(line) => {
+                            // Serialize dispatch with publication of the reconnect watermark.
+                            loop {
+                                let Some(link) = nodes.link_within(&name, nodes.grace()).await else { return };
+                                let connected = nodes.connected.lock().unwrap();
+                                if !connected.get(&name).is_some_and(|current| Arc::ptr_eq(current, &link)) { continue; }
+                                let mut sessions = nodes.acp.lock().unwrap();
+                                let Some(session) = sessions.get_mut(&sid) else { return };
+                                session.sent += 1;
+                                let _ = link.to_node.send(ToNode::AcpSend { id: sid.clone(), sequence:session.sent, line });
+                                break;
+                            }
+                            continue;
+                        },
                         None => break,
                     },
                     Some((req_id, result, error)) = answers.recv() => {
@@ -204,6 +243,13 @@ impl Nodes {
                 let _ = node.to_node.send(ToNode::AcpClose { id: sid });
             }
         });
-        Ok(nypi_node::NodeAcpSession::new(mcp_server, rx_lines, tx_lines, rx_fabric, tx_fabric, close))
+        Ok(nypi_node::NodeAcpSession::new(
+            mcp_server,
+            nypi_node::AcpInput::Registered(rx_lines),
+            tx_lines,
+            rx_fabric,
+            tx_fabric,
+            close,
+        ))
     }
 }

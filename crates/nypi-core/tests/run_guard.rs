@@ -173,7 +173,7 @@ async fn a_run_that_panics_fails_its_task_frees_its_slot_and_leaves_the_worker_w
     assert_eq!(pool.running(), 0, "its slot is free");
 
     // The same worker takes the next round, and a job that panics ends alone.
-    pool.continue_task(&started.task.0, "count again", 2, PulseSource::module("test"), None).unwrap();
+    pool.continue_task(&started.task.0, "count again", 2, PulseSource::module("test"), None).await.unwrap();
     let WorkerEvent::Settled { outcome, .. } = settled(&mut events).await else { unreachable!() };
     assert_eq!(outcome.unwrap().status.text, "counted.");
     assert!(own.with::<()>(|_| Box::pin(async { panic!("a fault in a job") })).await.is_none());

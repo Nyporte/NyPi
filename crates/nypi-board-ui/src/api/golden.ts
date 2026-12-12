@@ -533,6 +533,11 @@ export const golden = {
     "medium",
     "long"
   ] satisfies wire.GoalTerm[],
+  HarnessReadiness: [
+    "disabled",
+    "missing",
+    "installed"
+  ] satisfies wire.HarnessReadiness[],
   InboxItem: [
     {
       "agent": "lucia",
@@ -1595,6 +1600,17 @@ export const golden = {
         "quietMinutes": 10,
         "reviewsToday": 3
       },
+      "harnesses": [
+        {
+          "binary": "codex",
+          "check": {
+            "at": "2026-01-01T00:00:00Z",
+            "passed": true
+          },
+          "name": "codex",
+          "readiness": "installed"
+        }
+      ],
       "levels": [
         "off",
         "low",
@@ -1674,6 +1690,17 @@ export const golden = {
         "quietMinutes": 10,
         "reviewsToday": 0
       },
+      "harnesses": [
+        {
+          "binary": "codex",
+          "check": {
+            "at": "2026-01-01T00:00:00Z",
+            "passed": true
+          },
+          "name": "codex",
+          "readiness": "installed"
+        }
+      ],
       "levels": [],
       "models": [],
       "principal": {

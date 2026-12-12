@@ -12,6 +12,7 @@ pub mod campaign;
 pub mod chat;
 pub mod child;
 pub mod citations;
+mod codex;
 pub mod compaction;
 pub mod config;
 pub mod delegate;

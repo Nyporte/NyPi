@@ -116,11 +116,6 @@ impl Translate {
         }
     }
 
-    /// Nothing of the prompt was shown yet.
-    pub(super) fn is_untouched(&self) -> bool {
-        self.open.is_none() && self.last.is_none() && self.tools.is_empty()
-    }
-
     pub(super) fn with_fabric(mut self, server: Option<&str>, log: Option<&crate::fabric::FabricCallLog>) -> Translate {
         if let (Some(server), Some(log)) = (server, log) {
             self.fabric = Some((server.to_string(), log.clone()));

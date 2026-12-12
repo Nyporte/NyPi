@@ -109,7 +109,27 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
         })
         .collect();
     let levels = nypi_ai::ThinkingLevel::ALL.iter().map(|level| level.as_str().to_string()).collect();
+    let mut checks = nypi_core::acp_worker::HarnessCheck::latest(paths)?;
+    let harnesses = settings
+        .tasks
+        .acp_agent_names()
+        .into_iter()
+        .filter_map(|name| {
+            use nypi_board_proto::{HarnessCheck, HarnessHealth, HarnessReadiness};
+            let profile = settings.tasks.acp_agent(&name)?;
+            let readiness = if !profile.enabled {
+                HarnessReadiness::Disabled
+            } else if nypi_core::acp_worker::resolve_binary(&profile.binary).is_some() {
+                HarnessReadiness::Installed
+            } else {
+                HarnessReadiness::Missing
+            };
+            let check = checks.remove(&name).map(|check| HarnessCheck { at: check.at, passed: check.passed });
+            Some(HarnessHealth { name, binary: profile.binary.clone(), readiness, check })
+        })
+        .collect();
     Ok(SettingsView {
+        harnesses,
         models,
         catalog,
         levels,
@@ -371,7 +391,8 @@ mod tests {
         let offered = |own: &PrincipalSetting| -> Vec<(String, bool)> {
             own.choices.iter().map(|choice| (choice.runner.clone(), choice.available)).collect()
         };
-        let plain = [("agy", true), ("native", true), ("auto", true)].map(|(runner, on)| (runner.to_string(), on));
+        let plain = [("agy", true), ("codex", true), ("native", true), ("auto", true)]
+            .map(|(runner, on)| (runner.to_string(), on));
         assert_eq!(offered(&own), plain);
 
         std::fs::write(
@@ -416,7 +437,8 @@ mod tests {
         assert_eq!((now.runner.as_str(), now.agent.as_deref()), ("auto", Some("other")));
         assert_eq!((now.agent_model.as_deref(), now.fallback_to_native), (Some("theirs"), false));
         assert_eq!(principal_model(&load(&paths).unwrap()), "other/theirs");
-        let expected = [("agy", true), ("asleep", false), ("other", true), ("native", true), ("auto", true)];
+        let expected =
+            [("agy", true), ("codex", true), ("asleep", false), ("other", true), ("native", true), ("auto", true)];
         assert_eq!(offered(&now), expected.map(|(runner, on)| (runner.to_string(), on)));
 
         let file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.settings()).unwrap()).unwrap();

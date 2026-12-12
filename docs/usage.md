@@ -159,19 +159,18 @@ the agent still starts without it.
 ### Command tools
 
 Any program can become a tool. Lucia sees the description and the parameter schema, and NyPi fills the arguments
-into the command. No shell is involved, so an argument can never run a second command. This example makes the
-Codex CLI a coding specialist:
+into the command. Each argument goes directly to the program. This example counts the lines in a file.
 
 ```json
 {
   "commandTools": {
-    "codex": {
-      "description": "Delegate a self-contained coding task to OpenAI Codex. Give it the full task, the files involved, and how to verify the result.",
-      "command": ["codex", "exec", "{task}"],
+    "count_lines": {
+      "description": "Count the lines in the given file.",
+      "command": ["wc", "-l", "--", "{path}"],
       "parameters": {
         "type": "object",
-        "properties": { "task": { "type": "string", "description": "The complete task description" } },
-        "required": ["task"]
+        "properties": { "path": { "type": "string", "description": "Path to the file" } },
+        "required": ["path"]
       },
       "timeoutSeconds": 3600
     }
@@ -520,10 +519,11 @@ model unless you name one), without doing anything twice; you are told when that
 }
 ```
 
-`runner` is `agy`, the name of an agent under `tasks.acpAgents`, `native` (NyPi's own loop, on `model`), or `auto` (what
+`runner` is `agy`, `codex`, the name of an agent under `tasks.acpAgents`, `native` (NyPi's own loop, on `model`), or `auto` (what
 `tasks.defaultRunner` says). `acpModel` is the agent's own model, as the agent names it (for agy either
 `gemini-4-neon`, with `thinking` setting its level, or an id `agy models` prints, such as `gemini-4-neon-xhigh`, whose
-level stands); `model` is always NyPi's. The Principal never takes a coding agent's `tasks.agy.model`.
+level stands). For Codex, choose an ID offered by the signed-in account. `model` selects the native model.
+The Principal's harness model and effort come from `principal.acpModel` and `principal.thinking`.
 After a failure the agent is left alone for `fallbackCooldownSeconds`, longer after each failure in a row, up to an
 hour. With `fallbackToNative` off, what the agent fails at fails, and you are told. The board's Settings page has the
 runner and the fallback on its Principal card; a change applies from the next activation, with no restart. The first
@@ -657,18 +657,25 @@ nypi tasks resume t-dc32a39bf266
 
 ### Coding agents
 
-A task Lucia starts runs on a coding agent you already use, which spends that agent's plan rather than your API
-tokens: the Antigravity CLI (`agy`) out of the box, or any agent that speaks the Agent Client Protocol (ACP). It is
+A task Lucia starts can run on the Antigravity CLI (`agy`), OpenAI Codex (`codex`), or a configured Agent Client
+Protocol (ACP) agent. The harness uses its own account. Board Health counts those runs separately from NyPi's API spend. It is
 still NyPi's task: it shows on the board as it works, you can steer or stop it, Lucia reviews its report against what
 NyPi recorded of each step, and a task sent back goes on in the same agent session. The agent runs inside NyPi's
 sandbox, so it cannot touch NyPi's own folders, and every question it asks goes through the same approvals as NyPi's
-own workers. Work on another device, or that needs a `cred://` credential or the vault, goals, schedules, or assets,
-runs on NyPi's own worker; so does everything when the agent cannot start or sign in (you are told once).
+own workers. The task's device hosts the harness and Fabric provides the cross-device and credential tools.
+When an unavailable harness falls back to NyPi's own worker, NyPi tells you.
 
 ```json
 {
   "tasks": {
     "defaultRunner": "agy",
+    "codex": {
+      "binary": "codex",
+      "args": ["app-server"],
+      "protocol": "codex",
+      "mcpTransport": "http",
+      "thinking": "xhigh"
+    },
     "agy": {
       "enabled": true,
       "binary": "agy",
@@ -701,6 +708,12 @@ runs on NyPi's own worker; so does everything when the agent cannot start or sig
 ```
 
 `defaultRunner` is `native` (NyPi's own worker) or an agent's name. Any agent under `acpAgents` can be chosen by name.
+Use `"runner": "codex"` on a single `start_task` or `"defaultRunner": "codex"` for all tasks that leave the runner
+on `auto`. Sign in to Codex on the device that runs it. The default binary name uses an executable on PATH or the
+ChatGPT app's bundled CLI on macOS, preferring the newer working version. An explicit binary path is used as given.
+Codex negotiates model IDs and reasoning efforts with the installed CLI. Its Principal thread has only the
+Principal's MCP tools. A worker allowed to skip questions uses Codex's never-ask and full-access policies inside
+NyPi's configured process sandbox.
 `passEnv` lets environment variables through that look like secrets (NyPi's own API keys never pass). A flag that
 approves everything (`--dangerously-skip-permissions`, `--yolo`) is taken out of `args` and `extraArgs`, unless a
 task's agent may skip its questions: when your `approval.mode` is `off`, or you set the agent's `skipPermissions`,
@@ -712,7 +725,8 @@ task's session: `model` as the agent names it (`gemini-4-neon`, or a whole id su
 level then stands), `thinking` from `low` to `max`, the nearest the agent offers; without them the agent chooses
 (agy starts at `gemini-4-neon-high`). What the agent does not offer is a warning, and the task runs on what it chose.
 They are your hub's settings for that agent wherever it runs. A session the agent fails to open for a moment is asked
-for again, twice at most, within `startupTimeoutSeconds`. Like approvals, `tasks.agy` and `tasks.acpAgents` are read
+for again, twice at most, within `startupTimeoutSeconds`. A prompt whose dispatch is uncertain fails the round.
+Like approvals, `tasks.agy`, `tasks.codex` and `tasks.acpAgents` are read
 from your own settings only.
 
 ```bash
@@ -721,15 +735,18 @@ nypi acp list
 
 ```bash
 nypi acp check agy --full
+nypi acp check codex --full
 ```
 
 `check` starts the agent as a task would, in an empty folder of its own, and says whether it still works as NyPi
 uses it (the protocol version, a session, a streamed answer, that it connects to NyPi's fabric and lists its tools, and
 with `--full` that it asks before writing a file and that a refusal holds). Run it after the agent updates; if a flag
-changed, fix it in `tasks.agy` rather than waiting for a new NyPi. `list` also shows what your other devices host.
+changed, update the harness profile. Board Settings shows whether the local binary is installed and the date and
+result of its most recent check. `list` also shows what your other devices host.
 
 **On your other computers.** A coding agent runs wherever its task's place is. Install it on the VPS or laptop that
-runs `nypi node`, and name it in that machine's own `~/.nypi/settings.json` (`tasks.agy`, or `tasks.acpAgents`): the
+runs `nypi node`. That machine's own `~/.nypi/settings.json` configures `tasks.agy`, `tasks.codex`, or custom
+agents under `tasks.acpAgents`. The
 node says what it hosts (`nypi devices` shows it), starts the agent in its own sandbox and folder when a task there
 asks, and NyPi carries the session over the link. Which program runs, with which flags, is always that machine's own
 settings; the hub only names the agent.
@@ -740,7 +757,7 @@ and `nypi_vault_read`; and `nypi_http_request`, where NyPi fills in a `cred://` 
 its own tools on its own machine and these for everything beyond it. Each call is judged by NyPi exactly as its own
 worker's (the guard, the approval reviewer, and you, asked once), runs under the target device's rules, and is kept
 in the task's evidence. `tasks.fabric` turns the whole of it, or any part, off; like `tasks.agy`, it is read from your
-own settings only. `mcpTransport` says how an agent reaches these tools: `http` (agy, no extra process) or `stdio`
+own settings only. `mcpTransport` says how an agent reaches these tools: `http` (the default for agy and Codex) or `stdio`
 (every ACP agent supports it; NyPi runs `nypi mcp-bridge` for it).
 
 ### Benchmark
@@ -824,8 +841,7 @@ or two files) she makes herself, since handing it over takes minutes. To keep a 
 `--tools` and leave `delegate` out.
 
 Profile fields: `description`, `domain`, `model` (the model of whoever starts it when left out), `thinking`, and
-`tools`. Coding agent CLIs such as Codex or Claude Code are not specialists: a coding agent that speaks ACP carries
-tasks as a runner (`tasks.acpAgents`, see "Coding agents"), and any other program can be a command tool
+`tools`. Coding harnesses carry tasks as runners (see "Coding agents"), and other programs can be command tools
 (`commandTools`). A profile that still says `"kind": "external"` is skipped with a warning that says so.
 
 ### Sources
@@ -1454,7 +1470,7 @@ current step finish (up to `hub.handoverWaitSeconds`), stops what runs (the new 
 new, and steps down; if anything goes wrong before the end, nothing changes. Env files that were outside the old
 hub's NyPi home arrive as `~/.nypi/env/<name>`, and nothing outside the NyPi home is written. Your settings come along,
 except what is about a computer rather than about you, which stays as it is on the machine that takes over: `sandbox`,
-`relay`, `update`, `tasks.agy`, `tasks.acpAgents`, and `hub.publicAddress`, and `entry`, `hub.cwd`, and `hub.listen`
+`relay`, `update`, `tasks.agy`, `tasks.codex`, `tasks.acpAgents`, and `hub.publicAddress`, and `entry`, `hub.cwd`, and `hub.listen`
 where it has its own.
 
 If the hub is gone (the machine died, or is far away and off), `nypi hub here --force` on a personal node takes over

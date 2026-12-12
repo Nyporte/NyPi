@@ -224,6 +224,11 @@ What Lucia knows and believes, read only (`/api/brain/*`):
 
 ### 2.6 Health (`/health`)
 
+Economics displays NyPi-metered API spend and a count of external harness runs in the selected period (D163).
+A worker round or Principal activation counts once when it has a recorded ACP reply. The harness account handles
+its own billing. A subscription run contributes zero to NyPi's API spend. Historical Principal replies without a
+recorded execution source are excluded from the external run count.
+
 The first three are read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days (another range
 keeps the last numbers in view, dimmed, until its own arrive); the day's spend lives here, not in the top bar:
 
@@ -241,6 +246,10 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
 The System Map that was a sixth tab is gone (decision D151); `/system` and `?tab=system` open Health on its first.
 
 ### 2.6a Settings (`/settings`)
+
+Local harnesses lists agy, Codex and configured ACP agents with their binary, availability, and last dated
+`nypi acp check <agent>` outcome. Availability means the configured executable was found. An unchecked installation
+has no recorded protocol or sign-in evidence. Opening Settings does not start a harness.
 
 Decision D106. *Models*: one card per part of Lucia, worded by the page from the slot the board names (decision
 D148): the planes by their own names (*Chat*, *Principal*, *Worker*), the rest by what they do (*Chat 查询*, chat's

@@ -253,6 +253,7 @@ async fn a_node_at_home_links_directly_and_one_away_moves_from_the_relay_to_a_di
     let node = hub.nodes.get("phone").unwrap();
     let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let call = Call {
+        quiet: false,
         id: "c-move".into(),
         task: None,
         tool: "bash".into(),

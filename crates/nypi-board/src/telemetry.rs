@@ -178,7 +178,11 @@ pub fn build(
     }
 
     // The Principal's tools, nudges, and reviews, from the activations' own logs.
+    let mut external_runs = 0;
     for act in activations::since(reads, paths, window.start_ms) {
+        if act.events.iter().any(|event| matches!(event, ActivationEvent::AssistantTurn { at, external:true, .. } if window.of_text(at).is_some())) {
+            external_runs += 1;
+        }
         for event in &act.events {
             if window.of_text(event_at(event)).is_none() {
                 continue;
@@ -211,6 +215,14 @@ pub fn build(
 
     // The workers' tools, and what the harness did for every plane, from the audit log.
     let audit = reads.audit_scan(&paths.audit(), now.timestamp_millis(), window.start_ms)?;
+    // A tool call can split the assistant transcript into several messages in a single round.
+    external_runs += audit
+        .calls
+        .iter()
+        .filter(|call| call.external && window.of(call.at).is_some())
+        .map(|call| (call.origin.task.as_deref().unwrap_or(&call.origin.session), call.origin.round))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     for tool in &audit.tools {
         let Some(day) = window.of(tool.at) else { continue };
         tools.entry(tool.name.clone()).or_default().call(
@@ -314,7 +326,7 @@ pub fn build(
         })
         .collect();
     tools.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.name.cmp(&b.name)));
-    Ok(Telemetry { days: window.count as u32, daily, by_plane, by_model, tools, reliability })
+    Ok(Telemetry { external_runs, days: window.count as u32, daily, by_plane, by_model, tools, reliability })
 }
 
 #[cfg(test)]
@@ -424,6 +436,35 @@ mod tests {
         assert_eq!((reliability.fabric_calls, reliability.fabric_errors), (2, 1));
         // One day only: the same, in one bucket.
         assert_eq!(build(&ReadCache::new(), &home.paths, 1, 0, home.now).unwrap().daily.len(), 1);
+    }
+
+    /// Several ACP tool spans in one worker round or one Principal activation count as one run.
+    #[test]
+    fn external_runs_count_rounds_and_activations_without_imputing_an_api_price() {
+        let home = Home::new();
+        let mut reply = said(&home, 2, 10, usage(5, 0, 0, 2, 0.0), &[]);
+        if let ActivationEvent::AssistantTurn { external, .. } = &mut reply {
+            *external = true;
+        }
+        home.activation("a-check", &[created(&home, 10, Priority::P1, "review", settled("t-1")), reply.clone(), reply]);
+        let call = |round| {
+            let mut record = home.record(
+                1,
+                "agent",
+                "pulse",
+                "session",
+                json!({"type":"message_end","message":{
+                    "role":"assistant","api":"acp","model":"test","provider":"codex","usage":{"input":10,"output":2}
+                }}),
+            );
+            record["taskId"] = json!("t-1");
+            record["round"] = json!(round);
+            record
+        };
+        home.audit(&[call(0), call(0), call(1)]);
+        let t = build(&ReadCache::new(), &home.paths, 1, 0, home.now).unwrap();
+        assert_eq!(t.external_runs, 3);
+        assert_eq!(t.daily[0].worker_cost + t.daily[0].principal_cost, 0.0);
     }
 
     #[test]

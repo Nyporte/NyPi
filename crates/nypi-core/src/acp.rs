@@ -27,7 +27,7 @@ use tokio_util::task::AbortOnDropHandle;
 /// The two ends of a connection, and what runs behind it.
 pub struct AcpConnection {
     /// What the agent says, line by line, and last why it ended.
-    pub incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+    pub incoming: nypi_node::AcpInput,
     /// What is said to it, each a line without its newline.
     pub outgoing: mpsc::UnboundedSender<String>,
     /// MCP servers that come with the connection, for `session/new` (decision D110): the task's
@@ -41,7 +41,7 @@ pub struct AcpConnection {
 impl AcpConnection {
     /// The connection of a session a node hosts. `beside` ends with it.
     pub fn of_session(mut session: NodeAcpSession, beside: impl Send + 'static) -> AcpConnection {
-        let incoming = std::mem::replace(&mut session.rx_lines, mpsc::unbounded_channel().1);
+        let incoming = std::mem::replace(&mut session.rx_lines, nypi_node::AcpInput::Hosted(mpsc::channel(1).1));
         AcpConnection {
             incoming,
             outgoing: session.tx_lines.clone(),
@@ -54,9 +54,18 @@ impl AcpConnection {
 /// How a connection for a task is made: by a node that starts the agent, or (in tests) in memory.
 pub type AcpConnector = Arc<dyn Fn(AcpLaunch) -> BoxFuture<'static, Result<AcpConnection, String>> + Send + Sync>;
 
+/// The only launch mode that can grant unsandboxed Codex execution is a worker's explicit skip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexMode {
+    Principal,
+    Inspect,
+    Skip,
+}
+
 /// What starting the program needs.
 #[derive(Clone, Debug)]
 pub struct AcpLaunch {
+    pub codex: Option<CodexMode>,
     /// The command as it is run, already inside NyPi's sandbox and with a cleaned environment.
     pub program: std::ffi::OsString,
     pub args: Vec<std::ffi::OsString>,
@@ -86,11 +95,15 @@ pub fn spawn(launch: &AcpLaunch) -> Result<HarnessProcess, String> {
     let (Some(writer), Some(reader), stderr) = child.pipes() else {
         return Err(format!("{:?} was started without its pipes", launch.program));
     };
-    Ok(HarnessProcess {
+    let process = HarnessProcess {
         reader: Box::new(reader) as Box<dyn AsyncRead + Send + Unpin>,
         writer: Box::new(writer) as Box<dyn AsyncWrite + Send + Unpin>,
         stderr: stderr.map(|stderr| Box::new(stderr) as Box<dyn AsyncRead + Send + Unpin>),
         killer: Some(Box::new(move || child.stop())),
+    };
+    Ok(match launch.codex {
+        Some(mode) => crate::codex::adapt(process, mode),
+        None => process,
     })
 }
 
@@ -139,17 +152,47 @@ pub enum Incoming {
     },
 }
 
+/// The reason the harness gave for ending a turn. Missing and vendor-specific values fail closed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TurnStop {
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    MaxTurnRequests,
+    Other(String),
+}
+impl TurnStop {
+    pub(crate) fn read(answer: &Value) -> Self {
+        match answer["stopReason"].as_str().unwrap_or("<missing>") {
+            "end_turn" => Self::EndTurn,
+            "cancelled" => Self::Cancelled,
+            "max_tokens" => Self::MaxTokens,
+            "max_turn_requests" => Self::MaxTurnRequests,
+            other => Self::Other(other.into()),
+        }
+    }
+}
+
 /// Why a request got no result: the agent's JSON-RPC error, with its code, or the end of the
 /// connection, which has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestError {
+    pub dispatch: Dispatch,
     pub code: Option<i64>,
     pub message: String,
 }
 
+/// Only a failure before the outgoing channel accepted the request permits a fresh dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    NotDispatched,
+    DispatchedOutcomeUnknown,
+    Answered,
+}
+
 impl RequestError {
-    fn ended(message: String) -> RequestError {
-        RequestError { code: None, message }
+    pub(crate) fn ended(message: String) -> RequestError {
+        RequestError { dispatch: Dispatch::DispatchedOutcomeUnknown, code: None, message }
     }
 }
 
@@ -257,7 +300,7 @@ impl AcpClient {
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
         // Checked after the request is listed: a connection that ends from here on answers it.
         if self.shared.closed.load(Ordering::SeqCst) || self.out.send(line).is_err() {
-            return Err(RequestError::ended(self.shared.ended()));
+            return Err(RequestError { dispatch: Dispatch::NotDispatched, code: None, message: self.shared.ended() });
         }
         answer.await.unwrap_or_else(|_| Err(RequestError::ended(self.shared.ended())))
     }
@@ -279,6 +322,12 @@ impl AcpClient {
     pub fn respond_error(&self, id: Value, code: i64, message: &str) {
         let line = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
         let _ = self.out.send(line.to_string());
+    }
+
+    /// End a wedged transport and wake every request through the normal connection shutdown.
+    pub(crate) fn terminate(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.let_go();
     }
 
     /// Whether the agent is still there.
@@ -311,6 +360,7 @@ fn dispatch(message: Value, waiting: &Waiting, take: &mut impl FnMut(Incoming)) 
             let Some(sender) = waiting.lock().unwrap().remove(&id) else { return };
             let answer = match (message.get("result"), message.get("error")) {
                 (_, Some(error)) => Err(RequestError {
+                    dispatch: Dispatch::Answered,
                     code: error.get("code").and_then(Value::as_i64),
                     message: error
                         .get("message")
@@ -345,7 +395,16 @@ mod tests {
     ) -> (AcpConnection, mpsc::UnboundedSender<AcpIncoming>, mpsc::UnboundedReceiver<String>) {
         let (say, incoming) = mpsc::unbounded_channel();
         let (outgoing, heard) = mpsc::unbounded_channel();
-        (AcpConnection { incoming, outgoing, mcp_servers: Vec::new(), behind }, say, heard)
+        (
+            AcpConnection {
+                incoming: nypi_node::AcpInput::Registered(incoming),
+                outgoing,
+                mcp_servers: Vec::new(),
+                behind,
+            },
+            say,
+            heard,
+        )
     }
 
     #[tokio::test]
@@ -421,6 +480,7 @@ mod tests {
         let answer =
             r#"read line; echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; read line; echo 'not signed in' >&2"#;
         let launch = AcpLaunch {
+            codex: None,
             program: "sh".into(),
             args: vec!["-c".into(), answer.into()],
             env: vec![],
