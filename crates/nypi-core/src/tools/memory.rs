@@ -118,7 +118,7 @@ impl Tool for MemoryTool {
                     None => self.embed(&query, EmbedKind::Query).await,
                 };
                 let query_embedding = vector.as_ref().map(|(model, v)| (model.as_str(), v.as_slice()));
-                let hits = self.store.search(&query, limit, query_embedding, &self.weights);
+                let hits = self.store.search(&query, limit, query_embedding, &self.weights)?;
                 let mut out = render(&hits);
                 if let Some(note) = note {
                     out.push_str(&format!("\n({note}; matched by keywords only)"));
@@ -134,7 +134,7 @@ impl Tool for MemoryTool {
                     return Ok(refused);
                 }
                 let normalized = memory.to_lowercase();
-                if let Some(existing) = self.store.load().into_iter().find(|m| m.text.to_lowercase() == normalized) {
+                if let Some(existing) = self.store.load()?.into_iter().find(|m| m.text.to_lowercase() == normalized) {
                     return Ok(ToolOutput::text(format!("Already remembered as {}.", existing.id)));
                 }
                 let tags = tags.unwrap_or_default();
@@ -168,7 +168,7 @@ impl Tool for MemoryTool {
             }
             "update" => {
                 let Some(id) = text("id") else { return Ok(ToolOutput::error("update needs the memory `id`")) };
-                let Some(current) = self.store.get(&id) else {
+                let Some(current) = self.store.get(&id)? else {
                     return Ok(ToolOutput::error(format!("No memory {id}")));
                 };
                 let new_text = text("text");
@@ -204,7 +204,7 @@ impl Tool for MemoryTool {
             }
             "forget" => {
                 let Some(id) = text("id") else { return Ok(ToolOutput::error("forget needs the memory `id`")) };
-                if self.store.get(&id).is_none() {
+                if self.store.get(&id)?.is_none() {
                     return Ok(ToolOutput::error(format!("No memory {id}")));
                 }
                 let reason = text("reason").unwrap_or_else(|| "no reason given".into());
@@ -244,8 +244,11 @@ impl MemoryTool {
         let store = self.store.clone();
         tokio::spawn(async move {
             let Ok(Ok(embedding)) = task.await else { return };
-            let unchanged =
-                store.get(&id).is_some_and(|memory| embedding_text(&memory.text, &memory.tags) == embedded_text);
+            let unchanged = store
+                .get(&id)
+                .ok()
+                .flatten()
+                .is_some_and(|memory| embedding_text(&memory.text, &memory.tags) == embedded_text);
             if unchanged {
                 let _ = store.append(&MemoryEvent::Updated {
                     id,

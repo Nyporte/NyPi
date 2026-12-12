@@ -101,11 +101,11 @@ impl Economics {
     }
 
     /// What the planes spent from `since` to before `until` (milliseconds since the epoch).
-    pub fn over(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Economics {
+    pub fn over(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Economics> {
         let turns = crate::chat::turns(paths);
         let mut spends = chat_spends(&turns, since, until);
         spends.extend(principal_spends(reads, paths, since, until));
-        spends.extend(worker_spends(reads, paths, since, until));
+        spends.extend(worker_spends(reads, paths, since, until)?);
         let mut economics = Economics::of(&spends);
         for turn in turns.iter() {
             if turn.ttft_ms == 0 || !ms_of(&turn.at).is_some_and(|at| at >= since && at < until) {
@@ -119,7 +119,7 @@ impl Economics {
         }
         economics.first_reply_ms.sort_unstable();
         economics.lookup_ms.sort_unstable();
-        economics
+        Ok(economics)
     }
 
     pub fn plane(&self, plane: Plane) -> Tally {
@@ -128,11 +128,11 @@ impl Economics {
 }
 
 /// Every spend of the three planes from `since` to before `until`.
-pub fn spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
+pub fn spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
     let mut spends = chat_spends(&crate::chat::turns(paths), since, until);
     spends.extend(principal_spends(reads, paths, since, until));
-    spends.extend(worker_spends(reads, paths, since, until));
-    spends
+    spends.extend(worker_spends(reads, paths, since, until)?);
+    Ok(spends)
 }
 
 fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec<Spend> {
@@ -175,11 +175,11 @@ pub fn principal_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64
         .collect()
 }
 
-fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
+fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
     let now = chrono::Utc::now().timestamp_millis();
     let days = ((now - since).max(0) / 86_400_000) as usize + 2;
-    reads
-        .logged_calls(&paths.audit(), days)
+    Ok(reads
+        .logged_calls(&paths.audit(), days)?
         .iter()
         .flat_map(|chunk| chunk.iter())
         .filter(|call| call.source == "agent" && call.at >= since && call.at < until)
@@ -192,7 +192,7 @@ fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Ve
             latency_ms: call.latency_ms,
             error: call.error,
         })
-        .collect()
+        .collect())
 }
 
 /// How the harness held up in a window, from the audit log.
@@ -208,15 +208,15 @@ pub struct Health {
 }
 
 impl Health {
-    pub fn over(reads: &ReadCache, paths: &Paths, now: i64, since: i64) -> Health {
-        let audit = reads.audit_scan(&paths.audit(), now, since);
-        Health {
+    pub fn over(reads: &ReadCache, paths: &Paths, now: i64, since: i64) -> std::io::Result<Health> {
+        let audit = reads.audit_scan(&paths.audit(), now, since)?;
+        Ok(Health {
             retry_notices: audit.retry_notices(),
             alert_errors: audit.alert_errors,
             guardian_auto_approved: audit.guardian_auto_approved,
             guardian_escalated: audit.guardian_escalated,
             fabric_calls: audit.fabric_calls,
             fabric_errors: audit.fabric_errors,
-        }
+        })
     }
 }

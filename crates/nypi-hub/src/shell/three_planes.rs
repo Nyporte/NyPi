@@ -59,7 +59,7 @@ pub async fn serve(
 ) -> Vec<String> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
-    let (chat, events) = chat::start(runtime, options);
+    let (chat, events) = chat::start_in_hub(runtime, options);
     if let Some(note) = nypi_core::worker::resume_interrupted(chat.worker(), &interrupted) {
         shell.records.emit(alert_record(&Alert::new(AlertLevel::Notice, note)));
     }
@@ -145,7 +145,7 @@ impl ThreePlanes {
             .map_or_else(nypi_core::principal::new_activation_id, |(id, number)| format!("a-{id}-{number}"));
         // What it begins is of the trace it continues, else of its own (decision D121).
         let trace = trigger.trace_id().unwrap_or(&activation).to_string();
-        self.chat.principal().wake_caused(activation.clone(), trigger, cause);
+        self.chat.principal().wake_caused(activation.clone(), trigger, cause).map_err(|error| error.to_string())?;
         let queued = FromHub::ActivationQueued { activation: activation.clone(), origin };
         records.emit(queued.record().in_trace(Some(trace.clone())));
         Ok((Taken::activation(activation), trace))

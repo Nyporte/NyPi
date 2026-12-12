@@ -260,7 +260,7 @@ async fn a_topic_carries_the_conversation_verbatim_and_the_review_reads_the_brie
     let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
     let review = decisions.iter().find(|decision| decision.trigger_kind == "taskSettled").unwrap();
     assert!(review.stimulated_chat && !review.tasks_touched.is_empty());
-    let story = nypi_core::principal::read_activation(&paths, &review.activation_id);
+    let story = nypi_core::principal::read_activation(&paths, &review.activation_id).unwrap();
     let told = story
         .iter()
         .find_map(|event| match event {
@@ -429,7 +429,7 @@ async fn chat_looks_up_side_by_side_changes_nothing_and_hands_up_what_it_found()
     assert!(activation.starts_with("a-"));
     let decisions = nypi_core::principal::DecisionJournal::new(&paths).load();
     assert_eq!(&decisions[0].activation_id, activation);
-    assert!(!nypi_core::principal::read_activation(&paths, activation).is_empty());
+    assert!(!nypi_core::principal::read_activation(&paths, activation).unwrap().is_empty());
     for file in [paths.chat_turns(), paths.decisions(), paths.activations_index(), paths.activation_log(activation)] {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("sk-atlas-7731-value"), "{} holds the secret", file.display());

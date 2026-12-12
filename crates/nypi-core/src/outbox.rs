@@ -259,12 +259,17 @@ impl Outbox {
     /// Look at every notice, oldest first, without copying them. Only what was appended to the
     /// log since the last look is read. Unreadable lines (a crash mid-write) are skipped.
     fn read<R>(&self, look: impl FnOnce(&[Notice]) -> R) -> R {
-        self.notices.read(|notices| look(&notices.list))
+        self.notices.last_good(|notices| look(&notices.list))
     }
 
     /// Every notice, oldest first.
     pub fn load(&self) -> Vec<Notice> {
         self.read(<[Notice]>::to_vec)
+    }
+
+    /// All notices for a read that must report a storage failure.
+    pub fn try_load(&self) -> std::io::Result<Vec<Notice>> {
+        self.notices.read(|notices| notices.list.clone())
     }
 
     /// Notices the user has not heard, oldest first.
@@ -306,7 +311,7 @@ impl Outbox {
             }
             (!goes.is_empty() && goes.len() * 2 >= notices.list.len()).then_some(goes)
         };
-        if self.notices.read(|notices| worth_it(notices).is_none()) {
+        if self.notices.read(|notices| worth_it(notices).is_none())? {
             return Ok(None);
         }
         let Some(round) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/outbox.lock")) else {

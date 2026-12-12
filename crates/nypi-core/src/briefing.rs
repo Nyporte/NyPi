@@ -261,7 +261,7 @@ fn notes_of(hits: &[Hit], folders: &[&str]) -> Vec<BriefingItem> {
 
 fn memories(sources: &Sources, query: &str, now: DateTime<Utc>) -> Vec<BriefingItem> {
     let Some(valve) = sources.valve else { return Vec::new() };
-    let memories = valve.store.snapshot();
+    let Ok(memories) = valve.store.snapshot() else { return Vec::new() };
     let hits = nypi_vault::episodic::rank(&memories, query, MEMORIES * 2, None, &valve.weights, now);
     let lines: Vec<String> = hits
         .iter()
@@ -381,7 +381,7 @@ fn settled_tasks(paths: &Paths) -> Vec<BriefingItem> {
 /// memory marked sensitive is left out, as from every pack: the board shows what a pack held.
 fn commitments(paths: &Paths) -> Vec<BriefingItem> {
     use nypi_vault::episodic::{MemoryKind, MemoryStore};
-    let memories = MemoryStore::new(paths.memory()).snapshot();
+    let Ok(memories) = MemoryStore::new(paths.memory()).snapshot() else { return Vec::new() };
     let lines: Vec<String> = memories
         .iter()
         .rev()

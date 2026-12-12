@@ -347,16 +347,21 @@ mod tests {
             // An accepted activation retains the trigger its first receiver recorded.
             let changed = "New template: {{trigger}}, {{by}}, {{set}}. {{text}}";
             PromptBook::new(&paths).save("scheduled-task", changed).unwrap();
-            let args = serde_json::json!({ "disposition": "completed", "reason": "checked" });
-            let model = FauxProvider::new(vec![
-                FauxResponse::tool_call("done", "conclude_activation", args),
-                FauxResponse::text("Checked."),
-            ]);
-            let (primary, jobs) = conversation(&model);
-            let mut records = primary.thread().records();
-            // Two outstanding offers for the same accepted work must resolve to one start.
+            // The previously running request can resume too. Answer either activation on its own transcript.
+            let model = FauxProvider::answering(|ctx| {
+                Some(if matches!(ctx.messages.last(), Some(nypi_ai::Message::ToolResult(_))) {
+                    FauxResponse::text("Checked.")
+                } else {
+                    FauxResponse::tool_call("done", "conclude_activation", serde_json::json!({
+                        "disposition": "completed", "reason": "checked"
+                    }))
+                })
+            });
+            // Save both offers before the restarted Principal can consume the occurrence.
             let first = tick().await;
             let second = tick().await;
+            let (primary, jobs) = conversation(&model);
+            let mut records = primary.thread().records();
             assert_eq!((first.len(), second.len()), (1, 1));
             for order in first.into_iter().chain(second) {
                 jobs.take(order);
@@ -370,18 +375,17 @@ mod tests {
                     }
                 }
             }).await.expect("the restored activation finished");
-            let opening = model.requests().into_iter().next().unwrap();
-            assert!(opening.messages.iter().any(|message| matches!(message,
+            assert!(model.requests().iter().any(|opening| opening.messages.iter().any(|message| matches!(message,
                 nypi_ai::Message::User(u) if nypi_ai::text_of(&u.content).contains("This task was scheduled")
-            )));
+            ))));
         });
         restart().block_on(async {
             assert!(tick().await.is_empty(), "a dispatched one-shot stays dispatched");
-            let events = nypi_vault::jsonl::records::<ScheduleEvent>(&paths.schedules());
+            let events = nypi_vault::jsonl::records::<ScheduleEvent>(&paths.schedules()).unwrap();
             assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Fired { .. })).count(), 1);
             assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Accepted { .. })).count(), 1);
             assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Started { .. })).count(), 1);
-            let story = nypi_core::principal::read_activation(&paths, &format!("a-{id}-1"));
+            let story = nypi_core::principal::read_activation(&paths, &format!("a-{id}-1")).unwrap();
             use nypi_core::principal::ActivationEvent;
             assert_eq!(story.iter().filter(|e| matches!(e, ActivationEvent::Created { .. })).count(), 1);
             assert_eq!(story.iter().filter(|e| matches!(e, ActivationEvent::Started { .. })).count(), 1);

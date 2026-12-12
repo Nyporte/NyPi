@@ -73,6 +73,8 @@ before changing what a rule protects. Code is named only where a change must go 
 - **A run is its `RunRequest`** (D129). Never add a setter that leaves a value on the `Runtime` for the next run, and
   put back what a run changed when it ends. Its abort scope is begun once, by whoever prepares it, and covers its
   preparation and every request. A task keeps one `TaskId` across its send-back rounds.
+- **Accept before acting** (D161). A worker syncs its task record before preparation; a persistent node syncs its call
+  id before dispatch and applies a journal entry in memory only after persistence succeeds.
 - **A run holds things by guards** (D134), never by a `set_x(true)` whose `set_x(false)` a dropped future would skip.
 - **Specialists are native** (D129). Never run an agent CLI as one: a coding agent is an ACP runner, a program a
   command tool. Parallel work and racing are the Principal's, through the pool.
@@ -126,6 +128,10 @@ before changing what a rule protects. Code is named only where a change must go 
   rather than asked.
 - **An activation's change of state** is written by `principal::journal::Logs::moved` alone (D156): its story's event
   and its index line together. Never write one without the other.
+- **The hub recovers accepted activations** (D161). Chat reports a handoff only after durable acceptance. Restore the
+  typed trigger, joins and batch holds under the same activation id and trace. Reconcile decisions and ledger tasks;
+  a tool dispatch with uncertain effects ends in a recorded interruption. Both Principal runners journal dispatch
+  before a tool acts.
 - **Who runs the Principal** (D137): an ACP agent (`principal.runner`) or NyPi's own loop, which takes over when the
   agent fails. The agent has the Principal's own tools and nothing else: every call goes through
   `AgentConfig::carry_out`, no other permission question is answered yes or put to anybody, and a tool it ran unasked
@@ -413,6 +419,8 @@ before changing what a rule protects. Code is named only where a change must go 
   write lock (`append_unsynced` for the audit log); decide a change from what a log holds with `Folded::append_with`;
   fold with the state's own `LogFold`; read lines with `jsonl::records`. Never give a store a write lock of its own,
   open a log by hand, or read one with `read_to_string`.
+- **JSONL reads retain their meaning** (D161). Leave a partial tail pending, reset a replaced file, and propagate
+  open or read errors without advancing the cursor. A board read that fails returns HTTP 500.
 - **Whole files go through `nypi_vault::atomic`** (D126), never a fixed `.tmp` name; a text whose versions are kept
   (`goals.md`, `self.md`) through `atomic::replace_with_history` alone, from async code inside `spawn_blocking`
   (D150). What NyPi writes in its home is 0600, its folders 0700.

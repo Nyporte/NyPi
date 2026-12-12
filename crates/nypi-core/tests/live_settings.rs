@@ -139,7 +139,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
     let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     chat.say("hello");
     replied(&mut events).await;
-    chat.principal().wake(idle());
+    chat.principal().wake(idle()).unwrap();
     until("the first planning step", || DecisionJournal::new(&paths).load().len() == 1).await;
 
     std::fs::write(paths.settings(), settings("faux/faux-2", Some("faux/faux-2")).to_string()).unwrap();
@@ -148,7 +148,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
     prompt_file(&paths, "principal-idle", "[Custom idle {{why}}]\n{{digest}}");
     chat.say("again");
     replied(&mut events).await;
-    chat.principal().wake(idle());
+    chat.principal().wake(idle()).unwrap();
     until("the second planning step", || DecisionJournal::new(&paths).load().len() == 2).await;
 
     assert_eq!(*chat_seen.lock().unwrap(), ["faux-1", "faux-2"]);
@@ -183,7 +183,7 @@ async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
     std::fs::write(paths.settings(), settings("", None).to_string()).unwrap();
     chat.say("once more");
     replied(&mut events).await;
-    chat.principal().wake(idle());
+    chat.principal().wake(idle()).unwrap();
     until("the third planning step", || DecisionJournal::new(&paths).load().len() == 3).await;
     assert_eq!(chat_seen.lock().unwrap().last().map(String::as_str), Some("faux-1"));
     assert_eq!(principal_seen.lock().unwrap().last().map(String::as_str), Some("faux-1"));
@@ -250,7 +250,7 @@ async fn chat_runs_on_the_work_model_until_one_is_named_for_it() {
     assert_eq!(says("an unknown one").await, "faux-2");
     assert_eq!(says("and again").await, "faux-2");
     let now = chrono::Utc::now().timestamp_millis();
-    let alerts = nypi_core::read_model::ReadCache::new().alerts(&paths.audit(), now + 1_000, now - 60_000);
+    let alerts = nypi_core::read_model::ReadCache::new().alerts(&paths.audit(), now + 1_000, now - 60_000).unwrap();
     let warned: Vec<String> = alerts.into_iter().map(|alert| alert.message).collect();
     assert_eq!(warned, ["chat.model: unknown model nobody/none; staying on faux/faux-2"], "{warned:?}");
     let turns = nypi_core::chat::read_turns(&paths);
@@ -268,7 +268,7 @@ async fn the_work_model_the_planes_fall_back_to_is_the_runtimes_own() {
     let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     chat.say("hello");
     replied(&mut events).await;
-    chat.principal().wake(idle());
+    chat.principal().wake(idle()).unwrap();
     until("the first planning step", || DecisionJournal::new(&paths).load().len() == 1).await;
     assert_eq!(*seen.chat.lock().unwrap(), ["faux-2"], "the flag's model, not the file's");
     assert_eq!(*seen.principal.lock().unwrap(), ["faux-2"]);
@@ -278,7 +278,7 @@ async fn the_work_model_the_planes_fall_back_to_is_the_runtimes_own() {
         std::fs::write(paths.settings(), settings(work).to_string()).unwrap();
         chat.say("again");
         replied(&mut events).await;
-        chat.principal().wake(idle());
+        chat.principal().wake(idle()).unwrap();
         until("the next planning step", || DecisionJournal::new(&paths).load().len() == step + 2).await;
         assert_eq!(seen.chat.lock().unwrap().last().map(String::as_str), Some(on));
         assert_eq!(seen.principal.lock().unwrap().last().map(String::as_str), Some(on));

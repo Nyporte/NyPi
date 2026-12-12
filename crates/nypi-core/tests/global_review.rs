@@ -252,13 +252,9 @@ async fn work_that_never_stops_is_reviewed_hourly_and_ten_minutes_after_it_stops
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("Hi.")));
     let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
-    principal.wake(Trigger::user_signal(
-        "Count the files",
-        "normal",
-        "User: Count the files".into(),
-        String::new(),
-        None,
-    ));
+    principal
+        .wake(Trigger::user_signal("Count the files", "normal", "User: Count the files".into(), String::new(), None))
+        .unwrap();
     until("the task works", || chat.pool().running() == 1).await;
 
     // Forty minutes of work: the quiet clock has nothing to say while a task runs.
@@ -339,11 +335,11 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     let principal = chat.principal().clone();
     let by_hand = || Trigger::Idle { why: Why::Manual.word().into(), digest: String::new() };
 
-    let first = principal.wake(by_hand());
+    let first = principal.wake(by_hand()).unwrap();
     until("the review runs", || principal.status().active.is_some_and(|active| active.id == first)).await;
     assert!(principal.reviewing());
     // A second one asked for meanwhile is let go, and says so.
-    let second = principal.wake(by_hand());
+    let second = principal.wake(by_hand()).unwrap();
     until("the second is let go", || {
         activation_lines(&paths).iter().any(|line| line.id == second && line.state == "finished")
     })
@@ -353,8 +349,9 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     assert!(principal.status().queued.is_empty());
 
     // The user's request suspends it, and is decided first.
-    let users =
-        principal.wake(Trigger::user_signal("What is the time?", "normal", "User: time?".into(), String::new(), None));
+    let users = principal
+        .wake(Trigger::user_signal("What is the time?", "normal", "User: time?".into(), String::new(), None))
+        .unwrap();
     until("the user's is decided", || DecisionJournal::new(&paths).load().iter().any(|d| d.activation_id == users))
         .await;
     assert!(reviews(&paths).is_empty(), "the review has not ended yet");
@@ -684,7 +681,7 @@ async fn the_vaults_upkeep_is_done_when_a_review_starts_and_never_for_one_let_go
     };
 
     // The first review starts, with nothing in the vault to put away, and is held at its model.
-    let first = principal.wake(by_hand(&paths));
+    let first = principal.wake(by_hand(&paths)).unwrap();
     until("the review runs", || principal_model.requests().len() == 1).await;
     assert!(principal.reviewing());
 
@@ -717,7 +714,7 @@ async fn the_vaults_upkeep_is_done_when_a_review_starts_and_never_for_one_let_go
     // A second one asked for by hand is let go: neither asking nor letting go touched the vault.
     let asked = by_hand(&paths);
     assert!(still_there(), "asking for a review moves nothing");
-    let second = principal.wake(asked);
+    let second = principal.wake(asked).unwrap();
     until("the second is let go", || {
         activation_lines(&paths).iter().any(|line| line.id == second && line.state == "finished")
     })

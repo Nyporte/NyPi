@@ -377,7 +377,7 @@ impl Planes {
     }
 
     fn asks(&self, topic: &str) -> String {
-        self.chat.principal().wake(signal(topic))
+        self.chat.principal().wake(signal(topic)).unwrap()
     }
 
     fn fires(&self, text: &str) -> String {
@@ -388,7 +388,7 @@ impl Planes {
             goal: None,
             focus: None,
         };
-        self.chat.principal().wake(trigger)
+        self.chat.principal().wake(trigger).unwrap()
     }
 
     /// The decision of activation `id`, once it ended.
@@ -399,7 +399,7 @@ impl Planes {
     }
 
     fn story(&self, id: &str) -> Vec<ActivationEvent> {
-        read_activation(&self.paths(), id)
+        read_activation(&self.paths(), id).unwrap()
     }
 
     /// The tools an activation's log says were called, in order.
@@ -1059,7 +1059,7 @@ async fn the_users_image_goes_as_an_image_only_to_an_agent_that_takes_them() {
         let planes = Planes::start(Some(&agent), &never(), json!({}));
         let vault = nypi_vault::vault::Vault::open(&planes.paths().vault()).unwrap();
         let shot = nypi_core::attachments::store(&vault, "shot.png", &png).unwrap();
-        let id = planes.chat.principal().wake(signal("What is this?").with_attachments(vec![shot]));
+        let id = planes.chat.principal().wake(signal("What is this?").with_attachments(vec![shot])).unwrap();
         assert_eq!(planes.decided(&id).await.disposition, "noted_only: looked");
         agent.log(|log| {
             let blocks = log.blocks[0].as_array().unwrap();

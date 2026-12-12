@@ -499,7 +499,12 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             // No setting has a say in it (decision D152): it reads while `settings.json` does not.
             let view =
                 off_thread(&board, move |board| planes::chat_view_shared(&board.reads, &board.paths, limit)).await;
-            answer(&board, view.map(|view| ChatView { live: board.hub.plane(Plane::Chat), ..view }))
+            answer(
+                &board,
+                view.map_err(ReadError::from)
+                    .and_then(|r| r.map_err(ReadError::from))
+                    .map(|view| ChatView { live: board.hub.plane(Plane::Chat), ..view }),
+            )
         }
         (&Method::GET, "/api/vault") => match param(&query, "path") {
             Some(path) => {
@@ -514,14 +519,17 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, _) if path.starts_with("/api/activation/") => {
             let id = decode_path(&path["/api/activation/".len()..]);
             let reads = board.reads.clone();
-            let detail = read_planes(&board, move |paths| Ok(planes::activation_detail(&reads, paths, &id))).await;
+            let detail = read_planes(&board, move |paths| {
+                planes::activation_detail(&reads, paths, &id).map_err(ReadError::from)
+            })
+            .await;
             found(&board, detail, "no such activation")
         }
         (&Method::GET, "/api/traces") => {
             let ask = super::traces::TraceQuery::from_query(&query);
             let live = flights(&board);
             let reads = board.reads.clone();
-            let list = read_planes(&board, move |paths| Ok(super::traces::list(&reads, paths, &ask, &live)));
+            let list = read_planes(&board, move |paths| Ok(super::traces::list(&reads, paths, &ask, &live)?));
             answer(&board, list.await)
         }
         (&Method::GET, _) if path.starts_with("/api/trace/") => {
@@ -530,7 +538,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             let secrets = board.secrets();
             let reads = board.reads.clone();
             let detail =
-                read_planes(&board, move |paths| Ok(super::traces::detail(&reads, paths, &id, &live, &secrets))).await;
+                read_planes(&board, move |paths| Ok(super::traces::detail(&reads, paths, &id, &live, &secrets)?)).await;
             found(&board, detail, "no such trace")
         }
         (&Method::GET, "/api/telemetry") => {
@@ -538,12 +546,12 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
             let dropped = board.hub.dropped();
             let (reads, now) = (board.reads.clone(), chrono::Utc::now());
             let built =
-                read_planes(&board, move |paths| Ok(super::telemetry::build(&reads, paths, days, dropped, now)));
+                read_planes(&board, move |paths| Ok(super::telemetry::build(&reads, paths, days, dropped, now)?));
             answer(&board, built.await)
         }
         (&Method::GET, "/api/schedules") => {
             let (reads, now) = (board.reads.clone(), chrono::Utc::now());
-            answer(&board, read_planes(&board, move |paths| Ok(super::brain::schedules(&reads, paths, now))).await)
+            answer(&board, read_planes(&board, move |paths| super::brain::schedules(&reads, paths, now)).await)
         }
         (&Method::GET, _) if path.starts_with("/api/brain/") => {
             brain(&board, &path["/api/brain/".len()..], &query).await
@@ -590,7 +598,7 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
     let hours: i64 = param(query, "hours").and_then(|h| h.parse().ok()).unwrap_or(24).clamp(1, 24 * 90);
     let filter = ActivityFilter::from_query(query);
     let (paths, reads) = (board.paths.clone(), board.reads.clone());
-    let rows = tokio::task::spawn_blocking(move || {
+    let rows = read_planes(board, move |_| {
         let oldest = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
         let tasks = Ledger::new(paths.ledger()).snapshot();
         // Only the sources the rows are made from are parsed: the model calls and tool results
@@ -599,12 +607,11 @@ async fn activity(board: &Arc<Board>, query: &str) -> Response<Body> {
             matches!(audit::raw_source(line), Some("alert" | "approval" | "board" | "reflection" | "pulse"))
                 .then(|| audit::parse(line))
                 .flatten()
-        });
+        })?;
         let records: Vec<&Value> = all.iter().collect();
-        records::activity(&tasks, &records, &oldest, &filter, ledger::process_alive, 400)
+        Ok(records::activity(&tasks, &records, &oldest, &filter, ledger::process_alive, 400))
     })
-    .await
-    .map_err(|_| Failed);
+    .await;
     answer(board, rows)
 }
 
@@ -623,22 +630,21 @@ async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
     match part {
         "summary" => answer(
             board,
-            read_through(board, move |_, paths, settings| Ok(super::brain::summary(paths, settings, now))).await,
+            read_through(board, move |_, paths, settings| super::brain::summary(paths, settings, now)).await,
         ),
         "memories" => {
             let ask = super::brain::MemoryQuery::from_query(query);
-            answer(board, read_planes(board, move |paths| Ok(super::brain::memories(paths, &ask))).await)
+            answer(board, read_planes(board, move |paths| super::brain::memories(paths, &ask)).await)
         }
-        "portrait" => answer(board, read_planes(board, |paths| Ok(super::brain::portrait(paths))).await),
+        "portrait" => answer(board, read_planes(board, super::brain::portrait).await),
         "self" => {
             answer(board, read_through(board, |_, paths, settings| super::brain::self_view(paths, settings)).await)
         }
         "review" => answer(
             board,
-            read_through(board, move |reads, paths, settings| Ok(super::brain::review(reads, paths, settings, now)))
-                .await,
+            read_through(board, move |reads, paths, settings| super::brain::review(reads, paths, settings, now)).await,
         ),
-        "assets" => answer(board, read_planes(board, |paths| Ok(super::brain::assets(paths))).await),
+        "assets" => answer(board, read_planes(board, super::brain::assets).await),
         _ => json(board, StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not found" })),
     }
 }
@@ -683,7 +689,7 @@ async fn story(board: &Arc<Board>, id: String) -> Result<Option<nypi_board_proto
     let live = board.hub.running(&id);
     let secrets = board.secrets();
     let kept = tokio::task::spawn_blocking(move || super::story::kept(&reads, &paths, &id, &secrets, None)).await;
-    let Some(mut detail) = kept.map_err(|_| Failed)? else { return Ok(None) };
+    let Some(mut detail) = kept.map_err(|_| Failed)?.map_err(|_| Failed)? else { return Ok(None) };
     // Its reply under way, as far as it was written (decision D101).
     detail.flight = live.as_deref().and_then(|process| board.hub.flight(process));
     detail.live = live;
@@ -1397,18 +1403,21 @@ async fn planes_event(
     let chat_live = board.hub.plane(Plane::Chat);
     let read = off_thread(board, move |board| {
         let (paths, settings) = (&board.paths, board.settings_kept().0);
-        let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, CHAT_FOLLOWED));
-        let detail = activation.and_then(|id| planes::activation_detail(&board.reads, paths, &id)).map(|detail| {
-            let mut principal = planes::principal_card(&board.reads, paths, &settings, chrono::Utc::now());
-            principal.live = live.clone();
-            (detail, principal)
-        });
-        (view, detail)
+        let view = chat.then(|| planes::chat_view_shared(&board.reads, paths, CHAT_FOLLOWED)).transpose();
+        let detail =
+            activation.map(|id| planes::activation_detail(&board.reads, paths, &id)).transpose()?.flatten().map(
+                |detail| {
+                    let mut principal = planes::principal_card(&board.reads, paths, &settings, chrono::Utc::now());
+                    principal.live = live.clone();
+                    (detail, principal)
+                },
+            );
+        Ok::<_, std::io::Error>((view, detail))
     })
     .await;
-    let (view, detail) = read?;
+    let (view, detail) = read?.map_err(|_| Failed)?;
     let mut events = Vec::new();
-    if let Some(view) = view {
+    if let Some(view) = view.map_err(|_| Failed)? {
         match sent.as_mut() {
             Some(known) => {
                 let changed: Vec<ChatTurn> =
@@ -1469,18 +1478,18 @@ mod tests {
         let secrets = nypi_vault::secrets::SecretScrubber::default();
         // One cache, as a board holds one for every page.
         let reads = nypi_core::read_model::ReadCache::new();
-        let first = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
+        let first = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap().unwrap();
         assert_eq!((first.goal.as_str(), first.report.as_deref()), ("Write the report", None));
-        let shared = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
+        let shared = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap().unwrap();
         assert_eq!(shared, first);
         assert_eq!((reads.stats().views_built, reads.stats().views_shared), (1, 1), "the second page shares it");
-        let theirs = kept(&reads, &two.paths, "t-1", &secrets, None).unwrap();
+        let theirs = kept(&reads, &two.paths, "t-1", &secrets, None).unwrap().unwrap();
         assert_eq!(theirs.goal, "Another home's task");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/t")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/t/report.md"), "It is written.\n").unwrap();
-        let again = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap();
+        let again = kept(&reads, &one.paths, "t-1", &secrets, None).unwrap().unwrap();
         assert_eq!(again.report.as_deref(), Some("It is written.\n"));
-        assert_eq!(kept(&reads, &two.paths, "t-1", &secrets, None).unwrap().report, None);
+        assert_eq!(kept(&reads, &two.paths, "t-1", &secrets, None).unwrap().unwrap().report, None);
         assert_eq!(reads.stats().views_built, 3, "built again only when its workspace changed");
     }
 

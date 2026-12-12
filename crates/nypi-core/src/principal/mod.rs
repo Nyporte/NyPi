@@ -35,6 +35,7 @@ mod fallback;
 pub mod handed;
 mod journal;
 mod lockdown;
+mod recovery;
 mod runner;
 mod tools;
 
@@ -694,6 +695,7 @@ type CurrentSlot = Arc<Mutex<Option<Current>>>;
 #[derive(Clone)]
 pub struct PrincipalHandle {
     inbox: mpsc::UnboundedSender<Wake>,
+    logs: Logs,
     status: Arc<Mutex<PrincipalStatus>>,
     journal: DecisionJournal,
     paths: Paths,
@@ -715,21 +717,29 @@ impl PrincipalHandle {
         fallback::describe(&self.standing, settings)
     }
 
-    /// Wake the Principal with `trigger`, as activation `id`.
-    pub fn wake_with(&self, id: String, trigger: Trigger) {
-        self.wake_caused(id, trigger, None);
+    /// Accept the request on disk before publishing it to the runner. Scheduled occurrences
+    /// already have a durable offer, and a direct delivery has no Principal activation.
+    pub fn wake_caused(&self, id: String, trigger: Trigger, cause: Option<PulseId>) -> std::io::Result<()> {
+        if self.inbox.is_closed() {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the Principal stopped"));
+        }
+        let wake = Wake { id, trigger, cause };
+        if wake.trigger.occurrence().is_none()
+            && !wake.direct()
+            && !self
+                .logs
+                .moved(&runner::Activation::of(wake.clone()), Transition::Created { summary: String::new() })?
+        {
+            return Ok(());
+        }
+        self.inbox.send(wake).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the Principal stopped"))
     }
 
-    /// The same, caused by the pulse `cause` (the user's message): what it starts traces back.
-    pub fn wake_caused(&self, id: String, trigger: Trigger, cause: Option<PulseId>) {
-        let _ = self.inbox.send(Wake { id, trigger, cause });
-    }
-
-    /// Wake the Principal with `trigger`; returns the activation's id.
-    pub fn wake(&self, trigger: Trigger) -> String {
+    /// The id is returned only after handoff succeeded.
+    pub fn wake(&self, trigger: Trigger) -> std::io::Result<String> {
         let id = new_activation_id();
-        self.wake_with(id.clone(), trigger);
-        id
+        self.wake_caused(id.clone(), trigger, None)?;
+        Ok(id)
     }
 
     /// A run began or ended, the pool's or the conversation's own worker's, and `executing` says
@@ -819,7 +829,7 @@ pub struct PrincipalParts {
 }
 
 /// Start the Principal in a task of its own.
-pub fn start(parts: PrincipalParts) -> PrincipalHandle {
+pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
     let (inbox, waking) = mpsc::unbounded_channel();
     let status: Arc<Mutex<PrincipalStatus>> = Arc::default();
     let journal = DecisionJournal::new(&parts.paths);
@@ -829,7 +839,9 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         clocks: Mutex::new(crate::global_review::Clocks::new(tokio::time::Instant::now())),
         changed: tokio::sync::Notify::new(),
     });
+    let logs = Logs { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() };
     let handle = PrincipalHandle {
+        logs: logs.clone(),
         inbox,
         status: status.clone(),
         journal: journal.clone(),
@@ -860,10 +872,11 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         scrubber: parts.scrubber.clone(),
         reads: parts.reads.clone(),
     }));
-    let agent = Agent::new(AgentConfig { tools, ..parts.config.clone() }, Vec::new());
-    let logs = Logs { paths: parts.paths.clone(), scrubber: parts.scrubber.clone() };
+    let mut config = AgentConfig { tools, ..parts.config.clone() };
+    config.gates.push(Arc::new(recovery::BeforeDispatch { current: current.clone(), logs: logs.clone() }));
+    let agent = Agent::new(config, Vec::new());
     let settings_changed = crate::shared::settings_changed(&parts.paths.home);
-    let executive = Runner {
+    let mut executive = Runner {
         warm: fallback::warm(parts.acp.as_ref(), &parts.scrubber),
         standing,
         unmet_said: Default::default(),
@@ -880,7 +893,12 @@ pub fn start(parts: PrincipalParts) -> PrincipalHandle {
         held: Vec::new(),
         settings_changed,
     };
-    tokio::spawn(executive.run(waking));
+    // Recover before exposing the handle, so a live submission cannot race the startup scan.
+    if recover && let Err(error) = executive.recover() {
+        executive.storage_error(&error);
+    } else {
+        tokio::spawn(executive.run(waking));
+    }
     handle
 }
 

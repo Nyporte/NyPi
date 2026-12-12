@@ -86,23 +86,23 @@ fn specialists(paths: &Paths) -> Vec<nypi_core::specialist::Specialist> {
 }
 
 /// `/api/brain/summary`: how much of each kind Lucia keeps, for the Brain view's tabs.
-pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> BrainSummary {
+pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Result<BrainSummary, ReadError> {
     let notes = Vault::open_existing(&paths.vault()).map(|vault| vault.note_files("")).unwrap_or_default();
-    BrainSummary {
+    Ok(BrainSummary {
         agent: settings.agent_name.clone(),
         vault_notes: notes.len() as u32,
-        memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).load().len() as u32,
-        portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).load().len() as u32,
+        memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).snapshot()?.len() as u32,
+        portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).try_load()?.len() as u32,
         reflections: reflection_files(paths).len() as u32,
-        reviews_today: PassLog::new(paths.dmn_passes()).today(now).0 as u32,
-        assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).list().len() as u32,
-    }
+        reviews_today: PassLog::new(paths.dmn_passes()).try_today(now)?.0 as u32,
+        assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).try_list()?.len() as u32,
+    })
 }
 
 /// `/api/brain/memories`: a memory marked sensitive shows that it is there, never its text,
 /// and is found by its tags only.
-pub fn memories(paths: &Paths, ask: &MemoryQuery) -> MemoryList {
-    let mut found: Vec<nypi_vault::episodic::Memory> = nypi_vault::episodic::MemoryStore::new(paths.memory()).load();
+pub fn memories(paths: &Paths, ask: &MemoryQuery) -> Result<MemoryList, ReadError> {
+    let mut found: Vec<nypi_vault::episodic::Memory> = nypi_vault::episodic::MemoryStore::new(paths.memory()).load()?;
     if let Some(q) = ask.q.as_ref().map(|q| q.to_lowercase()) {
         found.retain(|memory| {
             let tags = memory.tags.iter().any(|tag| tag.to_lowercase().contains(&q));
@@ -140,12 +140,12 @@ pub fn memories(paths: &Paths, ask: &MemoryQuery) -> MemoryList {
             }
         })
         .collect();
-    MemoryList { memories, total }
+    Ok(MemoryList { memories, total })
 }
 
 /// `/api/brain/portrait`: each trait with the user's own words it rests on.
-pub fn portrait(paths: &Paths) -> PortraitView {
-    let traits = nypi_core::portrait::Portrait::new(paths.portrait()).load();
+pub fn portrait(paths: &Paths) -> Result<PortraitView, ReadError> {
+    let traits = nypi_core::portrait::Portrait::new(paths.portrait()).try_load()?;
     let updated = traits.iter().map(|t| t.updated.clone()).max();
     let traits = traits
         .into_iter()
@@ -159,7 +159,7 @@ pub fn portrait(paths: &Paths) -> PortraitView {
             evidence: t.evidence.into_iter().map(|e| EvidenceQuote { at: e.at, quote: e.quote }).collect(),
         })
         .collect();
-    PortraitView { traits, updated }
+    Ok(PortraitView { traits, updated })
 }
 
 /// A reflection as `reflection.rs` writes it: a title line, then sections of bullets.
@@ -232,9 +232,13 @@ pub(crate) fn outcome(outcome: Outcome) -> ReviewOutcome {
 /// the switch, today's reviews of every kind (a count: no limit stands beside it, decision D146),
 /// and the passes with the traces they are in. A pass names the Principal's activation it was; one
 /// older than that is found by the task it started or the review activation that began near it.
-pub fn review(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> ReviewView {
-    let log = PassLog::new(paths.dmn_passes());
-    let mut passes = log.load();
+pub fn review(
+    reads: &ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> Result<ReviewView, ReadError> {
+    let mut passes = nypi_vault::jsonl::records::<nypi_core::review_log::Pass>(&paths.dmn_passes())?.as_ref().clone();
     let midnight = now.with_timezone(&chrono::Local).date_naive();
     let is_today = |at: &str| {
         DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&chrono::Local).date_naive() == midnight)
@@ -244,8 +248,8 @@ pub fn review(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTi
     let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
     passes.reverse();
     passes.truncate(PASSES_SHOWN);
-    let roots = Roots::open(reads, paths);
-    let lines = nypi_core::principal::activation_index(paths);
+    let roots = Roots::open(reads, paths)?;
+    let lines = nypi_vault::jsonl::records::<nypi_core::principal::ActivationLine>(&paths.activations_index())?;
     let idle: Vec<(i64, &str)> = lines
         .iter()
         .filter(|line| line.kind == "idle" && line.state == "created")
@@ -274,13 +278,13 @@ pub fn review(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTi
             }
         })
         .collect();
-    ReviewView { enabled: settings.global_review.enabled, used_today, cost_today, passes }
+    Ok(ReviewView { enabled: settings.global_review.enabled, used_today, cost_today, passes })
 }
 
 /// `/api/brain/assets`: the registry (secrets by handle only), the outbox, the specialists.
-pub fn assets(paths: &Paths) -> AssetsView {
+pub fn assets(paths: &Paths) -> Result<AssetsView, ReadError> {
     let assets = nypi_vault::assets::AssetRegistry::new(paths.assets())
-        .list()
+        .try_list()?
         .into_iter()
         .map(|record| AssetItem {
             id: record.id,
@@ -295,7 +299,7 @@ pub fn assets(paths: &Paths) -> AssetsView {
             updated_at: record.updated_at,
         })
         .collect();
-    let mut notices = nypi_core::outbox::Outbox::new(paths.outbox()).load();
+    let mut notices = nypi_core::outbox::Outbox::new(paths.outbox()).try_load()?;
     notices.reverse();
     notices.truncate(NOTICES_SHOWN);
     let outbox = notices
@@ -339,7 +343,7 @@ pub fn assets(paths: &Paths) -> AssetsView {
             tools: specialist.profile.tools.unwrap_or_default(),
         })
         .collect();
-    AssetsView { assets, outbox, specialists }
+    Ok(AssetsView { assets, outbox, specialists })
 }
 
 /// A schedule's trigger in its parts (decision D148): the page says them in words, so the board
@@ -383,15 +387,15 @@ fn weekday(day: chrono::Weekday) -> Weekday {
 
 /// `/api/schedules`: every schedule, the active ones first, with the activation each last
 /// started and its trace.
-pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> SchedulesView {
-    let mut all = ScheduleStore::new(paths.schedules()).load_all();
+pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Result<SchedulesView, ReadError> {
+    let mut all = ScheduleStore::new(paths.schedules()).try_load_all()?;
     all.sort_by_key(|schedule| schedule.finished);
     // The newest activation each schedule's prompt started, from the activations' own triggers;
     // only schedules that fired have one.
     let mut waiting: HashSet<&str> =
         all.iter().filter(|schedule| schedule.last_fired.is_some()).map(|schedule| schedule.id.as_str()).collect();
     let mut started: HashMap<String, String> = HashMap::new();
-    let lines = nypi_core::principal::activation_index(paths);
+    let lines = nypi_vault::jsonl::records::<nypi_core::principal::ActivationLine>(&paths.activations_index())?;
     // Back to the oldest of their last firings, not to when the oldest schedule was made: a firing
     // that only notified has no activation to find, however far back it is looked for.
     let fired = all.iter().filter_map(|schedule| ms_of(schedule.last_fired.as_deref()?)).min();
@@ -402,14 +406,14 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Schedu
         }
         if line.kind == "schedulePrompt"
             && line.state == "created"
-            && let Some(act) = activations::act(reads, paths, &line.id)
+            && let Some(act) = activations::try_act(reads, paths, &line.id)?
             && let Some(schedule) = act.schedule()
             && waiting.remove(schedule)
         {
             started.insert(schedule.to_string(), line.id.clone());
         }
     }
-    let roots = Roots::open(reads, paths);
+    let roots = Roots::open(reads, paths)?;
     let schedules = all
         .into_iter()
         .map(|schedule| {
@@ -446,7 +450,7 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Schedu
             }
         })
         .collect();
-    SchedulesView { schedules }
+    Ok(SchedulesView { schedules })
 }
 
 #[cfg(test)]
@@ -483,7 +487,7 @@ mod tests {
             store.append(&MemoryEvent::Recalled { id: "m-2".into(), at: home.ago(50) }).unwrap();
         }
         let ids = |ask: &str| {
-            let list = memories(&home.paths, &MemoryQuery::from_query(ask));
+            let list = memories(&home.paths, &MemoryQuery::from_query(ask)).unwrap();
             (list.memories.iter().map(|memory| memory.id.clone()).collect::<Vec<_>>(), list.total)
         };
         assert_eq!(ids("").0, ["m-3", "m-2", "m-1"]);
@@ -493,7 +497,7 @@ mod tests {
         assert_eq!(ids("q=may").0, ["m-1"]);
         assert_eq!(ids("q=shop").1, 3);
         assert_eq!(ids("limit=1"), (vec!["m-3".to_string()], 3));
-        let list = memories(&home.paths, &MemoryQuery::from_query(""));
+        let list = memories(&home.paths, &MemoryQuery::from_query("")).unwrap();
         let sensitive = &list.memories[0];
         assert!(sensitive.sensitive && sensitive.text.is_empty());
         assert_eq!(list.memories[1].recalls, 3);
@@ -524,7 +528,7 @@ mod tests {
                 evidence: vec![evidence],
             })
             .unwrap();
-        let view = super::portrait(&home.paths);
+        let view = super::portrait(&home.paths).unwrap();
         assert_eq!(view.traits.len(), 1);
         let shown = &view.traits[0];
         assert_eq!(
@@ -551,7 +555,7 @@ mod tests {
         assert_eq!(reflection.title, "Reflection on task t-1 (Lucia)");
         assert_eq!(reflection.task.as_deref(), Some("t-1"));
         assert_eq!(reflection.proposals, ["Run the tests first", "cargo: use --workspace"]);
-        let summary = summary(&home.paths, &settings, home.now);
+        let summary = summary(&home.paths, &settings, home.now).unwrap();
         assert_eq!((summary.portrait_traits, summary.reflections), (1, 1));
     }
 
@@ -583,7 +587,7 @@ mod tests {
         )
         .unwrap();
 
-        let view = assets(&home.paths);
+        let view = assets(&home.paths).unwrap();
         let asset = &view.assets[0];
         assert_eq!((asset.kind.as_str(), asset.steward.as_str()), ("domain", "user"));
         assert_eq!(asset.secret_refs, ["cred://dns/api"]);
@@ -598,7 +602,7 @@ mod tests {
             (view.specialists[0].kind, view.specialists[0].tools.as_slice()),
             (SpecialistKind::Native, &["read".to_string()][..])
         );
-        assert_eq!(summary(&home.paths, &Settings::default(), home.now).assets, 1);
+        assert_eq!(summary(&home.paths, &Settings::default(), home.now).unwrap().assets, 1);
     }
 
     /// Decision D145: every pass of the day is counted, whichever engine wrote it, and each is
@@ -651,7 +655,7 @@ mod tests {
             ],
         );
         let mut settings = Settings::default();
-        let view = review(&ReadCache::new(), &home.paths, &settings, home.now);
+        let view = review(&ReadCache::new(), &home.paths, &settings, home.now).unwrap();
         assert!(view.enabled, "on unless the user turned it off");
         // Decision D146: the day's reviews are counted and set against no limit, so the wire
         // carries none.
@@ -692,10 +696,10 @@ mod tests {
         for came in [Outcome::Nothing, Outcome::Note, Outcome::Failed] {
             assert_eq!(serde_json::to_value(came).unwrap(), serde_json::to_value(outcome(came)).unwrap());
         }
-        let brief = serde_json::to_value(summary(&home.paths, &settings, home.now)).unwrap();
+        let brief = serde_json::to_value(summary(&home.paths, &settings, home.now).unwrap()).unwrap();
         assert_eq!(brief["reviewsToday"], view.used_today);
         settings.global_review.enabled = false;
-        assert!(!review(&ReadCache::new(), &home.paths, &settings, home.now).enabled);
+        assert!(!review(&ReadCache::new(), &home.paths, &settings, home.now).unwrap().enabled);
     }
 
     #[test]
@@ -742,7 +746,7 @@ mod tests {
             };
             store.append(&fired).unwrap();
         }
-        let view = schedules(&ReadCache::new(), &home.paths, home.now);
+        let view = schedules(&ReadCache::new(), &home.paths, home.now).unwrap();
         let by_id = |id: &str| view.schedules.iter().find(|schedule| schedule.id == id).unwrap();
         let timed = by_id(&every);
         assert_eq!((&timed.trigger, timed.action), (&ScheduleTrigger::Every { minutes: 30 }, ScheduleAction::Prompt));
@@ -768,7 +772,7 @@ mod tests {
         let notify = || nypi_core::schedule::Action::Notify { text: "Stand up".into() };
         let daily = store.add(Trigger::Daily { time: "09:00".into(), weekdays: vec![] }, notify(), "user", cwd, false);
         let once = store.add(Trigger::At { at: "2099-01-01T09:00:00Z".into() }, notify(), "user", cwd, true);
-        let view = schedules(&ReadCache::new(), &home.paths, home.now);
+        let view = schedules(&ReadCache::new(), &home.paths, home.now).unwrap();
         let repeats = |id: &str| view.schedules.iter().find(|schedule| schedule.id == id).unwrap().repeat;
         assert_eq!(
             (repeats(&every), repeats(&file), repeats(&daily.unwrap()), repeats(&once.unwrap())),

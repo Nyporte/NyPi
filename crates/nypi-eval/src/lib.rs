@@ -701,14 +701,14 @@ async fn run_through_planes(
             Err(_) if tokio::time::Instant::now() >= deadline => break,
             Err(_) => {}
         }
-        quiet = if nothing_came && answered && planes_quiet(&chat, &paths) { quiet + 1 } else { 0 };
+        quiet = if nothing_came && answered && planes_quiet(&chat, &paths)? { quiet + 1 } else { 0 };
         if quiet >= QUIET_LOOKS {
             break;
         }
     }
     let seconds = started.elapsed().as_secs_f64();
     chat.pool().cancel_all();
-    let mut counts = plane_counts(&paths);
+    let mut counts = plane_counts(&paths)?;
     counts.review_rounds = sent_back;
     let (cited, unverified) = plane_citations(&paths, vault.as_deref());
     let record = RunRecord {
@@ -731,7 +731,7 @@ async fn run_through_planes(
 /// the user, as a `direct` task's result that no activation gives it, decision D136), each signal it fired became an
 /// activation that ended, the Principal has nothing active, set aside, or waiting, no task
 /// works or waits for review, and each message the Principal gave chat was phrased.
-fn planes_quiet(chat: &nypi_core::chat::ChatHandle, paths: &Paths) -> bool {
+fn planes_quiet(chat: &nypi_core::chat::ChatHandle, paths: &Paths) -> std::io::Result<bool> {
     let status = chat.principal().status();
     if chat.is_busy()
         || status.active.is_some()
@@ -740,7 +740,7 @@ fn planes_quiet(chat: &nypi_core::chat::ChatHandle, paths: &Paths) -> bool {
         || !chat.pool().views().is_empty()
         || chat.pool().running() > 0
     {
-        return false;
+        return Ok(false);
     }
     let turns = nypi_core::chat::read_turns(paths);
     let signals: Vec<String> =
@@ -751,37 +751,37 @@ fn planes_quiet(chat: &nypi_core::chat::ChatHandle, paths: &Paths) -> bool {
         .map(|line| line.id)
         .collect();
     let phrased = turns.iter().filter(|turn| turn.origin == "principalStimulus").count();
-    signals.iter().all(|id| ended.contains(id)) && phrased >= stimuli_given(paths)
+    Ok(signals.iter().all(|id| ended.contains(id)) && phrased >= stimuli_given(paths)?)
 }
 
 /// Every activation's story, as its log holds it.
-fn activation_stories(paths: &Paths) -> Vec<Vec<nypi_core::principal::ActivationEvent>> {
+fn activation_stories(paths: &Paths) -> std::io::Result<Vec<Vec<nypi_core::principal::ActivationEvent>>> {
     let ids: std::collections::BTreeSet<String> =
         nypi_core::principal::activation_lines(paths).into_iter().map(|line| line.id).collect();
     ids.iter().map(|id| nypi_core::principal::read_activation(paths, id)).collect()
 }
 
 /// Messages the Principal had chat give the user.
-fn stimuli_given(paths: &Paths) -> usize {
-    activation_stories(paths)
+fn stimuli_given(paths: &Paths) -> std::io::Result<usize> {
+    Ok(activation_stories(paths)?
         .iter()
         .flatten()
         .filter(|event| matches!(event, nypi_core::principal::ActivationEvent::StimulatedChat { .. }))
-        .count()
+        .count())
 }
 
 /// The planes' counters, from what they wrote down (the send-backs are counted as they happen).
-fn plane_counts(paths: &Paths) -> PlaneCounts {
+fn plane_counts(paths: &Paths) -> std::io::Result<PlaneCounts> {
     use nypi_core::principal::ActivationEvent;
     let turns = nypi_core::chat::read_turns(paths);
-    let tasks_started = activation_stories(paths)
+    let tasks_started = activation_stories(paths)?
         .iter()
         .flatten()
         .filter(
             |event| matches!(event, ActivationEvent::ToolResult { tool, is_error: false, .. } if tool == "start_task"),
         )
         .count();
-    PlaneCounts {
+    Ok(PlaneCounts {
         // A lookup is part of the turn whose reply promised it (decision D114).
         chat_turns: turns.iter().filter(|turn| turn.origin != "chatLookup").count() as u32,
         signals_fired: turns.iter().map(|turn| turn.signals_fired.len() as u32).sum(),
@@ -792,7 +792,7 @@ fn plane_counts(paths: &Paths) -> PlaneCounts {
             .count() as u32,
         tasks_started: tasks_started as u32,
         review_rounds: 0,
-    }
+    })
 }
 
 /// Every tool call of the run: chat's lookups and every worker session's calls, so a scenario's

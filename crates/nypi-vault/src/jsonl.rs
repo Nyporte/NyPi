@@ -27,7 +27,7 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -72,7 +72,7 @@ impl<T> Records<T> {
 
 /// The records of the log at `path` as they stand now: only what was appended since the last
 /// read of this process is parsed.
-pub fn records<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(path: &Path) -> Arc<Vec<T>> {
+pub fn records<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(path: &Path) -> io::Result<Arc<Vec<T>>> {
     Folded::<Records<T>>::shared(path).read(Records::snapshot)
 }
 
@@ -146,18 +146,28 @@ fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T], synced: bool)
             line.insert(0, b'\n');
         }
     }
-    file.write_all(&line)?;
-    if synced {
-        file.sync_data()?;
+    let mut append = || -> io::Result<()> {
+        file.write_all(&line)?;
+        if synced {
+            file.sync_data()?;
+            if length == 0
+                && let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+            {
+                // The first committed entry also needs a durable directory entry.
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = append() {
+        // A failed sync can still leave a whole line visible to a retry in this process.
+        file.set_len(length)?;
+        if synced {
+            file.sync_data()?;
+        }
+        return Err(error);
     }
     Ok(())
-}
-
-/// The whole log as text, or None when it does not exist. A write torn inside a multibyte
-/// character (a crash, a full disk) must cost only its own line, never the log: invalid bytes
-/// are replaced, and the reader skips the line they spoil.
-pub fn read(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// How much of the end of what was read is remembered, to tell an append from another file.
@@ -170,18 +180,31 @@ const FINGERPRINT: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Position {
     offset: u64,
-    inode: u64,
+    file: Option<(u64, u64)>,
     tail: Vec<u8>,
 }
 
-/// What was appended since a `Position`.
-#[derive(Debug, Default)]
+/// How the path relates to the last successful read. An I/O error is returned separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    /// There is no file at the initial position.
+    Missing,
+    /// The file previously followed is gone.
+    Removed,
+    /// The same file, or the first time it was opened.
+    Present,
+    /// A different inode or a changed prefix invalidated the previous fold.
+    Replaced,
+}
+
+/// What was appended since a position, including the state of its trailing line.
+#[derive(Debug)]
 pub struct Appended {
-    /// The file was not the one read before: everything taken in so far is void, and `lines`
-    /// starts from its beginning.
-    pub restarted: bool,
+    pub change: FileChange,
     /// Whole lines, each ending in a newline; a line still being written waits for the next look.
     pub lines: Vec<u8>,
+    /// More bytes follow the last newline and remain unconsumed.
+    pub partial_tail: bool,
 }
 
 impl Position {
@@ -192,54 +215,61 @@ impl Position {
 
     /// Whether `file` still begins with what was taken in: the same file, at least as long, and
     /// ending, where the reading stopped, in the same bytes.
-    fn continues(&self, file: &mut std::fs::File, inode: u64, length: u64) -> bool {
+    fn continues(&self, file: &mut std::fs::File, identity: (u64, u64), length: u64) -> io::Result<bool> {
         if self.offset == 0 {
-            return true;
+            return Ok(self.file.is_none_or(|file| file == identity));
         }
-        if inode != self.inode || length < self.offset {
-            return false;
+        if Some(identity) != self.file || length < self.offset {
+            return Ok(false);
         }
         let mut seen = vec![0u8; self.tail.len()];
         let from = self.offset - self.tail.len() as u64;
-        file.seek(SeekFrom::Start(from)).and_then(|_| file.read_exact(&mut seen)).is_ok() && seen == self.tail
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut seen)?;
+        Ok(seen == self.tail)
     }
 
-    /// Read what was appended to `path` since, and move past its whole lines. None when there
-    /// is no file (yet, or any more), with the position back at its start.
-    pub fn advance(&mut self, path: &Path) -> Option<Appended> {
-        let Ok(mut file) = std::fs::File::open(path) else {
-            *self = Position::default();
-            return None;
+    /// Read what was appended to `path` since, and move past its whole lines. When no
+    /// file has been written yet, or the previously read one was removed, return that state.
+    pub fn advance(&mut self, path: &Path) -> io::Result<Appended> {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let change = if self.file.is_none() { FileChange::Missing } else { FileChange::Removed };
+                *self = Self::default();
+                return Ok(Appended { change, lines: Vec::new(), partial_tail: false });
+            }
+            Err(error) => return Err(error),
         };
-        let meta = file.metadata().ok()?;
-        let (inode, length) = (meta.ino(), meta.len());
-        let mut appended = Appended::default();
-        if !self.continues(&mut file, inode, length) {
-            *self = Position::default();
-            appended.restarted = true;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular JSONL file"));
         }
-        self.inode = inode;
-        if length == self.offset {
-            return Some(appended);
+        let length = meta.len();
+        let identity = (meta.dev(), meta.ino());
+        let restarted = !self.continues(&mut file, identity, length)?;
+        let offset = if restarted { 0 } else { self.offset };
+        let mut lines = Vec::new();
+        if length > offset {
+            file.seek(SeekFrom::Start(offset))?;
+            file.take(length - offset).read_to_end(&mut lines)?;
+            if lines.len() as u64 != length - offset {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "log changed during read"));
+            }
         }
-        let mut added = Vec::new();
-        if file
-            .seek(SeekFrom::Start(self.offset))
-            .and_then(|_| file.take(length - self.offset).read_to_end(&mut added))
-            .is_err()
-        {
-            return Some(appended);
+        // Commit the cursor only after all reads succeeded, even for a replacement file.
+        let complete = lines.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+        let partial_tail = complete != lines.len();
+        lines.truncate(complete);
+        if restarted {
+            self.tail.clear();
         }
-        // A line still being written, or torn by a crash, waits: the writer after a crash starts
-        // a fresh line, and then the torn one is a line that does not parse.
-        let Some(end) = added.iter().rposition(|byte| *byte == b'\n') else { return Some(appended) };
-        added.truncate(end + 1);
-        self.offset += added.len() as u64;
-        self.tail.extend_from_slice(&added[added.len().saturating_sub(FINGERPRINT)..]);
-        let keep = self.tail.len().saturating_sub(FINGERPRINT);
-        self.tail.drain(..keep);
-        appended.lines = added;
-        Some(appended)
+        self.file = Some(identity);
+        self.offset = offset + complete as u64;
+        self.tail.extend_from_slice(&lines[complete.saturating_sub(FINGERPRINT)..]);
+        self.tail.drain(..self.tail.len().saturating_sub(FINGERPRINT));
+        let change = if restarted { FileChange::Replaced } else { FileChange::Present };
+        Ok(Appended { change, lines, partial_tail })
     }
 }
 
@@ -256,15 +286,9 @@ impl<S: LogFold> Fold<S> {
         Fold { state: S::default(), position: Position::default(), lines: 0 }
     }
 
-    fn refresh(&mut self, path: &Path) {
-        let Some(appended) = self.position.advance(path) else {
-            // No log (yet, or any more): nothing happened.
-            if self.lines > 0 || self.position.offset() > 0 {
-                *self = Fold::new();
-            }
-            return;
-        };
-        if appended.restarted {
+    fn refresh(&mut self, path: &Path) -> io::Result<()> {
+        let appended = self.position.advance(path)?;
+        if matches!(appended.change, FileChange::Removed | FileChange::Replaced) {
             let position = std::mem::take(&mut self.position);
             *self = Fold::new();
             self.position = position;
@@ -275,6 +299,7 @@ impl<S: LogFold> Fold<S> {
             self.state.apply(&String::from_utf8_lossy(line), self.lines);
             self.lines += 1;
         }
+        Ok(())
     }
 }
 
@@ -350,9 +375,16 @@ impl<S: LogFold> Folded<S> {
 
     /// Bring the state up to date with the file, then look at it. `look` must not come back to
     /// this log.
-    pub fn read<R>(&self, look: impl FnOnce(&S) -> R) -> R {
+    pub fn read<R>(&self, look: impl FnOnce(&S) -> R) -> io::Result<R> {
         let mut fold = self.fold();
-        fold.refresh(&self.path);
+        fold.refresh(&self.path)?;
+        Ok(look(&fold.state))
+    }
+
+    /// For optional background context that can use its last complete snapshot on I/O failure.
+    pub fn last_good<R>(&self, look: impl FnOnce(&S) -> R) -> R {
+        let mut fold = self.fold();
+        let _ = fold.refresh(&self.path);
         look(&fold.state)
     }
 
@@ -363,7 +395,7 @@ impl<S: LogFold> Folded<S> {
     pub fn append_with<E: serde::Serialize, R>(&self, decide: impl FnOnce(&S) -> (Vec<E>, R)) -> std::io::Result<R> {
         let lock = write_lock(&self.path);
         let _held = hold(&lock);
-        let (events, out) = self.read(decide);
+        let (events, out) = self.read(decide)?;
         append_unlocked(&self.path, &events, true)?;
         Ok(out)
     }
@@ -409,7 +441,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.jsonl");
         write(&path, b"one\ntwo\n");
-        let read = |folded: &Folded<Counted>| folded.read(|state| state.0);
+        let read = |folded: &Folded<Counted>| folded.read(|state| state.0).unwrap();
         assert_eq!(read(&Folded::shared(&path)), 2);
         assert_eq!(read(&Folded::shared(&path)), 2, "a new handle after the last one went");
         assert_eq!(TAKEN.load(std::sync::atomic::Ordering::SeqCst), 2, "nothing was read twice");
@@ -441,7 +473,7 @@ mod tests {
     }
 
     fn lines(folded: &Folded<Lines>) -> Vec<(u64, String)> {
-        folded.read(|state| state.0.clone())
+        folded.read(|state| state.0.clone()).unwrap()
     }
 
     fn write(path: &Path, bytes: &[u8]) {
@@ -521,6 +553,43 @@ mod tests {
         assert_eq!(numbers, (0..200).collect::<Vec<_>>(), "no two writers decided from the same state");
     }
 
+    /// Losing access after a successful read preserves the cursor and fold. A writer whose
+    /// decision depends on that fold cannot act on the old snapshot.
+    #[test]
+    fn unreadable_is_an_error_and_partial_bytes_do_not_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let backup = dir.path().join("saved");
+        let mut position = Position::default();
+        assert_eq!(position.advance(&path).unwrap().change, FileChange::Missing);
+        let fold = Folded::<Lines>::shared(&path);
+        write(&path, b"one\ntw");
+        let appended = position.advance(&path).unwrap();
+        assert!(appended.partial_tail);
+        assert_eq!(lines(&fold), [(0, "one".to_owned())]);
+        let before = position.clone();
+        // A privileged test process may bypass mode bits. The directory case below always fails.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if let Err(error) = std::fs::File::open(&path) {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(position.advance(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(position, before);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(position.advance(&path).is_err());
+        assert_eq!(position, before);
+        assert!(fold.read(|_| ()).is_err());
+        assert!(fold.append_with::<u8, ()>(|_| panic!("cannot decide from an unread log")).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, &path).unwrap();
+        write(&path, b"o\n");
+        assert_eq!(position.advance(&path).unwrap().lines, b"two\n");
+        assert_eq!(lines(&fold), [(0, "one".to_owned()), (1, "two".to_owned())]);
+    }
+
     /// A position knows its file by its inode and by the last bytes it took in, so what was
     /// appended is told from a file put in its place, even a longer one.
     #[test]
@@ -530,16 +599,16 @@ mod tests {
         write(&path, b"a\nb\n");
         let mut position = Position::default();
         let first = position.advance(&path).unwrap();
-        assert!(!first.restarted);
+        assert_eq!(first.change, FileChange::Present);
         assert_eq!((first.lines.as_slice(), position.offset()), (&b"a\nb\n"[..], 4));
         write(&path, b"c\nd");
         assert_eq!(position.advance(&path).unwrap().lines, b"c\n", "a line being written waits");
         std::fs::write(&path, b"x\ny\nz\nw\n").unwrap();
         let replaced = position.advance(&path).unwrap();
-        assert!(replaced.restarted, "same length or longer, but another file");
+        assert_eq!(replaced.change, FileChange::Replaced, "same length or longer, but another file");
         assert_eq!(replaced.lines, b"x\ny\nz\nw\n");
         std::fs::remove_file(&path).unwrap();
-        assert!(position.advance(&path).is_none());
+        assert_eq!(position.advance(&path).unwrap().change, FileChange::Removed);
         assert_eq!(position.offset(), 0);
     }
 

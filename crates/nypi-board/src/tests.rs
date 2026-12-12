@@ -1087,7 +1087,7 @@ fn the_weeks_cost_counts_only_its_days_and_follows_appends() {
     let (start, end) =
         ((now - chrono::Duration::days(8)).timestamp_millis(), (now - chrono::Duration::days(1)).timestamp_millis());
     let week = |reads: &nypi_core::read_model::ReadCache| {
-        nypi_core::read_model::Economics::over(reads, &paths, start, end).total.usage.cost
+        nypi_core::read_model::Economics::over(reads, &paths, start, end).unwrap().total.usage.cost
     };
     assert_eq!(week(&reads), 0.5);
     let read = reads.stats().audit_bytes_read;
@@ -2250,16 +2250,16 @@ fn unchanged_logs_are_read_once_and_every_change_is_followed() {
     let ask = traces::TraceQuery { hours: 168, limit: usize::MAX, ..Default::default() };
     // Every read of the board's that goes over the audit log, the ledger, and the traces' links.
     let read = || {
-        let listed = traces::list(&board.reads, &board.paths, &ask, &[]).traces;
+        let listed = traces::list(&board.reads, &board.paths, &ask, &[]).unwrap().traces;
         let now = board.compute_now();
-        let spent = telemetry::build(&board.reads, &board.paths, 7, 0, chrono::Utc::now());
+        let spent = telemetry::build(&board.reads, &board.paths, 7, 0, chrono::Utc::now()).unwrap();
         (listed, now.graph, spent.tools)
     };
     let fresh = || {
         let reads = ReadCache::new();
         (
-            traces::list(&reads, &board.paths, &ask, &[]).traces,
-            telemetry::build(&reads, &board.paths, 7, 0, chrono::Utc::now()).tools,
+            traces::list(&reads, &board.paths, &ask, &[]).unwrap().traces,
+            telemetry::build(&reads, &board.paths, 7, 0, chrono::Utc::now()).unwrap().tools,
         )
     };
     let same_as_fresh = |what: &str| {
@@ -2418,4 +2418,42 @@ async fn the_home_screen_wakes_on_what_is_written_with_no_look_due() {
     assert!(!board.now.borrow().planes.chat.has_model, "no model chosen yet");
     nypi_core::config::Settings::save_global(&paths, &["defaultModel"], json!("faux/faux-1")).unwrap();
     shows(&mut now, "the model chosen", |now| now.planes.chat.has_model).await;
+}
+
+/// Exercise both HTTP reads after a warm snapshot, including on systems where root can
+/// bypass Unix permission bits. A directory in the file's place always fails to read as JSONL.
+#[tokio::test]
+async fn brain_memory_reports_storage_errors_even_after_a_successful_read() {
+    use nypi_vault::episodic::{MemoryStore, NewMemory};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths { home: dir.path().to_owned() };
+    let client = start_board(dir.path()).await;
+    let counts = || async {
+        let list: nypi_board_proto::MemoryList = client.json("/api/brain/memories").await;
+        let summary: nypi_board_proto::BrainSummary = client.json("/api/brain/summary").await;
+        (list.total, summary.memories)
+    };
+    assert_eq!(counts().await, (0, 0));
+    let path = paths.memory();
+    MemoryStore::new(path.clone()).add(NewMemory { text: "kept".into(), ..Default::default() }).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"event\":").unwrap();
+    assert_eq!(counts().await, (1, 1));
+    let saved = dir.path().join("saved");
+    // An ordinary account loses read access while the inode, size and mtime stay the same.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_err() {
+        assert_eq!(client.get("/api/brain/memories").send().await.unwrap().status(), 500);
+        assert_eq!(client.get("/api/brain/summary").send().await.unwrap().status(), 500);
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    for endpoint in ["/api/brain/memories", "/api/brain/summary"] {
+        assert_eq!(client.get(endpoint).send().await.unwrap().status(), 500);
+    }
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+    assert_eq!(counts().await, (1, 1));
 }

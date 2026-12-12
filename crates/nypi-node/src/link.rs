@@ -93,7 +93,7 @@ where
                 tokio::spawn(async move { node.call(call, relay).await });
             }
             ToNode::Cancel { id } => node.cancel(&id),
-            ToNode::Ack { id } => node.ack(&id),
+            ToNode::Ack { id } => node.ack(&id)?,
             // A pong is about this link, so it goes back on this one.
             ToNode::Ping => {
                 let _ = events.send(FromNode::Pong);

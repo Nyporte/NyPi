@@ -212,14 +212,19 @@ pub struct Story {
 }
 
 /// The story of `task` from the audit log, of which only its own records are parsed.
-pub fn load(reads: &ReadCache, paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>, task: &TaskRecord) -> Story {
+pub fn load(
+    reads: &ReadCache,
+    paths: &Paths,
+    tasks: &BTreeMap<TaskId, TaskRecord>,
+    task: &TaskRecord,
+) -> std::io::Result<Story> {
     let days = begun(task).map_or(2, |at| (Utc::now() - at).num_days().max(0) as usize + 2);
     let mut scope = Scope::new(tasks, task);
     let from = scope.from.clone();
-    let records = reads.load_window(&paths.audit(), days, &from, |line| scope.line(line));
+    let records = reads.load_window(&paths.audit(), days, &from, |line| scope.line(line))?;
     let mut teller = Teller::default();
     records.iter().for_each(|record| teller.record(record));
-    teller.finish()
+    Ok(teller.finish())
 }
 
 /// The story of `task` from `records` already read, which go back to `LEAD` before it began.

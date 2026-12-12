@@ -165,14 +165,14 @@ impl Runtime {
     /// Record intent before the run starts (principle B6): the task exists before its effects.
     /// A send-back round (decision D129) is the same task again: its record says so, and the
     /// state it settled in gives way to Running.
-    pub(super) fn begin_task(&mut self, text: &str, pulse: &PulseId, sink: &RuntimeSink) -> Option<TaskId> {
+    pub(super) fn begin_task(&mut self, text: &str, pulse: &PulseId, sink: &RuntimeSink) -> std::io::Result<TaskId> {
         let request = self.run.lock().unwrap().request.clone();
         let round = request.round;
         let id = request.task.clone().unwrap_or_else(ledger::new_task_id);
         let title = ledger::short_title(request.title.as_deref().unwrap_or(text));
         let running =
             LedgerEvent::State { task: id.clone(), at: ledger::now(), state: TaskState::Running, note: String::new() };
-        let mut events = if round > 0 && self.ledger.get(&id).is_some() {
+        let mut events = if round > 0 && self.ledger.try_snapshot()?.contains_key(&id) {
             let reopened = LedgerEvent::Reopened {
                 task: id.clone(),
                 at: ledger::now(),
@@ -181,7 +181,7 @@ impl Runtime {
                 pid: std::process::id(),
                 pulse: Some(pulse.clone()),
             };
-            vec![reopened, running]
+            vec![reopened]
         } else {
             let session = self.session.lock().unwrap();
             let created = LedgerEvent::Created {
@@ -200,11 +200,8 @@ impl Runtime {
                 pulse: Some(pulse.clone()),
             };
             drop(session);
-            let mut events = vec![
-                created,
-                running,
-                LedgerEvent::Titled { task: id.clone(), at: ledger::now(), title: title.clone() },
-            ];
+            let mut events =
+                vec![created, LedgerEvent::Titled { task: id.clone(), at: ledger::now(), title: title.clone() }];
             // The task's notes are found from its record (decision D79).
             if let Some(workspace) = request.workspace.clone() {
                 events.push(LedgerEvent::Workspace { task: id.clone(), at: ledger::now(), workspace });
@@ -218,10 +215,11 @@ impl Runtime {
             let (task, at) = (id.clone(), ledger::now());
             events.push(LedgerEvent::Campaign { task, at, goal, activation, trace_id, review_policy });
         }
-        // One write and one sync for the task's start, before its first model call (D120).
+        // A complete start includes its attribution even if the write tears before Running.
+        events.push(running);
         if let Err(error) = self.ledger.append_all(&events) {
             self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
-            return None;
+            return Err(error);
         }
         *self.task.lock().unwrap() = Some(id.clone());
         self.report_task(Some(crate::board_link::LinkTask {
@@ -231,7 +229,7 @@ impl Runtime {
             activation: request.activation,
             trace_id: request.trace_id,
         }));
-        Some(id)
+        Ok(id)
     }
 
     fn report_task(&self, task: Option<crate::board_link::LinkTask>) {
@@ -342,7 +340,7 @@ impl Runtime {
         };
         let (mut run, scope) = super::active::ActiveRun::begin(self, request, &record.prompt);
         run.inspector.set_cause(Some(pulse.clone()));
-        run.of_task(Some(id.clone()));
+        run.of_task(id.clone());
         run.inspector.record("harness", json!({ "taskResumed": id, "attempt": attempt }));
         *run.task.lock().unwrap() = Some(id.clone());
         run.report_task(Some(crate::board_link::LinkTask {

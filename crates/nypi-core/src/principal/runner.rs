@@ -25,11 +25,24 @@ use super::fallback::{Engine, drop_unfinished};
 use super::*;
 
 /// Something that woke the Principal, not taken up yet.
+#[derive(Clone)]
 pub(super) struct Wake {
     pub(super) id: String,
     pub(super) trigger: Trigger,
     /// The pulse that led to it (the user's message), so what it starts traces back to it.
     pub(super) cause: Option<PulseId>,
+}
+
+impl Wake {
+    pub(super) fn direct(&self) -> bool {
+        matches!(&self.trigger, Trigger::TaskSettled(s) if s.brief.review_policy == crate::task_pool::ReviewPolicy::Direct && s.done())
+    }
+}
+
+/// Whether recovery is admitting queued work or reopening a start with no tool dispatch.
+pub(super) enum Recovered {
+    Queued,
+    Started,
 }
 
 /// An activation, waiting, running, or suspended.
@@ -44,6 +57,8 @@ pub(super) struct Activation {
     /// Its transcript: every completed step.
     pub(super) messages: Vec<Message>,
     pub(super) started: bool,
+    /// Restored from a durable story, including across consumption of a scheduled occurrence.
+    pub(super) recovered: Option<Recovered>,
     pub(super) cause: Option<PulseId>,
     pub(super) steps: Arc<AtomicUsize>,
     /// The journal's last entry when it was suspended.
@@ -135,6 +150,8 @@ impl Touched {
 pub(super) enum HoldReason {
     /// A `batch_unless_failed` settlement waits for the tasks that go with it.
     Siblings,
+    /// The previous pool no longer exists. Its ledger still identifies working siblings.
+    RecoveredSiblings(Vec<crate::ledger::TaskId>),
     /// A review whose model call failed waits a moment before it runs again (decision D104).
     ReviewRetry,
 }
@@ -145,6 +162,14 @@ pub(super) struct Held {
     pub(super) until: tokio::time::Instant,
     pub(super) why: HoldReason,
     pub(super) activation: Activation,
+}
+
+impl Held {
+    /// A sibling's review takes along only settlements held for the same goal or parent.
+    pub(super) fn goes_with(&self, lead: &Settled) -> bool {
+        matches!(self.why, HoldReason::Siblings | HoldReason::RecoveredSiblings(_))
+            && self.activation.trigger.settled_tasks().iter().any(|other| lead.goes_with(other))
+    }
 }
 
 /// A sibling that showed progress this recently is still under way: the batch waits longer.
@@ -183,6 +208,7 @@ impl Activation {
             created: now(),
             messages: Vec::new(),
             started: false,
+            recovered: None,
             cause: wake.cause,
             steps: Arc::default(),
             at_decision_seq: 0,
@@ -351,7 +377,7 @@ impl Runner {
         let id = new_activation_id();
         let trigger = Trigger::Idle { why: why.word().into(), digest: String::new() };
         let wake = Wake { id: id.clone(), trigger, cause: None };
-        let activation = self.created(wake);
+        let Some(activation) = self.created(wake) else { return ReviewNext::LookAt(now + LOOK_EVERY) };
         let record = json!({ "globalReview": { "event": "started", "activation": id, "why": why.word() } });
         self.parts.inspector.record(PRINCIPAL_MODULE, record);
         ReviewNext::Start(Box::new(activation))
@@ -364,11 +390,21 @@ impl Runner {
             || self.queued.iter().chain(&self.suspended).chain(self.held.iter().map(|held| &held.activation)).any(waits)
     }
 
+    pub(super) fn storage_error(&self, error: &std::io::Error) {
+        self.parts.inspector.alert(crate::inspector::Alert::new(
+            crate::inspector::AlertLevel::Error,
+            format!("Principal journal: {error}"),
+        ));
+    }
+
+    fn moved(&self, activation: &Activation, transition: Transition) -> bool {
+        self.logs.moved(activation, transition).inspect_err(|error| self.storage_error(error)).unwrap_or(false)
+    }
+
     /// The activation of `wake`, in its log and the index from its first moment.
-    fn created(&self, wake: Wake) -> Activation {
+    fn created(&self, wake: Wake) -> Option<Activation> {
         let activation = Activation::of(wake);
-        self.logs.moved(&activation, Transition::Created { summary: String::new() });
-        activation
+        self.moved(&activation, Transition::Created { summary: String::new() }).then_some(activation)
     }
 
     /// Take a wake into the queue, by priority, as long as there is room.
@@ -393,11 +429,16 @@ impl Runner {
             let saved = match admission {
                 crate::schedule::Handoff::Triggered => None,
                 crate::schedule::Handoff::Accepted => {
-                    read_activation(&self.parts.paths, &wake.id).into_iter().find_map(|event| match event {
+                    let story =
+                        match crate::jsonl::records::<ActivationEvent>(&self.parts.paths.activation_log(&wake.id)) {
+                            Ok(story) => story,
+                            Err(error) => return self.handoff_error(schedule, error),
+                        };
+                    story.iter().find_map(|event| match event {
                         ActivationEvent::Created { trigger, .. }
                             if trigger.occurrence() == Some((schedule, number)) =>
                         {
-                            Some(*trigger)
+                            Some(trigger.as_ref().clone())
                         }
                         _ => None,
                     })
@@ -407,7 +448,8 @@ impl Runner {
                 wake.trigger = trigger;
                 Activation::of(wake)
             } else {
-                self.created(wake)
+                let Some(activation) = self.created(wake) else { return };
+                activation
             };
             self.insert(activation);
             return;
@@ -415,15 +457,14 @@ impl Runner {
         let review = matches!(wake.trigger, Trigger::Idle { .. });
         // A `direct` task's Done needs no review: chat tells the user now (decision D105).
         if let Trigger::TaskSettled(settled) = &wake.trigger
-            && settled.brief.review_policy == crate::task_pool::ReviewPolicy::Direct
-            && settled.done()
+            && wake.direct()
         {
             return self.deliver_direct(&wake.id, settled);
         }
         // One Global Duty Review at a time (decision D145): one asked for while another runs or
         // waits is let go, and whoever asked is told through its end.
         let second = review && self.reviewing();
-        let activation = self.created(wake);
+        let activation = Activation::of(wake);
         if second {
             return self.finish_unrun(&activation, "dropped: a Global Duty Review is already under way");
         }
@@ -449,10 +490,7 @@ impl Runner {
         if let Some(lead) = lead {
             let mut at = 0;
             while at < self.held.len() {
-                let held = &self.held[at];
-                let goes = matches!(held.why, HoldReason::Siblings)
-                    && held.activation.trigger.settled_tasks().iter().any(|other| lead.goes_with(other));
-                if goes {
+                if self.held[at].goes_with(&lead) {
                     let held = self.held.remove(at);
                     self.insert(held.activation);
                 } else {
@@ -532,9 +570,15 @@ impl Runner {
         let mut at = 0;
         while at < self.held.len() {
             let held = &self.held[at];
-            let (ready, extended) = match held.why {
+            let (ready, extended) = match &held.why {
                 _ if all => (true, None),
                 HoldReason::ReviewRetry => (held.until <= now, None),
+                HoldReason::RecoveredSiblings(ids) => {
+                    let ledger = crate::ledger::Ledger::new(self.parts.paths.ledger());
+                    let working =
+                        ledger.read(|tasks| ids.iter().any(|id| tasks.get(id).is_some_and(|t| t.awaits_settlement())));
+                    (!working || held.until <= now, None)
+                }
                 HoldReason::Siblings => {
                     let tasks = held.activation.trigger.settled_tasks();
                     let pool = &self.parts.pool;
@@ -608,7 +652,7 @@ impl Runner {
     }
 
     pub(super) fn finish_unrun(&self, activation: &Activation, why: &str) {
-        self.logs.moved(activation, Transition::Unspent { why: why.to_string() });
+        self.moved(activation, Transition::Unspent { why: why.to_string() });
         (self.parts.finished)(Decision {
             activation_id: activation.id.clone(),
             at: now(),
@@ -641,6 +685,19 @@ impl Runner {
         }
     }
 
+    /// Commit the child's claim first. The parent may consume its request once recovery can
+    /// reconstruct both sides from that claim, even if either descriptive entry fails.
+    fn claim_join(&self, child: &Activation, parent: &Activation) -> bool {
+        let claim = ActivationEvent::JoinedTo { at: now(), parent: parent.id.clone() };
+        if self.logs.event(&child.id, &claim).inspect_err(|err| self.storage_error(err)).is_err() {
+            return false;
+        }
+        let joined = ActivationEvent::Joined { at: now(), activation: child.id.clone(), topic: child.topic.clone() };
+        let _ = self.logs.event(&parent.id, &joined).inspect_err(|err| self.storage_error(err));
+        self.moved(child, Transition::JoinedInto { into: parent.id.clone() });
+        true
+    }
+
     pub(super) fn coalesce(&mut self, mut first: Activation) -> Activation {
         let Trigger::TaskSettled(lead) = &first.trigger else { return first };
         let mut tasks = vec![(**lead).clone()];
@@ -648,6 +705,10 @@ impl Runner {
         while at < self.queued.len() {
             match &self.queued[at].trigger {
                 Trigger::TaskSettled(other) if !self.queued[at].started && lead.goes_with(other) => {
+                    if !self.claim_join(&self.queued[at], &first) {
+                        at += 1;
+                        continue;
+                    }
                     let joined = self.queued.remove(at);
                     let Trigger::TaskSettled(other) = &joined.trigger else { unreachable!() };
                     tasks.push((**other).clone());
@@ -660,15 +721,6 @@ impl Runner {
                             work.ledger_tasks.push(other.ledger_id().to_string());
                         }
                     }
-                    self.logs.event(
-                        &first.id,
-                        &ActivationEvent::Joined {
-                            at: now(),
-                            activation: joined.id.clone(),
-                            topic: joined.topic.clone(),
-                        },
-                    );
-                    self.logs.moved(&joined, Transition::JoinedInto { into: first.id.clone() });
                 }
                 _ => at += 1,
             }
@@ -853,7 +905,7 @@ impl Runner {
                 .collect(),
             ..pack
         };
-        self.logs.event(&activation.id, &ActivationEvent::Briefed { at: now(), pack: pack.clone() });
+        let _ = self.logs.event(&activation.id, &ActivationEvent::Briefed { at: now(), pack: pack.clone() });
         pack.render_with(&crate::prompt_book::PromptBook::new(&self.parts.paths))
     }
 
@@ -879,8 +931,20 @@ impl Runner {
         {
             match ScheduleStore::new(self.parts.paths.schedules()).start(schedule, number) {
                 Ok(true) => {}
+                Ok(false) if activation.recovered.is_some() => {}
                 Ok(false) => return,
                 Err(error) => return self.handoff_error(schedule, error),
+            }
+        }
+        if !activation.started {
+            let step = match activation.recovered {
+                Some(Recovered::Started) => {
+                    Transition::Resumed { delta: "The hub restarted before tool dispatch.".into() }
+                }
+                _ => Transition::Started,
+            };
+            if !self.moved(&activation, step) {
+                return;
             }
         }
         *self.current.lock().unwrap() = Some(Current {
@@ -912,15 +976,19 @@ impl Runner {
                 })
                 .collect();
             let delta = if delta.is_empty() { "- (nothing was decided)".to_string() } else { delta.join("\n") };
-            self.logs.moved(&activation, Transition::Resumed { delta: delta.clone() });
+            self.moved(&activation, Transition::Resumed { delta: delta.clone() });
             // The fourth ring goes on, with what changed while it waited (decision D88).
             let mut prompts = std::mem::take(&mut activation.joined);
             prompts.push(Message::user_text(prompts_book.render("principal-resume", &[("delta", &delta)])));
             prompts
         } else {
-            self.logs.moved(&activation, Transition::Started);
             let dossiers = self.dossiers(&activation.trigger);
-            let upkeep = self.upkeep(&activation.trigger);
+            // A previously started review may already have moved vault notes during upkeep.
+            let upkeep = if matches!(activation.recovered, Some(Recovered::Started)) {
+                None
+            } else {
+                self.upkeep(&activation.trigger)
+            };
             let briefing = self
                 .briefing(&activation, &dossiers, upkeep.as_ref())
                 .map(|pack| format!("{pack}\n\n"))
@@ -1152,7 +1220,7 @@ impl Runner {
             {
                 nudged = true;
                 let nudge = crate::prompt_book::PromptBook::new(&self.parts.paths).get("disposition-nudge");
-                self.logs.event(&activation.id, &ActivationEvent::Nudged { at: now(), text: nudge.clone() });
+                let _ = self.logs.event(&activation.id, &ActivationEvent::Nudged { at: now(), text: nudge.clone() });
                 prompts = vec![Message::user_text(nudge)];
                 continue;
             }
@@ -1308,6 +1376,12 @@ impl Runner {
     }
 
     pub(super) fn join(&mut self, activation: &Activation, wake: Wake, handle: &nypi_agent::AgentHandle) {
+        let joined = Activation::of(wake.clone());
+        let trace_id = joined.trace_id.clone();
+        if !self.claim_join(&joined, activation) {
+            self.insert(joined);
+            return;
+        }
         let topic = wake.trigger.topic();
         let prompts = crate::prompt_book::PromptBook::new(&self.parts.paths);
         let text = match &wake.trigger {
@@ -1330,14 +1404,6 @@ impl Runner {
             }
         }
         handle.steer(message);
-        self.logs.event(
-            &activation.id,
-            &ActivationEvent::Joined { at: now(), activation: wake.id.clone(), topic: topic.clone() },
-        );
-        // The joined one has a story of its own that says where it went, in the trace it came
-        // from (decision D121).
-        let trace_id = wake.trigger.trace_id().map_or_else(|| wake.id.clone(), str::to_string);
-        self.logs.joined_running(&wake.id, &topic, wake.trigger, &trace_id, &activation.id);
         // Whoever waits for what comes of it follows the activation that takes it up from here
         // (decision D136): nothing more carries its own trace.
         (self.parts.finished)(Decision {
@@ -1360,7 +1426,7 @@ impl Runner {
             activation.messages.pop();
         }
         activation.at_decision_seq = self.journal.last_seq();
-        self.logs.moved(&activation, Transition::Suspended { by });
+        self.moved(&activation, Transition::Suspended { by });
         self.suspended.push(activation);
     }
 
@@ -1421,12 +1487,15 @@ impl Runner {
             trace_id: Some(activation.trace_id.clone()),
             joined_trace: None,
         };
-        let seq = self.journal.append(decision.clone()).unwrap_or_default();
+        let seq = match self.journal.append(decision.clone()) {
+            Ok(seq) => seq,
+            Err(error) => return self.storage_error(&error),
+        };
         if let Trigger::Idle { why, .. } = &activation.trigger {
             self.review_passed(&activation, why, &decision, made_progress, failed.is_some());
         }
         (self.parts.finished)(Decision { seq, ..decision });
-        self.logs.moved(&activation, Transition::Finished { summary: summary.clone() });
+        self.moved(&activation, Transition::Finished { summary: summary.clone() });
         let settled: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
         // A review whose model call failed keeps what it did: a task it sent back is the next
         // round's. Every task it had not handled yet is reviewed again or told as it stands, never
@@ -1511,7 +1580,9 @@ impl Runner {
             let wake = Wake { id: new_activation_id(), trigger, cause: activation.cause.clone() };
             let again = Activation::of(wake);
             let summary = format!("again after activation {} failed", activation.id);
-            self.logs.moved(&again, Transition::Created { summary });
+            if !self.moved(&again, Transition::Created { summary }) {
+                return;
+            }
             let wait = std::time::Duration::from_millis(self.parts.retry.delay_ms(1)).max(REVIEW_RETRY_MIN);
             let since = tokio::time::Instant::now();
             self.held.push(Held { since, until: since + wait, why: HoldReason::ReviewRetry, activation: again });
@@ -1632,14 +1703,14 @@ pub(super) async fn log_steps(
                     && let Some(stimulus) =
                         output.details.clone().and_then(|details| serde_json::from_value::<Stimulus>(details).ok())
                 {
-                    logs.event(&id, &ActivationEvent::StimulatedChat { at: now(), stimulus });
+                    let _ = logs.event(&id, &ActivationEvent::StimulatedChat { at: now(), stimulus });
                 }
                 let text: String = nypi_ai::text_of(&output.content).chars().take(LOGGED_OUTPUT_CHARS).collect();
                 // The task a `start_task` began is kept as the tool named it (decision D150).
                 let task = (tool_name == "start_task" && !output.is_error)
                     .then(|| super::tools::started_task(&output).map(str::to_string))
                     .flatten();
-                logs.event(
+                let _ = logs.event(
                     &id,
                     &ActivationEvent::ToolResult {
                         at: now(),
@@ -1669,7 +1740,7 @@ pub(super) async fn log_steps(
                     .map(|call| json!({ "id": call.id, "name": call.name, "arguments": call.arguments }))
                     .collect();
                 let aborted = matches!(reply.stop_reason, StopReason::Aborted | StopReason::Error);
-                logs.event(
+                let _ = logs.event(
                     &id,
                     &ActivationEvent::AssistantTurn {
                         at: now(),

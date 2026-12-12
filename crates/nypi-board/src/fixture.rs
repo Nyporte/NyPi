@@ -156,6 +156,7 @@ pub fn created(home: &Home, ago: i64, priority: principal::Priority, topic: &str
         topic: topic.into(),
         trigger: Box::new(trigger),
         trace_id: None,
+        cause: None,
     }
 }
 
@@ -267,7 +268,7 @@ pub fn chain_through(home: &Home, secret: &str, lookup: bool) {
         "a-p0",
         &[
             created(home, 305, P0, "Run the tests", user_signal("Run the tests")),
-            ActivationEvent::Started { at: home.ago(305) },
+            ActivationEvent::Started { at: home.ago(305), guarded: false },
             said(home, 303, 1500, usage(200, 800, 50, 30, 0.01), &["start_task"]),
             started(home, 302, json!({ "instruction": "Run the tests" }), "t-1", "p-1"),
             finished(home, 301, &format!("Started the tests; {secret}"), 0.01),
@@ -309,7 +310,7 @@ pub fn chain_through(home: &Home, secret: &str, lookup: bool) {
         "a-p1",
         &[
             created(home, 199, P1, "Task settled: Run the tests", settled("t-1")),
-            ActivationEvent::Started { at: home.ago(199) },
+            ActivationEvent::Started { at: home.ago(199), guarded: false },
             said(home, 195, 1000, usage(100, 900, 0, 20, 0.004), &["stimulate_chat"]),
             ActivationEvent::StimulatedChat {
                 at: home.ago(194),

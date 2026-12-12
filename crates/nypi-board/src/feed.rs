@@ -109,7 +109,7 @@ fn stamps(paths: &Paths) -> Vec<Stamp> {
         paths.decisions(),
         paths.ledger(),
     ];
-    files.extend(nypi_core::audit_log::audit_files(&paths.audit(), 1));
+    files.extend(nypi_core::audit_log::audit_files(&paths.audit(), 1).unwrap_or_default());
     super::stamps(&files)
 }
 
@@ -201,14 +201,17 @@ pub async fn follow(board: Arc<Board>) {
             let fresh = match ask {
                 None => {
                     let ask = super::traces::TraceQuery { hours: HOURS, limit: usize::MAX, ..Default::default() };
-                    super::traces::list(reads, paths, &ask, &live).traces
+                    super::traces::list(reads, paths, &ask, &live)?.traces
                 }
-                Some(ids) => super::traces::summaries_of(reads, paths, HOURS, &ids, &live),
+                Some(ids) => super::traces::summaries_of(reads, paths, HOURS, &ids, &live)?,
             };
-            (seen, fresh)
+            Ok::<_, std::io::Error>((seen, fresh))
         })
         .await;
-        let Ok((stamped, fresh)) = read else { continue };
+        let Ok(Ok((stamped, fresh))) = read else {
+            whole = true;
+            continue;
+        };
         board.feed.reads.fetch_add(1, Ordering::SeqCst);
         if read_whole {
             seen = stamped;

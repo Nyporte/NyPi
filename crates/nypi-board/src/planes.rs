@@ -131,16 +131,16 @@ pub(super) fn principal_card(
 /// `/api/chat` serves, kept, through `chat_view_shared`.
 #[cfg(test)]
 pub fn chat_view(paths: &Paths, limit: usize) -> ChatView {
-    chat_view_reading(&ReadCache::new(), paths, limit, &mut Inputs::default())
+    chat_view_reading(&ReadCache::new(), paths, limit, &mut Inputs::default()).unwrap()
 }
 
 /// `/api/chat`'s turns, recording every file it reads.
-fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> ChatView {
+fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> std::io::Result<ChatView> {
     inputs.read(paths.chat_turns());
-    let turns = nypi_core::chat::turns(paths);
+    let turns = nypi_vault::jsonl::records::<nypi_core::chat::TurnRecord>(&paths.chat_turns())?;
     let from = turns.len().saturating_sub(limit);
     inputs.read(paths.ledger());
-    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).snapshot();
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).try_snapshot()?;
     // Read only: a board with no vault yet does not make one.
     inputs.read(paths.vault().join(".index.jsonl"));
     let vault = Vault::open_existing(&paths.vault()).ok();
@@ -151,7 +151,7 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
             ..chat_turn(turn)
         })
         .collect();
-    ChatView { turns, live: None }
+    Ok(ChatView { turns, live: None })
 }
 
 /// The conversation with its attachments and its turns' traces (`chat_view`, then
@@ -161,20 +161,20 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
 /// the ledger, the Principal's index, journal, and status (which the traces read), and each
 /// attached task's `report.md` and session, which a worker writes without the vault's index
 /// knowing.
-pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, limit: usize) -> ChatView {
+pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, limit: usize) -> std::io::Result<ChatView> {
     // Whether the Principal's process lives decides what its saved status says, file unchanged.
     let alive = principal::saved_status(paths).is_some();
     let salt = format!("{limit}|{alive}");
     reads
-        .view(&paths.home, "chat", &salt, |inputs| {
+        .try_view(&paths.home, "chat", &salt, |inputs| {
             for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
                 inputs.read(file);
             }
-            let mut view = chat_view_reading(reads, paths, limit, inputs);
-            super::traces::attach(reads, paths, &mut view.turns);
-            Some(view)
+            let mut view = chat_view_reading(reads, paths, limit, inputs)?;
+            super::traces::attach(reads, paths, &mut view.turns)?;
+            Ok(Some(view))
         })
-        .unwrap_or_default()
+        .map(Option::unwrap_or_default)
 }
 
 /// What opens beneath a turn's reply (decision D114), drawn from what the planes keep: the
@@ -403,11 +403,12 @@ pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, started: Option
 }
 
 /// `/api/activation/:id`, read once through the read model (decision D127).
-pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> Option<ActivationDetail> {
-    let act = activations::act(reads, paths, id)?;
-    let (lines, decisions) = (principal::activation_index(paths), DecisionJournal::new(paths).snapshot());
+pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> std::io::Result<Option<ActivationDetail>> {
+    let Some(act) = activations::try_act(reads, paths, id)? else { return Ok(None) };
+    let lines = nypi_vault::jsonl::records::<principal::ActivationLine>(&paths.activations_index())?;
+    let decisions = nypi_vault::jsonl::records::<principal::Decision>(&paths.decisions())?;
     let row = activations::row_of(&act, &lines, &decisions, &activations::alive(paths));
-    Some(activation_detail_of(row, &act, |id| activations::act(reads, paths, id)))
+    Ok(Some(activation_detail_of(row, &act, |id| activations::act(reads, paths, id))))
 }
 
 /// An activation's detail from what `store` holds: a trace's detail asks this of every activation
@@ -432,7 +433,8 @@ fn activation_detail_of(
                 detail.trigger = serde_json::to_string_pretty(&trigger).unwrap_or_default();
                 continue;
             }
-            ActivationEvent::Started { at } => {
+            ActivationEvent::Dispatching { .. } | ActivationEvent::JoinedTo { .. } => continue,
+            ActivationEvent::Started { at, .. } => {
                 detail.started = Some(at);
                 continue;
             }
@@ -853,18 +855,18 @@ mod tests {
         };
         // One cache for both homes, as a board that served two would hold: views stay apart.
         let reads = ReadCache::new();
-        let first = chat_view_shared(&reads, &one.paths, 50);
+        let first = chat_view_shared(&reads, &one.paths, 50).unwrap();
         assert_eq!(first.turns[0].reply_text, "Here is the report.");
         assert_eq!((report(&first), evidence(&first)), (Some(false), false));
-        assert_eq!(chat_view_shared(&reads, &two.paths, 50).turns[0].reply_text, "Another home.");
+        assert_eq!(chat_view_shared(&reads, &two.paths, 50).unwrap().turns[0].reply_text, "Another home.");
         std::fs::create_dir_all(one.paths.vault().join("10-workspaces/tests")).unwrap();
         std::fs::write(one.paths.vault().join("10-workspaces/tests/report.md"), "The tests pass [t1].\n").unwrap();
-        let reported = chat_view_shared(&reads, &one.paths, 50);
+        let reported = chat_view_shared(&reads, &one.paths, 50).unwrap();
         assert_eq!((report(&reported), evidence(&reported)), (Some(true), false));
         std::fs::copy(&written, later(&one)).unwrap();
-        let evidenced = chat_view_shared(&reads, &one.paths, 50);
+        let evidenced = chat_view_shared(&reads, &one.paths, 50).unwrap();
         assert_eq!((report(&evidenced), evidence(&evidenced)), (Some(true), true));
-        let theirs = chat_view_shared(&reads, &two.paths, 50);
+        let theirs = chat_view_shared(&reads, &two.paths, 50).unwrap();
         assert_eq!((report(&theirs), evidence(&theirs)), (Some(false), false), "the other home's view is its own");
     }
 
@@ -964,6 +966,7 @@ mod tests {
         let review = |id: &str| {
             let detail =
                 super::super::story::kept(&ReadCache::new(), &home.paths, id, &SecretScrubber::default(), None)
+                    .unwrap()
                     .unwrap();
             let accepted = detail.steps.iter().find_map(|step| match step {
                 nypi_board_proto::StoryStep::Review { accepted, .. } => Some(*accepted),
@@ -1004,6 +1007,7 @@ mod tests {
         home.activation_lines("a-old", &old.iter().map(serde_json::Value::to_string).collect::<Vec<_>>());
         let links = |id: &str| -> Vec<(String, Option<String>)> {
             activation_detail(&ReadCache::new(), &home.paths, id)
+                .unwrap()
                 .unwrap()
                 .steps
                 .into_iter()

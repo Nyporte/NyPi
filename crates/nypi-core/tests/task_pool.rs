@@ -155,7 +155,7 @@ async fn a_task_with_a_brief_gets_a_workspace_that_stays_in_view() {
     let started = Instant::now();
     let began = loop {
         let named = nypi_core::principal::activation_lines(&paths).iter().find_map(|line| {
-            nypi_core::principal::read_activation(&paths, &line.id).into_iter().find_map(|event| match event {
+            nypi_core::principal::read_activation(&paths, &line.id).unwrap().into_iter().find_map(|event| match event {
                 nypi_core::principal::ActivationEvent::ToolResult { tool, task, output, .. }
                     if tool == "start_task" =>
                 {

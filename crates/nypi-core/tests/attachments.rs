@@ -149,7 +149,7 @@ async fn the_principal_sees_the_users_image_and_the_task_it_starts_takes_it() {
     });
     let runtime = runtime(home.path(), work.path(), &worker);
     let (chat, _events) = chat::start(runtime, options(&principal));
-    chat.principal().wake(signal("What is in this picture?").with_attachments(vec![shot.clone()]));
+    chat.principal().wake(signal("What is in this picture?").with_attachments(vec![shot.clone()])).unwrap();
     until("the worker was asked", || !worker.requests().is_empty()).await;
 
     let first = principal.requests()[0].clone();
@@ -201,7 +201,7 @@ async fn start_task_gives_the_files_it_names_and_refuses_a_path_outside_the_atta
     });
     let runtime = runtime(home.path(), work.path(), &worker);
     let (chat, _events) = chat::start(runtime, options(&principal));
-    chat.principal().wake(signal("Look at the log and the picture").with_attachments(vec![shot]));
+    chat.principal().wake(signal("Look at the log and the picture").with_attachments(vec![shot])).unwrap();
     until("both tasks asked their worker", || worker.requests().len() >= 2).await;
     until("the Principal read the results", || principal.requests().len() >= 2).await;
 

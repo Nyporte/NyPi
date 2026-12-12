@@ -186,7 +186,16 @@ impl Portrait {
     /// appended to the log since the last look is read, and a line torn by a crash costs only
     /// itself.
     pub fn load(&self) -> Vec<Trait> {
-        let mut traits = self.traits.read(|traits| traits.0.clone());
+        self.traits.last_good(Self::ordered)
+    }
+
+    /// The current traits for a reader that must report a storage failure.
+    pub fn try_load(&self) -> std::io::Result<Vec<Trait>> {
+        self.traits.read(Self::ordered)
+    }
+
+    fn ordered(state: &Traits) -> Vec<Trait> {
+        let mut traits = state.0.clone();
         traits.sort_by(|a, b| (a.category, &a.created, &a.id).cmp(&(b.category, &b.created, &b.id)));
         traits
     }

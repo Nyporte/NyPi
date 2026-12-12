@@ -89,12 +89,12 @@ async fn drafts_get_hints_and_the_sent_message_reuses_their_vector() {
     let PulsePayload::MemoryHint { memories } = &hint.payload else { panic!("{hint:?}") };
     assert_eq!(memories.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [tyre.as_str()]);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
-    assert_eq!(store.get(&tyre).unwrap().recall_count, 0, "a draft is not a use");
+    assert_eq!(store.get(&tyre).unwrap().unwrap().recall_count, 0, "a draft is not a use");
 
     let decision = valve.consider("which inner tube for my bike tyre?", &[]).await.unwrap();
     assert!(decision.is_open());
     assert_eq!(requests.load(Ordering::SeqCst), 1, "the sent message reuses the draft's vector");
-    assert_eq!(store.get(&tyre).unwrap().recall_count, 1);
+    assert_eq!(store.get(&tyre).unwrap().unwrap().recall_count, 1);
 
     typing("hi");
     typing("haha nothing to do with anything");

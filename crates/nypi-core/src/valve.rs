@@ -366,7 +366,7 @@ impl MemoryValve {
         if !self.settings.enabled || draft.trim().chars().count() < MIN_DRAFT_CHARS {
             return Vec::new();
         }
-        let memories = self.store.snapshot();
+        let Ok(memories) = self.store.snapshot() else { return Vec::new() };
         if memories.is_empty() {
             return Vec::new();
         }
@@ -382,7 +382,7 @@ impl MemoryValve {
         if !self.settings.enabled || text.trim().is_empty() {
             return None;
         }
-        let memories = self.store.snapshot();
+        let memories = self.store.snapshot().ok()?;
         if memories.is_empty() {
             return None;
         }
@@ -413,7 +413,7 @@ impl MemoryValve {
         if !self.settings.enabled || text.trim().is_empty() {
             return None;
         }
-        let memories = self.store.snapshot();
+        let memories = self.store.snapshot().ok()?;
         if memories.is_empty() {
             return None;
         }

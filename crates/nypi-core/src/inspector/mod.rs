@@ -1177,7 +1177,7 @@ mod tests {
         let report = tokio::time::timeout(Duration::from_secs(10), reports.recv()).await.expect("a hint within 10 s");
         assert!(matches!(report, Some(Report::Committed { log: CommittedLog::Alert, .. })), "{report:?}");
         assert!(raised.recv().await.is_some(), "the front end is told too");
-        let written = crate::read_model::ReadCache::new().alerts(&paths.audit(), i64::MAX / 2, 0);
+        let written = crate::read_model::ReadCache::new().alerts(&paths.audit(), i64::MAX / 2, 0).unwrap();
         assert_eq!(written.len(), 1, "its record was there before the hint");
         drop(desk);
     }

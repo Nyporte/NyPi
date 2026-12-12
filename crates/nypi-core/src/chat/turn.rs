@@ -456,13 +456,7 @@ impl Module {
         strip_reply(&mut agent.messages);
         // A reply that failed is never kept or sent again (decision D104): in its place, a plain
         // note of where the message went, so the history reads as it happened.
-        if drop_failed_turn(&mut agent.messages) {
-            let note = assistant_note(
-                agent,
-                "(My reply failed; the message went to the Principal as it was said, which takes it from here.)",
-            );
-            agent.messages.push(note);
-        }
+        let failed_turn = drop_failed_turn(&mut agent.messages);
         let last = added.iter().rev().find_map(|m| match m {
             Message::Assistant(a) => Some(a),
             _ => None,
@@ -471,19 +465,29 @@ impl Module {
         let focus = self.live.focus();
         let turn_id = shown.turn_id.clone();
         if let Some(failed) = last.filter(|a| a.stop_reason == StopReason::Error) {
-            strip_tool_turns(&mut agent.messages);
-            trim_history(&mut agent.messages, self.history);
-            self.keep(&agent.messages);
             // The chat model being down must not cost the user their request (principle B6):
             // it goes up to the Principal as it was said.
             let error = failed.error_message.clone().unwrap_or_else(|| "unknown error".into());
             let conversation = conversation_slice(&self.live.conversation()).unwrap_or_default();
-            let activation = crate::principal::new_activation_id();
             let trigger = Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone())
                 .with_attachments(attachments.clone())
                 .with_trace(&turn_id);
-            let topic = trigger.topic();
-            self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
+            let (signals, error) = match self.signal(trigger, &pulse) {
+                Ok(signal) => (vec![signal], error),
+                Err(why) => (vec![], format!("{error}. Principal handoff failed: {why}")),
+            };
+            let delegated = !signals.is_empty();
+            if failed_turn {
+                let text = if delegated {
+                    "(My reply failed; the message went to the Principal as it was said, which takes it from here.)"
+                } else {
+                    "(My reply failed and the Principal could not take the message.)"
+                };
+                agent.messages.push(assistant_note(agent, text));
+            }
+            strip_tool_turns(&mut agent.messages);
+            trim_history(&mut agent.messages, self.history);
+            self.keep(&agent.messages);
             self.log_turn(
                 TurnRecord {
                     trace_id: Some(turn_id.clone()),
@@ -493,7 +497,7 @@ impl Module {
                     user_text: Some(text.to_string()),
                     user_attachments: attachments.to_vec(),
                     recalled_memories: recalled,
-                    signals_fired: vec![SignalFired { topic, urgency: "normal".into(), activation_id: activation }],
+                    signals_fired: signals,
                     reply_text: format!("(the chat model failed: {error})"),
                     ttft_ms,
                     ..Default::default()
@@ -501,19 +505,35 @@ impl Module {
                 &added,
                 &seen,
             );
-            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true, trace_id: Some(turn_id) });
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated, trace_id: Some(turn_id) });
             return;
         }
         if let Some(portrait) = &self.portrait {
             portrait.after_turn();
         }
         let reply = last.map(|a| a.text()).unwrap_or_default();
+        strip_tool_turns(&mut agent.messages);
+        trim_history(&mut agent.messages, self.history);
+        let urgency = match action {
+            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
+            HandoffAction::Principal { interrupt: false } => Some("normal"),
+            _ => None,
+        };
+        let fired = if let Some(urgency) = urgency {
+            let conversation = conversation_slice(&agent.messages).unwrap_or_default();
+            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone())
+                .with_attachments(attachments.clone());
+            self.signal(trigger.with_trace(&turn_id), &pulse).map(Some)
+        } else {
+            Ok(None)
+        };
         // A reply that was nothing but its marker still leaves a line in the history, so every
         // provider reads one reply for each message.
         if reply.trim().is_empty() && action != HandoffAction::None {
             let placeholder = match action {
                 HandoffAction::Lookup => "(Looking it up.)",
-                _ => "(Handed to the Principal.)",
+                _ if fired.is_ok() => "(Handed to the Principal.)",
+                _ => "(The Principal could not take the message.)",
             };
             set_last_reply(&mut agent.messages, placeholder);
         }
@@ -521,11 +541,11 @@ impl Module {
         // stay positive examples for the model (decision D114). `MarkerFilter` already kept them
         // off the stream, `turns.jsonl`, and `PulsePayload::Reply`, and `conversation_slice`
         // strips them before the Principal or a lookup reads the transcript.
-        if let Some(marker) = action.principal_marker() {
+        if fired.is_ok()
+            && let Some(marker) = action.principal_marker()
+        {
             append_marker(&mut agent.messages, marker);
         }
-        strip_tool_turns(&mut agent.messages);
-        trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
         self.bus.publish(
             PulseSource::module(CHAT_MODULE),
@@ -544,21 +564,20 @@ impl Module {
                 pulse: pulse.clone(),
             });
         }
-        let urgency = match action {
-            HandoffAction::Principal { interrupt: true } => Some("interrupt"),
-            HandoffAction::Principal { interrupt: false } => Some("normal"),
-            _ => None,
+        let fired = match fired {
+            Ok(signal) => {
+                self.replied(reply.clone(), pulse.clone(), (signal.is_some(), lookup), turn_id.clone());
+                signal.into_iter().collect()
+            }
+            Err(error) => {
+                let _ = self.out.send(ModuleEvent::ChatFailed {
+                    error: format!("Principal handoff failed: {error}"),
+                    delegated: false,
+                    trace_id: Some(turn_id.clone()),
+                });
+                Vec::new()
+            }
         };
-        self.replied(reply.clone(), pulse.clone(), (urgency.is_some(), lookup), turn_id.clone());
-        // The reply is out: now the Principal gets the request, with everything the user was
-        // told, chat's reply included. Its topic is the user's own words (decision D114).
-        let mut fired = Vec::new();
-        if let Some(urgency) = urgency {
-            let conversation = conversation_slice(&agent.messages).unwrap_or_default();
-            let trigger = Trigger::user_signal(text, urgency, conversation, gathered(&seen), focus.clone())
-                .with_attachments(attachments.clone());
-            fired.push(self.signal(trigger.with_trace(&turn_id), &pulse));
-        }
         self.log_turn(
             TurnRecord {
                 trace_id: Some(turn_id.clone()),
@@ -624,15 +643,15 @@ impl Module {
     }
 
     /// Hand the user's request to the Principal as a new activation of its own.
-    fn signal(&self, trigger: Trigger, pulse: &PulseId) -> SignalFired {
+    fn signal(&self, trigger: Trigger, pulse: &PulseId) -> std::io::Result<SignalFired> {
         let activation = crate::principal::new_activation_id();
         let topic = trigger.topic();
         let urgency = match &trigger {
             Trigger::UserSignal { urgency, .. } => urgency.clone(),
             _ => "normal".into(),
         };
-        self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()));
-        SignalFired { topic, urgency, activation_id: activation }
+        self.principal.wake_caused(activation.clone(), trigger, Some(pulse.clone()))?;
+        Ok(SignalFired { topic, urgency, activation_id: activation })
     }
 
     /// The lookup the first reply promised (decision D114): an agent of its own with every
@@ -713,9 +732,14 @@ impl Module {
             )
             .with_attachments(request.attachments.clone());
             let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
-            self.log_turn(record(format!("(the lookup failed: {error})"), vec![fired]), &added, &seen);
+            let (signals, error) = match fired {
+                Ok(signal) => (vec![signal], error),
+                Err(why) => (vec![], format!("{error}. Principal handoff failed: {why}")),
+            };
+            let delegated = !signals.is_empty();
+            self.log_turn(record(format!("(the lookup failed: {error})"), signals), &added, &seen);
             let trace_id = Some(request.parent_turn_id.clone());
-            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated: true, trace_id });
+            let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated, trace_id });
             return;
         }
         let reply = last.map(|a| a.text()).unwrap_or_default();
@@ -741,17 +765,34 @@ impl Module {
             HandoffAction::Principal { interrupt: false } => Some("normal"),
             _ => None,
         };
-        let trace = request.parent_turn_id.clone();
-        self.replied(reply.clone(), request.pulse.clone(), (urgency.is_some(), false), trace);
-        // What the lookup read goes up with the request, so the Principal never reads it again.
-        let mut fired = Vec::new();
-        if let Some(urgency) = urgency {
+        let fired = if let Some(urgency) = urgency {
             let conversation = conversation_slice(&chat.messages).unwrap_or_default();
             let trigger =
                 Trigger::user_signal(&request.user_text, urgency, conversation, gathered(&seen), request.focus.clone())
                     .with_attachments(request.attachments.clone());
-            fired.push(self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse));
-        }
+            self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse).map(Some)
+        } else {
+            Ok(None)
+        };
+        let fired = match fired {
+            Ok(signal) => {
+                self.replied(
+                    reply.clone(),
+                    request.pulse.clone(),
+                    (signal.is_some(), false),
+                    request.parent_turn_id.clone(),
+                );
+                signal.into_iter().collect()
+            }
+            Err(error) => {
+                let _ = self.out.send(ModuleEvent::ChatFailed {
+                    error: format!("Principal handoff failed: {error}"),
+                    delegated: false,
+                    trace_id: Some(request.parent_turn_id.clone()),
+                });
+                Vec::new()
+            }
+        };
         self.log_turn(record(reply, fired), &added, &seen);
     }
 

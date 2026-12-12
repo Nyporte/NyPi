@@ -272,6 +272,19 @@ pub fn model_for(runtime: &Runtime) -> nypi_ai::Model {
 /// D152): chat runs on the model `chat.model` names, and on the model the work runs on while
 /// the settings name none for it, or one NyPi does not know (its first turn says so).
 pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
+    start_planes(runtime, options, false)
+}
+
+/// Only the process serving the home's hub restores its outstanding Principal work.
+pub fn start_in_hub(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
+    start_planes(runtime, options, true)
+}
+
+fn start_planes(
+    runtime: Runtime,
+    options: ChatOptions,
+    recover: bool,
+) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
     let reads_cache = options.reads.clone().unwrap_or_default();
     let work = runtime.agent.config.model.clone();
     let model = model_for(&runtime);
@@ -419,65 +432,68 @@ pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::Unbou
     for waiting in &left {
         live.to_tell(waiting.stimulus.trace_id.clone());
     }
-    let principal = crate::principal::start(crate::principal::PrincipalParts {
-        config: principal_config,
-        live: Some(principal_live),
-        acp: principal_acp,
-        store_tools,
-        pool: pool.clone(),
-        stimulate: {
-            let (inputs, stimuli, inspector) = (inputs.clone(), stimuli.clone(), inspector.clone());
-            let live = live.clone();
-            Arc::new(move |stimulus: Stimulus| {
-                live.to_tell(stimulus.trace_id.clone());
-                // On disk before it is handed on, so a stop right after loses nothing.
-                let (waiting, kept) = stimuli.keep(stimulus);
-                if let Err(error) = kept {
-                    inspector.record(CHAT_MODULE, serde_json::json!({ "stimulusNotKept": error.to_string() }));
-                }
-                let _ = inputs.send(ChatInput::Stimulus(waiting));
-            })
+    let principal = crate::principal::start(
+        crate::principal::PrincipalParts {
+            config: principal_config,
+            live: Some(principal_live),
+            acp: principal_acp,
+            store_tools,
+            pool: pool.clone(),
+            stimulate: {
+                let (inputs, stimuli, inspector) = (inputs.clone(), stimuli.clone(), inspector.clone());
+                let live = live.clone();
+                Arc::new(move |stimulus: Stimulus| {
+                    live.to_tell(stimulus.trace_id.clone());
+                    // On disk before it is handed on, so a stop right after loses nothing.
+                    let (waiting, kept) = stimuli.keep(stimulus);
+                    if let Err(error) = kept {
+                        inspector.record(CHAT_MODULE, serde_json::json!({ "stimulusNotKept": error.to_string() }));
+                    }
+                    let _ = inputs.send(ChatInput::Stimulus(waiting));
+                })
+            },
+            reviewed: {
+                let (out, live) = (out.clone(), live.clone());
+                Arc::new(move |settled: &crate::principal::Settled, accepted, said, round| {
+                    let (task, trace_id) = (settled.task.clone(), settled.brief.trace_id.clone());
+                    live.with_words(trace_id.clone().as_deref(), |words| {
+                        let _ = out.send(ModuleEvent::Reviewed { task, accepted, said, round, words, trace_id });
+                    });
+                })
+            },
+            finished: {
+                let (out, live, pool) = (out.clone(), live.clone(), pool.clone());
+                Arc::new(move |decision: crate::principal::Decision| {
+                    // A task the pool holds as working has not told of its end yet, so whoever follows
+                    // it by the events, in their order, hears that after this.
+                    let working = pool.working_now(&decision.tasks_touched);
+                    live.with_words(decision.trace_id.clone().as_deref(), |words| {
+                        let _ = out.send(ModuleEvent::ActivationFinished { decision, working, words });
+                    });
+                })
+            },
+            paths: paths.clone(),
+            agent_name: settings.agent_name.clone(),
+            user_ref: user_ref(&settings),
+            place: place.clone(),
+            vault,
+            scrubber: scrubber.clone(),
+            portrait: (settings.portrait.mode != crate::portrait::PortraitMode::Off)
+                .then(|| crate::portrait::Portrait::new(paths.portrait())),
+            max_rounds,
+            max_queued: settings.principal.max_activations_queued,
+            enforce_disposition: settings.principal.enforce_disposition.applies(principal_api),
+            board: board.clone(),
+            valve: valve.clone(),
+            live_settings: live_settings.clone(),
+            batch_hold: std::time::Duration::from_secs(settings.tasks.batch_hold_seconds),
+            retry: settings.retry.clone(),
+            inspector: inspector.clone(),
+            reads: reads_cache.clone(),
+            handing_over,
         },
-        reviewed: {
-            let (out, live) = (out.clone(), live.clone());
-            Arc::new(move |settled: &crate::principal::Settled, accepted, said, round| {
-                let (task, trace_id) = (settled.task.clone(), settled.brief.trace_id.clone());
-                live.with_words(trace_id.clone().as_deref(), |words| {
-                    let _ = out.send(ModuleEvent::Reviewed { task, accepted, said, round, words, trace_id });
-                });
-            })
-        },
-        finished: {
-            let (out, live, pool) = (out.clone(), live.clone(), pool.clone());
-            Arc::new(move |decision: crate::principal::Decision| {
-                // A task the pool holds as working has not told of its end yet, so whoever follows
-                // it by the events, in their order, hears that after this.
-                let working = pool.working_now(&decision.tasks_touched);
-                live.with_words(decision.trace_id.clone().as_deref(), |words| {
-                    let _ = out.send(ModuleEvent::ActivationFinished { decision, working, words });
-                });
-            })
-        },
-        paths: paths.clone(),
-        agent_name: settings.agent_name.clone(),
-        user_ref: user_ref(&settings),
-        place: place.clone(),
-        vault,
-        scrubber: scrubber.clone(),
-        portrait: (settings.portrait.mode != crate::portrait::PortraitMode::Off)
-            .then(|| crate::portrait::Portrait::new(paths.portrait())),
-        max_rounds,
-        max_queued: settings.principal.max_activations_queued,
-        enforce_disposition: settings.principal.enforce_disposition.applies(principal_api),
-        board: board.clone(),
-        valve: valve.clone(),
-        live_settings: live_settings.clone(),
-        batch_hold: std::time::Duration::from_secs(settings.tasks.batch_hold_seconds),
-        retry: settings.retry.clone(),
-        inspector: inspector.clone(),
-        reads: reads_cache.clone(),
-        handing_over,
-    });
+        recover,
+    );
     // The first reply has no tools (decision D114); the lookup has every read.
     let mut lookup_tools: Vec<Arc<dyn Tool>> = crate::observe::tools(crate::observe::Sources {
         pool: pool.clone(),
@@ -510,6 +526,7 @@ pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::Unbou
     tokio::spawn({
         let (pool, principal, inputs) = (pool.clone(), principal.clone(), inputs.clone());
         let live = live.clone();
+        let inspector = inspector.clone();
         async move {
             let note = |message| {
                 live.context(|| {
@@ -534,7 +551,12 @@ pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::Unbou
                 }
                 match review {
                     Some(review) if reviews => {
-                        principal.wake(Trigger::settled(&review));
+                        if let Err(error) = principal.wake(Trigger::settled(&review)) {
+                            inspector.alert(crate::inspector::Alert::new(
+                                crate::inspector::AlertLevel::Error,
+                                format!("Could not hand task {} to the Principal: {error}", review.task.0),
+                            ));
+                        }
                     }
                     Some(review) => {
                         // A task settles on a bus thread of its own, out of chat's hearing: its

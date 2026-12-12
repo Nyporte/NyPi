@@ -226,6 +226,7 @@ async fn a_run_publishes_causally_linked_pulses_that_the_audit_log_can_trace() {
         &outcome.pulse.0,
         1,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(trace.chain.len(), 1);
     assert_eq!(trace.children.len(), 5, "the tool's two pulses, a turn pulse per turn, and the settlement");
@@ -238,6 +239,7 @@ async fn a_run_publishes_causally_linked_pulses_that_the_audit_log_can_trace() {
         tool["payload"]["id"].as_str().unwrap(),
         1,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(tool_trace.chain.len(), 2, "a tool pulse traces back to the user's message");
 }

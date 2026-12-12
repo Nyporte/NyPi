@@ -395,16 +395,16 @@ impl MemoryStore {
     /// Every live memory, oldest first, as a snapshot nothing has to copy: recall happens on
     /// every message and on every pause in typing, and each memory carries a vector. Only what
     /// was appended to the log since the last look is read (jsonl.rs).
-    pub fn snapshot(&self) -> Arc<Vec<Memory>> {
+    pub fn snapshot(&self) -> std::io::Result<Arc<Vec<Memory>>> {
         self.live.read(|live| live.list.clone())
     }
 
     /// Every live memory, oldest first, as a copy to keep.
-    pub fn load(&self) -> Vec<Memory> {
-        self.snapshot().as_ref().clone()
+    pub fn load(&self) -> std::io::Result<Vec<Memory>> {
+        Ok(self.snapshot()?.as_ref().clone())
     }
 
-    pub fn get(&self, id: &str) -> Option<Memory> {
+    pub fn get(&self, id: &str) -> std::io::Result<Option<Memory>> {
         self.live.read(|live| live.place.get(id).map(|index| live.list[*index].clone()))
     }
 
@@ -434,11 +434,11 @@ impl MemoryStore {
         limit: usize,
         query_embedding: Option<(&str, &[f32])>,
         weights: &RetrievalWeights,
-    ) -> Vec<Hit> {
-        let memories = self.snapshot();
+    ) -> std::io::Result<Vec<Hit>> {
+        let memories = self.snapshot()?;
         let hits = rank(&memories, query, limit, query_embedding, weights, chrono::Utc::now());
         self.record_recalls(hits.iter().map(|h| h.memory.id.as_str()));
-        hits
+        Ok(hits)
     }
 
     /// Embed memories that have no vector from the active embedding model (none yet, or another
@@ -447,7 +447,7 @@ impl MemoryStore {
     pub async fn backfill(&self, embeddings: &dyn Embed, limit: usize) -> anyhow::Result<usize> {
         let Some(active) = embeddings.active() else { return Ok(0) };
         let stale: Vec<Memory> = self
-            .snapshot()
+            .snapshot()?
             .iter()
             .filter(|m| m.embedding.as_ref().is_none_or(|(model, _)| *model != active))
             .take(limit)
@@ -561,6 +561,24 @@ pub fn activation(memory: &Memory, tau_days: f64, now: chrono::DateTime<chrono::
 mod tests {
     use super::*;
 
+    /// A first read is empty, a torn tail keeps prior entries, and an unreadable store fails
+    /// lookup as well as listing. Using a directory also exercises the error when run as root.
+    #[test]
+    fn memory_distinguishes_missing_partial_and_unreadable() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.jsonl");
+        let store = MemoryStore::new(path.clone());
+        assert!(store.snapshot().unwrap().is_empty());
+        let id = store.add(NewMemory { text: "one".into(), ..Default::default() }).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{").unwrap();
+        assert_eq!(store.load().unwrap()[0].id, id);
+        std::fs::rename(&path, dir.path().join("saved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.snapshot().is_err());
+        assert!(store.get(&id).is_err());
+    }
+
     #[test]
     fn stores_ranks_and_forgets() {
         let dir = tempfile::tempdir().unwrap();
@@ -582,20 +600,28 @@ mod tests {
         add("用户住在成都。", &["city", "home"], MemoryKind::Fact, 0.5);
 
         let w = RetrievalWeights::default();
-        let hits = store.search("which programming language should I use", 5, None, &w);
+        let hits = store.search("which programming language should I use", 5, None, &w).unwrap();
         assert_eq!(hits.first().map(|h| h.memory.id.as_str()), Some(rust.as_str()));
         assert!(hits.iter().all(|h| h.memory.id != cat), "unrelated memories are left out");
-        assert_eq!(store.search("编程语言", 5, None, &w)[0].memory.id, rust, "a tag in another language matches");
+        assert_eq!(
+            store.search("编程语言", 5, None, &w).unwrap()[0].memory.id,
+            rust,
+            "a tag in another language matches"
+        );
         assert!(
-            store.search("成都", 5, None, &w)[0].memory.text.contains("成都"),
+            store.search("成都", 5, None, &w).unwrap()[0].memory.text.contains("成都"),
             "Chinese text matches without spaces"
         );
-        assert_eq!(store.search("my cats were called what", 5, None, &w)[0].memory.id, cat, "word forms match");
-        let recalled = store.get(&rust).unwrap();
+        assert_eq!(
+            store.search("my cats were called what", 5, None, &w).unwrap()[0].memory.id,
+            cat,
+            "word forms match"
+        );
+        let recalled = store.get(&rust).unwrap().unwrap();
         assert_eq!((recalled.recall_count, recalled.recalls.len()), (2, 2));
 
         store.append(&MemoryEvent::Forgotten { id: cat.clone(), at: now(), reason: "wrong".into() }).unwrap();
-        assert!(store.get(&cat).is_none());
+        assert!(store.get(&cat).unwrap().is_none());
         use std::io::Write;
         std::fs::OpenOptions::new().append(true).open(store.path()).unwrap().write_all(b"{\"event\":\"add").unwrap();
         store
@@ -610,7 +636,7 @@ mod tests {
                 embedding: None,
             })
             .unwrap();
-        let updated = store.get(&rust).unwrap();
+        let updated = store.get(&rust).unwrap().unwrap();
         assert_eq!(updated.importance, 1.0, "a crash's partial line does not swallow later events");
         assert_eq!(updated.emotion, Some(Emotion { valence: 0.5, arousal: 1.0 }), "emotion is clamped");
     }
@@ -745,12 +771,12 @@ mod tests {
         std::fs::write(store.path(), &lines).unwrap();
 
         let started = std::time::Instant::now();
-        let first = store.snapshot();
+        let first = store.snapshot().unwrap();
         let parsed = started.elapsed();
         assert_eq!(first.len(), 1500);
         let started = std::time::Instant::now();
         for _ in 0..50 {
-            assert!(Arc::ptr_eq(&store.snapshot(), &first), "the same snapshot, not a copy");
+            assert!(Arc::ptr_eq(&store.snapshot().unwrap(), &first), "the same snapshot, not a copy");
         }
         let later = started.elapsed() / 50;
         eprintln!("1,500 memories with vectors: first read {parsed:?}, each later read {later:?}");
@@ -759,10 +785,10 @@ mod tests {
         // What happens next is taken in from the end of the log: a recall, an update, a forgetting.
         store.record_recalls(["m-00007"]);
         store.append(&MemoryEvent::Forgotten { id: "m-00003".into(), at: now(), reason: "outdated".into() }).unwrap();
-        let after = store.snapshot();
+        let after = store.snapshot().unwrap();
         assert_eq!(after.len(), 1499);
-        assert_eq!(store.get("m-00007").unwrap().recall_count, 1);
-        assert!(store.get("m-00003").is_none());
+        assert_eq!(store.get("m-00007").unwrap().unwrap().recall_count, 1);
+        assert!(store.get("m-00003").unwrap().is_none());
         assert_eq!(after[3].id, "m-00004", "the order of the rest stands");
         assert_eq!(first.len(), 1500, "a reader's snapshot is not changed under it");
     }

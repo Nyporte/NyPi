@@ -93,7 +93,7 @@ pub struct SignalFired {
 /// appended since this process last read it is parsed, and a line torn by a crash costs only
 /// itself (jsonl.rs).
 pub fn turns(paths: &crate::config::Paths) -> std::sync::Arc<Vec<TurnRecord>> {
-    crate::jsonl::records(&paths.chat_turns())
+    crate::jsonl::Folded::shared(&paths.chat_turns()).last_good(crate::jsonl::Records::snapshot)
 }
 
 /// Every turn of the log, oldest first, as a copy to keep.

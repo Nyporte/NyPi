@@ -70,7 +70,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     std::fs::create_dir_all(&journal)?;
     // The hub knows this machine by the name it was admitted under.
     let node = Arc::new(
-        nypi_core::device::this_computer(paths, Some(&instance.name))?.with_journal(journal.join("journal.jsonl")),
+        nypi_core::device::this_computer(paths, Some(&instance.name))?.with_journal(journal.join("journal.jsonl"))?,
     );
     // The hub may ask this machine to update (decision D98): it checks the release itself, against
     // its own release key, and starts again on it once it has answered.

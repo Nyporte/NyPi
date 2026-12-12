@@ -230,6 +230,18 @@ impl Board {
         // log as its line was read, so a look that finds nothing appended reads none of it again.
         let now_ms = now.timestamp_millis();
         let alerts = self.reads.alerts(&self.paths.audit(), now_ms, now_ms - 86_400_000);
+        let (alerts, audit_error) = match alerts {
+            Ok(alerts) => (alerts, None),
+            Err(error) => (
+                Vec::new(),
+                Some(nypi_board_proto::InboxItem::Alert {
+                    record: "audit-read".into(),
+                    level: "error".into(),
+                    message: ReadError::io("The audit log", &error).to_string(),
+                    since: String::new(),
+                }),
+            ),
+        };
         let acknowledged: HashSet<String> =
             self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
         let mut processes = self.hub.processes();
@@ -268,7 +280,7 @@ impl Board {
                         expires: request.expires,
                     }
                 });
-                joins.chain(unread).chain(inbox.drain(..)).collect()
+                joins.chain(unread).chain(audit_error).chain(inbox.drain(..)).collect()
             },
             processes,
             // The whole hub at a look (decision D80): the tree of tasks and the devices, read

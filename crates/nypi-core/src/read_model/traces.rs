@@ -30,7 +30,7 @@ use super::usage::Usage;
 use crate::chat::TurnRecord;
 use crate::config::Paths;
 use crate::ledger::{Ledger, TaskId, TaskRecord, process_alive};
-use crate::principal::{self, ActivationLine, Decision, DecisionJournal, Settled, Trigger};
+use crate::principal::{self, ActivationLine, Decision, Settled, Trigger};
 
 /// How long before its journal line a direct task's stimulus turn of a log before D121 may have
 /// been logged.
@@ -135,9 +135,9 @@ pub fn turn_start(turn: &TurnRecord) -> i64 {
 
 impl Links {
     /// The links of `paths`' logs as they stand, each log recorded in `inputs` before it is read.
-    fn read(paths: &Paths, inputs: &mut Inputs) -> Links {
+    fn read(paths: &Paths, inputs: &mut Inputs) -> std::io::Result<Links> {
         inputs.read(paths.chat_turns());
-        let turns = crate::chat::turns(paths);
+        let turns = crate::jsonl::records::<TurnRecord>(&paths.chat_turns())?;
         let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
         let mut signalled = HashMap::new();
         for (index, turn) in turns.iter().enumerate() {
@@ -146,21 +146,21 @@ impl Links {
             }
         }
         inputs.read(paths.activations_index());
-        let lines = principal::activation_index(paths);
+        let lines = crate::jsonl::records::<ActivationLine>(&paths.activations_index())?;
         let joined = lines
             .iter()
             .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
             .map(|line| (line.id.clone(), line.summary.clone()))
             .collect();
         inputs.read(paths.ledger());
-        let tasks = Ledger::new(paths.ledger()).snapshot();
+        let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
         inputs.read(paths.decisions());
-        let decisions = DecisionJournal::new(paths).snapshot();
+        let decisions = crate::jsonl::records::<Decision>(&paths.decisions())?;
         let mut links =
             Links { turns, turn_index, signalled, joined, lines, tasks, decisions, delivered: HashMap::new() };
         links.link_deliveries();
         links.match_legacy_deliveries();
-        links
+        Ok(links)
     }
 
     /// Each `direct` task's answer marked as such (decision D121): its task by the stimulus's own
@@ -223,14 +223,16 @@ impl Links {
 impl<'p> Store<'p> {
     /// Everything that links: the links as `reads` keeps them for `paths`' logs as they stand,
     /// and the Principal's status read now.
-    pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64) -> Store<'p> {
+    pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64) -> std::io::Result<Store<'p>> {
         let links = reads
-            .view(&paths.home, "trace-links", "", |inputs| Some(Arc::new(Links::read(paths, inputs))))
-            .unwrap_or_else(|| Arc::new(Links::read(paths, &mut Inputs::default())));
+            .try_view(&paths.home, "trace-links", "", |inputs| {
+                Links::read(paths, inputs).map(|links| Some(Arc::new(links)))
+            })?
+            .expect("a successful links read supplies its view");
         let saved = principal::saved_status(paths);
         let active = saved.as_ref().and_then(|saved| saved.status.active.as_ref().map(|view| view.id.clone()));
         let alive = saved.map(|saved| activations::held(&saved.status)).unwrap_or_default();
-        Store { paths, reads, now, links, acts: RefCell::default(), alive, active }
+        Ok(Store { paths, reads, now, links, acts: RefCell::default(), alive, active })
     }
 
     pub fn act(&self, id: &str) -> Option<Arc<Act>> {
@@ -589,9 +591,9 @@ pub struct Outline<'s, 'p> {
 
 impl<'s, 'p> Outline<'s, 'p> {
     /// The graph, with the workers' spending from the audit log of its window.
-    pub fn new(store: &'s Store<'p>, graph: &'s Graph, reads: &ReadCache, since: i64) -> Self {
-        let audit = reads.audit_scan(&store.paths.audit(), store.now, since);
-        Outline { work: assign(&audit, &store.tasks), store, graph }
+    pub fn new(store: &'s Store<'p>, graph: &'s Graph, reads: &ReadCache, since: i64) -> std::io::Result<Self> {
+        let audit = reads.audit_scan(&store.paths.audit(), store.now, since)?;
+        Ok(Outline { work: assign(&audit, &store.tasks), store, graph })
     }
 
     /// The trace under `root`: a head line (its id, where it began, its planes, its spending)
@@ -739,17 +741,17 @@ pub fn describe(
     let now = chrono::Utc::now().timestamp_millis();
     match id {
         Some(id) => {
-            let store = Store::open(reads, paths, now);
+            let store = Store::open(reads, paths, now).map_err(|error| error.to_string())?;
             let node = store.node_of(id).ok_or_else(|| format!("No chat turn, activation, or task {id} is logged."))?;
             let root = store.root_of(&node);
             let from = store.start(&root).min(since);
             let graph = Graph::new(&store, from);
-            Ok(Outline::new(&store, &graph, reads, from).trace(&root, true))
+            Ok(Outline::new(&store, &graph, reads, from).map_err(|e| e.to_string())?.trace(&root, true))
         }
         None => {
-            let store = Store::open(reads, paths, now);
+            let store = Store::open(reads, paths, now).map_err(|error| error.to_string())?;
             let graph = Graph::new(&store, since);
-            let outline = Outline::new(&store, &graph, reads, since);
+            let outline = Outline::new(&store, &graph, reads, since).map_err(|e| e.to_string())?;
             let mut roots: Vec<&Node> = graph.roots.iter().collect();
             roots.sort_by_key(|root| std::cmp::Reverse(store.start(root)));
             let traces: Vec<String> = roots.into_iter().take(limit).map(|root| outline.trace(root, false)).collect();
@@ -869,7 +871,7 @@ mod tests {
 
         let now = home.now.timestamp_millis();
         let reads = ReadCache::new();
-        let store = Store::open(&reads, &home.paths, now);
+        let store = Store::open(&reads, &home.paths, now).unwrap();
         let turn = |id: &str| store.turn_index[id];
         assert_eq!(store.delivered[&turn("c-2")], Delivery { task: "t-1".into(), line: Some(0) }, "matched as before");
         assert_eq!(store.trace_of("c-2").as_deref(), Some("c-1"));

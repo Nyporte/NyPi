@@ -93,9 +93,9 @@ pub fn kept(
     id: &str,
     secrets: &SecretScrubber,
     known: Option<&Known>,
-) -> Option<TaskDetail> {
-    let tasks = Ledger::new(paths.ledger()).snapshot();
-    let task = tasks.get(&TaskId(id.to_string()))?;
+) -> std::io::Result<Option<TaskDetail>> {
+    let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
+    let Some(task) = tasks.get(&TaskId(id.to_string())) else { return Ok(None) };
     // How a task stands is in part whether its process lives, which no file says; a child's shows
     // in its parent's story.
     let standing = |task: &TaskRecord| task.standing(ledger::process_alive);
@@ -109,7 +109,7 @@ pub fn kept(
         let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 10);
         salt.push_str(&format!("@{tick}"));
     }
-    reads.view(&paths.home, &format!("story:{id}"), &salt, |inputs| {
+    reads.try_view(&paths.home, &format!("story:{id}"), &salt, |inputs| {
         build(reads, paths, id, moving, secrets, known, inputs)
     })
 }
@@ -123,10 +123,10 @@ fn build(
     secrets: &SecretScrubber,
     known: Option<&Known>,
     inputs: &mut Inputs,
-) -> Option<TaskDetail> {
+) -> std::io::Result<Option<TaskDetail>> {
     inputs.read(paths.ledger());
-    let tasks = Ledger::new(paths.ledger()).snapshot();
-    let task = tasks.get(&TaskId(id.to_string()))?;
+    let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
+    let Some(task) = tasks.get(&TaskId(id.to_string())) else { return Ok(None) };
     let story = match known.filter(|known| known.whole(task)) {
         Some(known) => {
             if moving {
@@ -135,15 +135,15 @@ fn build(
             story::tell(&tasks, task, known.records)
         }
         None => {
-            if moving && let Some(newest) = nypi_core::audit_log::audit_files(&paths.audit(), 1).into_iter().next() {
+            if moving && let Some(newest) = nypi_core::audit_log::audit_files(&paths.audit(), 1)?.into_iter().next() {
                 inputs.read(newest);
             }
-            story::load(reads, paths, &tasks, task)
+            story::load(reads, paths, &tasks, task)?
         }
     };
     let mut detail = detail(&tasks, task, story, ledger::process_alive);
     beside(reads, paths, task, &mut detail, secrets, inputs);
-    Some(detail)
+    Ok(Some(detail))
 }
 
 /// The story as the page shows it, with the tasks around it.
@@ -602,11 +602,13 @@ mod tests {
         let secrets = SecretScrubber::default();
         let now = home.now.timestamp_millis();
         let tasks = Ledger::new(home.paths.ledger()).load();
-        let fresh = |known: Option<&Known>| kept(&ReadCache::new(), &home.paths, "t-1", &secrets, known).unwrap();
+        let fresh =
+            |known: Option<&Known>| kept(&ReadCache::new(), &home.paths, "t-1", &secrets, known).unwrap().unwrap();
         let scanned = fresh(None);
         assert!(scanned.steps.len() > 2, "{scanned:#?}");
         assert!(!home.paths.vault().exists(), "a look makes no vault");
-        let records = ReadCache::new().load_window(&home.paths.audit(), 3, "", nypi_core::read_model::audit::parse);
+        let records =
+            ReadCache::new().load_window(&home.paths.audit(), 3, "", nypi_core::read_model::audit::parse).unwrap();
         let inputs = Inputs::default();
         let known = Known { records: &records, from: now - 86_400_000, tasks: &tasks, inputs: &inputs };
         assert_eq!(fresh(Some(&known)), scanned);

@@ -276,18 +276,31 @@ pub struct FileStamp {
     modified: SystemTime,
     #[cfg(unix)]
     file: (u64, u64),
+    // chmod can invalidate access without changing the contents or mtime.
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 impl FileStamp {
     /// The file at `path` as it stands, or None while there is none.
     pub fn of(path: &Path) -> Option<FileStamp> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(FileStamp {
+        Self::try_of(path).ok().flatten()
+    }
+
+    fn try_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(FileStamp {
             length: meta.len(),
-            modified: meta.modified().ok()?,
+            modified: meta.modified()?,
             #[cfg(unix)]
             file: (std::os::unix::fs::MetadataExt::dev(&meta), std::os::unix::fs::MetadataExt::ino(&meta)),
-        })
+            #[cfg(unix)]
+            changed: (std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta)),
+        }))
     }
 
     pub fn length(&self) -> u64 {
@@ -323,7 +336,7 @@ impl Inputs {
     }
 
     fn unchanged(&self) -> bool {
-        self.0.iter().all(|(path, was)| FileStamp::of(path) == *was)
+        self.0.iter().all(|(path, was)| FileStamp::try_of(path).is_ok_and(|stamp| stamp == *was))
     }
 }
 
@@ -436,8 +449,8 @@ impl ReadCache {
     /// Bring what is kept of the last `days` audit files up to date, and hand each to `each`,
     /// oldest file first. A file read before is read again only from where it was left, and each
     /// line is parsed once, for everything kept of it.
-    fn kept_audit(&self, dir: &Path, days: usize, mut each: impl FnMut(&Path, &KeptAudit)) {
-        let mut files = crate::audit_log::audit_files(dir, days);
+    fn kept_audit(&self, dir: &Path, days: usize, mut each: impl FnMut(&Path, &KeptAudit)) -> std::io::Result<()> {
+        let mut files = crate::audit_log::audit_files(dir, days)?;
         files.reverse();
         // Held while reading: a request that comes meanwhile waits for this read rather than
         // parsing the same lines again.
@@ -445,11 +458,12 @@ impl ReadCache {
         evict(&mut kept, |file| file.used);
         for file in files {
             let entry = kept.entry(file.clone()).or_insert_with(KeptAudit::new);
-            let appended = entry.position.advance(&file);
-            if appended.as_ref().is_none_or(|appended| appended.restarted) {
+            let appended = entry.position.advance(&file)?;
+            if matches!(appended.change, crate::jsonl::FileChange::Removed | crate::jsonl::FileChange::Replaced) {
                 entry.restart();
             }
-            if let Some(bytes) = appended.map(|appended| appended.lines).filter(|bytes| !bytes.is_empty()) {
+            let bytes = appended.lines;
+            if !bytes.is_empty() {
                 self.counters.audit_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 let (mut records, mut calls) = (Vec::new(), Vec::new());
                 for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
@@ -466,24 +480,25 @@ impl ReadCache {
             entry.used = Instant::now();
             each(&file, entry);
         }
+        Ok(())
     }
 
     /// The audit records of the last `days` files, oldest file first, in the chunks they were read
     /// in, each kept only as far as a scan reads it (`audit::slim`).
-    pub fn audit_records(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<Value>>> {
+    pub fn audit_records(&self, dir: &Path, days: usize) -> std::io::Result<Vec<Arc<Vec<Value>>>> {
         let mut out = Vec::new();
-        self.kept_audit(dir, days, |_, file| out.extend(file.records.0.iter().cloned()));
-        out
+        self.kept_audit(dir, days, |_, file| out.extend(file.records.0.iter().cloned()))?;
+        Ok(out)
     }
 
     /// The workers' model and tool calls since `since` (ms), and what the harness did around every
     /// plane's, from the kept records of the days back to it, through a scan kept for those files:
     /// only the records appended since the last look are taken in (decision D157).
-    pub fn audit_scan(&self, dir: &Path, now: i64, since: i64) -> AuditScan {
+    pub fn audit_scan(&self, dir: &Path, now: i64, since: i64) -> std::io::Result<AuditScan> {
         let mut files: Vec<ScanInput> = Vec::new();
         self.kept_audit(dir, files_of_window(now, since), |path, file| {
             files.push((path.to_path_buf(), file.generation, file.records.0.clone()));
-        });
+        })?;
         let held = |chunks: &[Arc<Vec<Value>>]| chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
         let mut scans = lock(&self.scans);
         scans.retain(|_, scan| scan.used.elapsed() < IDLE);
@@ -518,48 +533,44 @@ impl ReadCache {
             };
             scans.remove(&oldest);
         }
-        scan
+        Ok(scan)
     }
 
     /// The alerts recorded since `since` (ms), oldest first, as the inbox shows them. They were
     /// taken out as their lines were read: a look that finds nothing appended reads nothing and
     /// looks through no record, and an alert appended since the last look is in this one.
-    pub fn alerts(&self, dir: &Path, now: i64, since: i64) -> Vec<AlertNote> {
+    pub fn alerts(&self, dir: &Path, now: i64, since: i64) -> std::io::Result<Vec<AlertNote>> {
         let mut out = Vec::new();
         self.kept_audit(dir, files_of_window(now, since), |_, file| {
             out.extend(file.alerts.iter().filter(|alert| alert.at >= since).cloned());
-        });
-        out
+        })?;
+        Ok(out)
     }
 
     /// Every model call the audit files of the last `days` hold, oldest file first, taken from
     /// each line as it was read for everything else: the week's cost and every plane's spending
     /// are counted from these.
-    pub fn logged_calls(&self, dir: &Path, days: usize) -> Vec<Arc<Vec<LoggedCall>>> {
+    pub fn logged_calls(&self, dir: &Path, days: usize) -> std::io::Result<Vec<Arc<Vec<LoggedCall>>>> {
         let mut out = Vec::new();
-        self.kept_audit(dir, days, |_, file| out.extend(file.calls.0.iter().cloned()));
-        out
+        self.kept_audit(dir, days, |_, file| out.extend(file.calls.0.iter().cloned()))?;
+        Ok(out)
     }
 
     /// Where a window of `file` from `from` may begin, its marks brought up to date by scanning
     /// only what was appended.
-    pub fn window_start(&self, file: &Path, from: &str) -> u64 {
+    pub fn window_start(&self, file: &Path, from: &str) -> std::io::Result<u64> {
         let mut all = lock(&self.marks);
         evict(&mut all, |marks| marks.used);
         let kept = all.entry(file.to_path_buf()).or_insert_with(Marks::new);
-        match kept.position.advance(file) {
-            None => *kept = Marks::new(),
-            Some(appended) => {
-                if appended.restarted {
-                    let position = std::mem::take(&mut kept.position);
-                    *kept = Marks::new();
-                    kept.position = position;
-                }
-                kept.scan(&appended.lines);
-            }
+        let appended = kept.position.advance(file)?;
+        if matches!(appended.change, crate::jsonl::FileChange::Removed | crate::jsonl::FileChange::Replaced) {
+            let position = std::mem::take(&mut kept.position);
+            *kept = Marks::new();
+            kept.position = position;
         }
+        kept.scan(&appended.lines);
         kept.used = Instant::now();
-        kept.start(from)
+        Ok(kept.start(from))
     }
 
     /// The whole records of the last `days` audit files written at `from` or later (every line
@@ -572,8 +583,8 @@ impl ReadCache {
         days: usize,
         from: &str,
         mut keep: impl FnMut(&str) -> Option<T>,
-    ) -> Vec<T> {
-        let mut files = crate::audit_log::audit_files(dir, days);
+    ) -> std::io::Result<Vec<T>> {
+        let mut files = crate::audit_log::audit_files(dir, days)?;
         files.reverse();
         // Files are named by the local day, times written in UTC: a file named two days before
         // `from` holds nothing wanted, whatever the time zone.
@@ -586,16 +597,18 @@ impl ReadCache {
             if day.len() == 10 && day < first_day.as_str() {
                 continue;
             }
-            let start = self.window_start(&file, from);
-            let Ok(mut handle) = std::fs::File::open(&file) else { continue };
-            if handle.seek(SeekFrom::Start(start)).is_err() {
-                continue;
-            }
+            let start = self.window_start(&file, from)?;
+            let mut handle = match std::fs::File::open(&file) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            handle.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::new();
-            if handle.read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            for line in String::from_utf8_lossy(&bytes).lines() {
+            handle.read_to_end(&mut bytes)?;
+            // The window obeys the same newline commit boundary as its incremental marks.
+            let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            for line in String::from_utf8_lossy(&bytes[..end]).lines() {
                 if audit::raw_ts(line).is_some_and(|ts| ts >= from)
                     && let Some(record) = keep(line)
                 {
@@ -603,7 +616,7 @@ impl ReadCache {
                 }
             }
         }
-        kept
+        Ok(kept)
     }
 
     /// What `parse` makes of the whole file at `path`, once for each state of the file and each
@@ -615,13 +628,23 @@ impl ReadCache {
         name: &str,
         parse: impl FnOnce(&Path) -> Option<(V, u64)>,
     ) -> Option<Arc<V>> {
+        self.try_file(path, name, |path| Ok(parse(path))).ok().flatten()
+    }
+
+    /// A required read can fail at the stamp or the contents. Only a successful parse is cached.
+    pub fn try_file<V: Send + Sync + 'static>(
+        &self,
+        path: &Path,
+        name: &str,
+        parse: impl FnOnce(&Path) -> std::io::Result<Option<(V, u64)>>,
+    ) -> std::io::Result<Option<Arc<V>>> {
         let now = Instant::now();
         self.sweep(now);
         let key: FileKey = (path.to_path_buf(), TypeId::of::<V>(), name.to_string());
         // Stamped before it is read: one that changes meanwhile shows changed at the next look.
-        let Some(stamp) = FileStamp::of(path) else {
+        let Some(stamp) = FileStamp::try_of(path)? else {
             lock(&self.files).remove(&key);
-            return None;
+            return Ok(None);
         };
         if let Some(kept) = lock(&self.files).entries.get_mut(&key)
             && kept.stamp == stamp
@@ -629,14 +652,14 @@ impl ReadCache {
         {
             kept.used = now;
             self.counters.files_shared.fetch_add(1, Ordering::Relaxed);
-            return Some(value);
+            return Ok(Some(value));
         }
         self.counters.files_parsed.fetch_add(1, Ordering::Relaxed);
-        let (value, weight) = parse(path)?;
+        let Some((value, weight)) = parse(path)? else { return Ok(None) };
         let value = Arc::new(value);
         let kept = KeptFile { stamp, value: value.clone(), weight: weight.max(LEAST_WEIGHT), used: now };
         lock(&self.files).keep(key, kept);
-        Some(value)
+        Ok(Some(value))
     }
 
     /// The view `name` of type `V` of the NyPi home `home`, as kept while its `salt` and its
@@ -650,6 +673,17 @@ impl ReadCache {
         salt: &str,
         build: impl FnOnce(&mut Inputs) -> Option<V>,
     ) -> Option<V> {
+        self.try_view(home, name, salt, |inputs| Ok::<_, std::convert::Infallible>(build(inputs))).unwrap()
+    }
+
+    /// A failed read never populates the cache or serves as a missing view.
+    pub fn try_view<V: Clone + Send + Sync + 'static, E>(
+        &self,
+        home: &Path,
+        name: &str,
+        salt: &str,
+        build: impl FnOnce(&mut Inputs) -> Result<Option<V>, E>,
+    ) -> Result<Option<V>, E> {
         self.sweep(Instant::now());
         let key: ViewKey = (home.to_path_buf(), TypeId::of::<V>(), name.to_string());
         {
@@ -661,11 +695,11 @@ impl ReadCache {
             {
                 entry.used = Instant::now();
                 self.counters.views_shared.fetch_add(1, Ordering::Relaxed);
-                return Some(value.clone());
+                return Ok(Some(value.clone()));
             }
         }
         let mut inputs = Inputs::default();
-        let value = build(&mut inputs)?;
+        let Some(value) = build(&mut inputs)? else { return Ok(None) };
         self.counters.views_built.fetch_add(1, Ordering::Relaxed);
         let mut views = lock(&self.views);
         views.insert(
@@ -678,7 +712,7 @@ impl ReadCache {
             };
             views.remove(&oldest);
         }
-        Some(value)
+        Ok(Some(value))
     }
 }
 
@@ -699,6 +733,27 @@ mod tests {
         format!("2026-11-25T10:{:02}:{:02}+00:00", i / 60, i % 60)
     }
 
+    /// Both the incremental scan and a raw window report a failed read after a warm cache.
+    #[test]
+    fn unreadable_audit_does_not_become_an_empty_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReadCache::new();
+        let path = dir.path().join("2026-11-25.jsonl");
+        let window = || cache.load_window(dir.path(), 1, "", audit::parse);
+        assert!(window().unwrap().is_empty());
+        std::fs::write(&path, format!("{}{{", timed(1, &second(1)))).unwrap();
+        assert_eq!(window().unwrap().len(), 1);
+        cache.audit_records(dir.path(), 1).unwrap();
+        let saved = dir.path().join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(window().is_err());
+        assert!(cache.audit_records(dir.path(), 1).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+        assert_eq!(window().unwrap().len(), 1);
+    }
+
     /// A window's lines are told by their raw time and cause, and only those kept are parsed.
     #[test]
     fn a_window_reads_lines_by_their_raw_time_and_cause() {
@@ -716,12 +771,20 @@ mod tests {
         );
         std::fs::write(dir.path().join("2026-11-23.jsonl"), format!("{caused}\n")).unwrap();
         std::fs::write(dir.path().join("2026-11-25.jsonl"), format!("{early}\n{pulse}\n{caused}\n{other}\n")).unwrap();
-        let kept = cache.load_window(dir.path(), 3, "2026-11-25T09:30:00+00:00", |line| {
-            (audit::raw_is_pulse(line) || audit::raw_cause(line) == Some("p-1")).then(|| audit::parse(line)).flatten()
-        });
+        let kept = cache
+            .load_window(dir.path(), 3, "2026-11-25T09:30:00+00:00", |line| {
+                (audit::raw_is_pulse(line) || audit::raw_cause(line) == Some("p-1"))
+                    .then(|| audit::parse(line))
+                    .flatten()
+            })
+            .unwrap();
         let times: Vec<&str> = kept.iter().filter_map(|r| r["ts"].as_str()).collect();
         assert_eq!(times, ["2026-11-25T10:00:00+00:00", "2026-11-25T10:00:01+00:00"]);
-        assert_eq!(cache.load_window(dir.path(), 3, "", audit::parse).len(), 5, "an empty start reads every line");
+        assert_eq!(
+            cache.load_window(dir.path(), 3, "", audit::parse).unwrap().len(),
+            5,
+            "an empty start reads every line"
+        );
     }
 
     /// A window begins near its start, by the marks taken from the file's raw lines, and still
@@ -733,7 +796,7 @@ mod tests {
         let file = dir.path().join("2026-11-25.jsonl");
         let text: String = (0..1000).map(|i| timed(i, &second(i))).collect();
         std::fs::write(&file, text).unwrap();
-        let kept = cache.load_window(dir.path(), 2, &second(900), audit::parse);
+        let kept = cache.load_window(dir.path(), 2, &second(900), audit::parse).unwrap();
         assert_eq!(kept.len(), 100);
         assert_eq!(kept[0]["payload"]["n"], 900);
         assert!(lock(&cache.marks).get(&file).unwrap().marks.len() >= 3, "marks were taken as it was read");
@@ -779,9 +842,9 @@ mod tests {
         let mut handle = std::fs::File::create(&file).unwrap();
         for chunk in lines.chunks(7) {
             handle.write_all(chunk.concat().as_bytes()).unwrap();
-            cache.window_start(&file, &second(0));
+            cache.window_start(&file, &second(0)).unwrap();
         }
-        let kept = cache.load_window(dir.path(), 2, &second(950), audit::parse);
+        let kept = cache.load_window(dir.path(), 2, &second(950), audit::parse).unwrap();
         let numbers: Vec<u64> = kept.iter().filter_map(|r| r["payload"]["n"].as_u64()).collect();
         assert_eq!(numbers.first(), Some(&100), "the early line of a late time is in the window");
         assert_eq!(numbers.len(), 51);
@@ -791,7 +854,7 @@ mod tests {
             assert_eq!(marks.len(), 3);
             assert!(marks.windows(2).all(|pair| pair[0].0 <= pair[1].0), "the marks are in order: {marks:?}");
         }
-        assert!(cache.window_start(&file, &second(995)) > 0);
+        assert!(cache.window_start(&file, &second(995)).unwrap() > 0);
     }
 
     /// A file read once is read again only from where it was left, a line still being written
@@ -807,7 +870,7 @@ mod tests {
                 "usage": { "input": 5 }, "stopReason": "toolUse", "timestamp": 1 } } });
         let noise = json!({ "ts": "2026-11-25T10:00:01Z", "source": "agent", "payload": { "type": "message_update" } });
         std::fs::write(&file, format!("{call}\n{noise}\n{{\"ts\":")).unwrap();
-        let first = cache.audit_records(dir.path(), 2);
+        let first = cache.audit_records(dir.path(), 2).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].len(), 1, "the update is not kept, the half line waits");
         let kept = &first[0][0]["payload"]["message"];
@@ -820,13 +883,13 @@ mod tests {
         let mut handle = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
         writeln!(handle, "\"2026-11-25T10:00:02Z\",\"source\":\"pulse\",\"payload\":{{\"id\":\"p-1\",\"causation\":null,\"payload\":{{\"kind\":\"userMessage\",\"text\":\"secret words\"}}}}}}").unwrap();
         let second: Vec<Value> =
-            cache.audit_records(dir.path(), 2).iter().flat_map(|chunk| chunk.iter().cloned()).collect();
+            cache.audit_records(dir.path(), 2).unwrap().iter().flat_map(|chunk| chunk.iter().cloned()).collect();
         assert_eq!(second.len(), 2, "the finished line is read once");
         assert_eq!(second[1]["payload"]["id"], "p-1");
         assert!(second[1]["payload"]["payload"]["text"].is_null(), "a pulse's text is not kept");
         let appended = cache.stats().audit_bytes_read - read;
         assert!(appended > 0 && appended < 200, "only the appended line was read again: {appended} bytes");
-        cache.audit_records(dir.path(), 2);
+        cache.audit_records(dir.path(), 2).unwrap();
         assert_eq!(cache.stats().audit_bytes_read - read, appended, "nothing new, nothing read");
     }
 
@@ -862,49 +925,56 @@ mod tests {
         };
         let note = |key: &str, message: &str| (key.to_string(), message.to_string());
         let (now, day) = (ms(30), ms(30) - 86_400_000);
-        assert!(cache.alerts(dir.path(), now, day).is_empty(), "no log yet");
+        assert!(cache.alerts(dir.path(), now, day).unwrap().is_empty(), "no log yet");
 
         std::fs::write(&file, format!("{}{}", timed(0, &at(0)), alert(1, 1, "The disk is nearly full"))).unwrap();
-        let first = cache.alerts(dir.path(), now, day);
+        let first = cache.alerts(dir.path(), now, day).unwrap();
         assert_eq!(shown(&first), [note("s1:1", "The disk is nearly full")]);
         assert_eq!((first[0].at, first[0].level.as_str(), first[0].since.as_str()), (ms(1), "warning", at(1).as_str()));
 
         let read = cache.stats().audit_bytes_read;
         for _ in 0..3 {
-            assert_eq!(cache.alerts(dir.path(), now, day), first, "nothing appended, no alert lost");
+            assert_eq!(cache.alerts(dir.path(), now, day).unwrap(), first, "nothing appended, no alert lost");
         }
         assert_eq!(cache.stats().audit_bytes_read, read, "nothing appended, nothing read");
 
         let mut handle = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
         let appended = pulse(2, 2, "A task stalled");
         handle.write_all(appended.as_bytes()).unwrap();
-        let second = cache.alerts(dir.path(), now, day);
+        let second = cache.alerts(dir.path(), now, day).unwrap();
         assert_eq!(shown(&second), [note("s1:1", "The disk is nearly full"), note("s1:2", "A task stalled")]);
         assert_eq!(second[1].level, "error");
         assert_eq!(cache.stats().audit_bytes_read - read, appended.len() as u64, "only the appended line was read");
         // The scans share the records the alerts were taken from: they read no byte again.
-        assert_eq!(cache.audit_scan(dir.path(), now, day).alert_errors, 0, "a pulse is not an `alert` record");
+        assert_eq!(cache.audit_scan(dir.path(), now, day).unwrap().alert_errors, 0, "a pulse is not an `alert` record");
         assert_eq!(cache.stats().audit_bytes_read - read, appended.len() as u64);
 
-        assert_eq!(shown(&cache.alerts(dir.path(), now, ms(2))), [note("s1:2", "A task stalled")], "the window's own");
-        assert!(cache.alerts(dir.path(), now, ms(3)).is_empty());
+        assert_eq!(
+            shown(&cache.alerts(dir.path(), now, ms(2)).unwrap()),
+            [note("s1:2", "A task stalled")],
+            "the window's own"
+        );
+        assert!(cache.alerts(dir.path(), now, ms(3)).unwrap().is_empty());
 
         // The next day's file is found as it appears, and the alerts come oldest first.
         let next = dir.path().join("2026-11-26.jsonl");
         std::fs::write(&next, alert(1, 20, "The relay is unreachable").replace("\"s1\"", "\"s2\"")).unwrap();
-        assert_eq!(shown(&cache.alerts(dir.path(), now, day)).last(), Some(&note("s2:1", "The relay is unreachable")));
-        assert_eq!(cache.alerts(dir.path(), now, day).len(), 3);
+        assert_eq!(
+            shown(&cache.alerts(dir.path(), now, day).unwrap()).last(),
+            Some(&note("s2:1", "The relay is unreachable"))
+        );
+        assert_eq!(cache.alerts(dir.path(), now, day).unwrap().len(), 3);
 
         let draft = dir.path().join("draft");
         std::fs::write(&draft, alert(7, 5, "Another log altogether")).unwrap();
         std::fs::rename(&draft, &file).unwrap();
         assert_eq!(
-            shown(&cache.alerts(dir.path(), now, day)),
+            shown(&cache.alerts(dir.path(), now, day).unwrap()),
             [note("s1:7", "Another log altogether"), note("s2:1", "The relay is unreachable")]
         );
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&next).unwrap();
-        assert!(cache.alerts(dir.path(), now, day).is_empty(), "a log that is gone has no alerts");
+        assert!(cache.alerts(dir.path(), now, day).unwrap().is_empty(), "a log that is gone has no alerts");
     }
 
     /// Lines of every kind a scan, the inbox, and the cost index read, at second `s` of a day.
@@ -1043,23 +1113,23 @@ mod tests {
         std::fs::write(&file, &first).unwrap();
         let now = lines.ms(600);
         let windows = [lines.ms(0) - 86_400_000, lines.ms(35), lines.ms(81), now];
-        let fresh = |since: i64| told(&ReadCache::new().audit_scan(dir.path(), now, since));
+        let fresh = |since: i64| told(&ReadCache::new().audit_scan(dir.path(), now, since).unwrap());
 
         for since in windows {
-            assert_eq!(told(&cache.audit_scan(dir.path(), now, since)), fresh(since), "from {since}");
+            assert_eq!(told(&cache.audit_scan(dir.path(), now, since).unwrap()), fresh(since), "from {since}");
         }
-        let calls: usize = cache.logged_calls(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        let calls: usize = cache.logged_calls(dir.path(), 2).unwrap().iter().map(|chunk| chunk.len()).sum();
         assert_eq!(calls, 20, "a worker's and chat's call of each piece of work, from the same read");
-        assert_eq!(cache.alerts(dir.path(), now, windows[0]).len(), 10);
-        let records: usize = cache.audit_records(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        assert_eq!(cache.alerts(dir.path(), now, windows[0]).unwrap().len(), 10);
+        let records: usize = cache.audit_records(dir.path(), 2).unwrap().iter().map(|chunk| chunk.len()).sum();
         let stats = cache.stats();
         assert_eq!(stats.audit_bytes_read, first.len() as u64, "every byte read once, for every reader");
         assert_eq!(stats.audit_records_scanned, records as u64, "every record taken in once, for every window");
 
         for since in windows {
-            cache.audit_scan(dir.path(), now, since);
-            cache.logged_calls(dir.path(), 2);
-            cache.alerts(dir.path(), now, since);
+            cache.audit_scan(dir.path(), now, since).unwrap();
+            cache.logged_calls(dir.path(), 2).unwrap();
+            cache.alerts(dir.path(), now, since).unwrap();
         }
         assert_eq!(cache.stats(), stats, "nothing appended: nothing read, nothing taken in");
 
@@ -1067,13 +1137,17 @@ mod tests {
         let appended = [lines.call(200, "late"), lines.result(201, "w9", "again"), lines.work(210, "w10")].concat();
         std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(appended.as_bytes()).unwrap();
         for since in windows {
-            assert_eq!(told(&cache.audit_scan(dir.path(), now, since)), fresh(since), "from {since}, after the append");
+            assert_eq!(
+                told(&cache.audit_scan(dir.path(), now, since).unwrap()),
+                fresh(since),
+                "from {since}, after the append"
+            );
         }
-        let now_records: usize = cache.audit_records(dir.path(), 2).iter().map(|chunk| chunk.len()).sum();
+        let now_records: usize = cache.audit_records(dir.path(), 2).unwrap().iter().map(|chunk| chunk.len()).sum();
         let after = cache.stats();
         assert_eq!(after.audit_bytes_read - stats.audit_bytes_read, appended.len() as u64);
         assert_eq!(after.audit_records_scanned - stats.audit_records_scanned, (now_records - records) as u64);
-        let late = cache.audit_scan(dir.path(), now, windows[0]);
+        let late = cache.audit_scan(dir.path(), now, windows[0]).unwrap();
         assert_eq!(late.tools.iter().find(|tool| tool.call_id == "late").and_then(|tool| tool.duration_ms), None);
     }
 
@@ -1089,8 +1163,8 @@ mod tests {
         let now = two.ms(900);
         let since = one.ms(0) - 86_400_000;
         let same = |what: &str| {
-            let kept = told(&cache.audit_scan(dir.path(), now, since));
-            assert_eq!(kept, told(&ReadCache::new().audit_scan(dir.path(), now, since)), "{what}");
+            let kept = told(&cache.audit_scan(dir.path(), now, since).unwrap());
+            assert_eq!(kept, told(&ReadCache::new().audit_scan(dir.path(), now, since).unwrap()), "{what}");
             kept
         };
         let taken = || cache.stats().audit_records_scanned;
@@ -1208,12 +1282,12 @@ mod tests {
         )
         .unwrap();
         let one = ReadCache::new();
-        let chunk = one.audit_records(dir.path(), 1).remove(0);
+        let chunk = one.audit_records(dir.path(), 1).unwrap().remove(0);
         let held = Arc::downgrade(&chunk);
         drop(chunk);
         let two = ReadCache::new();
         assert_eq!(two.stats().audit_files, 0, "another cache holds nothing of the first's");
-        two.audit_records(dir.path(), 1);
+        two.audit_records(dir.path(), 1).unwrap();
         assert_eq!((one.stats().audit_files, two.stats().audit_files), (1, 1));
         assert!(held.upgrade().is_some(), "kept while its cache lives");
         drop(one);
@@ -1232,13 +1306,13 @@ mod tests {
             .map(|i| format!("{}\n", json!({ "payload": { "n": i, "pad": pad }, "source": "agent", "ts": second(i) })))
             .collect();
         std::fs::write(&file, &old).unwrap();
-        assert!(cache.window_start(&file, &second(260)) > 0, "marked");
+        assert!(cache.window_start(&file, &second(260)).unwrap() > 0, "marked");
         let new: String = (0..900).map(|i| timed(i, &second(i))).collect();
         assert!(new.len() > old.len());
         let draft = dir.path().join("draft");
         std::fs::write(&draft, &new).unwrap();
         std::fs::rename(&draft, &file).unwrap();
-        let kept = cache.load_window(dir.path(), 2, &second(260), audit::parse);
+        let kept = cache.load_window(dir.path(), 2, &second(260), audit::parse).unwrap();
         assert_eq!(kept.len(), 640, "every line of the window");
         assert_eq!(kept[0]["payload"]["n"], 260);
         assert_eq!(lock(&cache.marks).get(&file).unwrap().lines, 900);
@@ -1331,14 +1405,14 @@ mod tests {
             let record =
                 json!({ "payload": { "id": format!("p-{i}") }, "source": "pulse", "ts": second(i) }).to_string();
             writeln!(handle, "{record}").unwrap();
-            let chunks = cache.audit_records(dir.path(), 1);
+            let chunks = cache.audit_records(dir.path(), 1).unwrap();
             if i == 10 {
                 held = chunks;
             }
         }
         assert_eq!(held.iter().map(|chunk| chunk.len()).sum::<usize>(), 11, "what a reader held is as it was");
         drop(held);
-        let chunks = cache.audit_records(dir.path(), 1);
+        let chunks = cache.audit_records(dir.path(), 1).unwrap();
         assert!(chunks.len() <= 4, "{} chunks", chunks.len());
         let ids: Vec<String> =
             chunks.iter().flat_map(|chunk| chunk.iter()).map(|r| r["payload"]["id"].as_str().unwrap().into()).collect();

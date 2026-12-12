@@ -86,10 +86,14 @@ impl Paths {
     pub fn activations_index(&self) -> PathBuf {
         self.stores().join("activations.jsonl")
     }
+    /// The stories kept by the Principal, including ones whose index write was interrupted.
+    pub fn activation_logs(&self) -> PathBuf {
+        self.home.join("principal").join("activations")
+    }
     /// The step-by-step story of one activation of the Principal.
     pub fn activation_log(&self, id: &str) -> PathBuf {
         let name: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        self.home.join("principal").join("activations").join(format!("{name}.jsonl"))
+        self.activation_logs().join(format!("{name}.jsonl"))
     }
     /// What the Principal is doing now (`PrincipalStatus` with the process's pid), for the
     /// board, which runs in a process of its own (decision D86).

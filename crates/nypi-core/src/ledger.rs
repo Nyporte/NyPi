@@ -347,6 +347,11 @@ impl TaskRecord {
         }
     }
 
+    /// The worker has yet to settle this round. Blocked and waiting rounds already reported.
+    pub(crate) fn awaits_settlement(&self) -> bool {
+        matches!(self.state, TaskState::Planned | TaskState::Running | TaskState::Stalled)
+    }
+
     /// Not finished, and its process is gone: the task was cut off.
     pub fn is_interrupted(&self) -> bool {
         self.standing(process_alive) == Standing::Interrupted
@@ -612,7 +617,7 @@ impl Ledger {
     /// the last look is read. Unreadable lines (a crash mid-write) are skipped. `look` must not
     /// come back to the ledger.
     pub fn read<R>(&self, look: impl FnOnce(&BTreeMap<TaskId, TaskRecord>) -> R) -> R {
-        self.tasks.read(|tasks| look(&tasks.0))
+        self.tasks.last_good(|tasks| look(&tasks.0))
     }
 
     /// Every task, by id, as a copy to keep.
@@ -624,6 +629,11 @@ impl Ledger {
     /// the read model and the board read many times a minute. Only what was appended since the
     /// last read is folded, and a log replaced or cut short is folded again from its start.
     pub fn snapshot(&self) -> Arc<BTreeMap<TaskId, TaskRecord>> {
+        self.tasks.last_good(|tasks| tasks.0.clone())
+    }
+
+    /// Recovery must prove whether a task exists before deciding to start work again.
+    pub fn try_snapshot(&self) -> std::io::Result<Arc<BTreeMap<TaskId, TaskRecord>>> {
         self.tasks.read(|tasks| tasks.0.clone())
     }
 

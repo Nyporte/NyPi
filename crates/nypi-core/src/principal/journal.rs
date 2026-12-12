@@ -3,7 +3,7 @@
 //! (`stores/activations.jsonl`), and the status file the board reads (`principal/status.json`),
 //! all through the secret scrubber.
 
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,7 +70,7 @@ impl DecisionJournal {
 
     /// Every decision, oldest first, as a snapshot shared with other readers.
     pub fn snapshot(&self) -> Arc<Vec<Decision>> {
-        self.fold.read(crate::jsonl::Records::snapshot)
+        self.fold.last_good(crate::jsonl::Records::snapshot)
     }
 
     pub fn load(&self) -> Vec<Decision> {
@@ -78,12 +78,12 @@ impl DecisionJournal {
     }
 
     pub fn last_seq(&self) -> u64 {
-        self.fold.read(|decisions| decisions.as_slice().last().map_or(0, |decision| decision.seq))
+        self.fold.last_good(|decisions| decisions.as_slice().last().map_or(0, |decision| decision.seq))
     }
 
     /// The newest `n`, oldest first.
     pub fn recent(&self, n: usize) -> Vec<Decision> {
-        self.fold.read(|decisions| {
+        self.fold.last_good(|decisions| {
             let all = decisions.as_slice();
             all[all.len().saturating_sub(n)..].to_vec()
         })
@@ -91,7 +91,8 @@ impl DecisionJournal {
 
     /// Those after `seq`.
     pub fn after(&self, seq: u64) -> Vec<Decision> {
-        self.fold.read(|decisions| decisions.as_slice().iter().filter(|decision| decision.seq > seq).cloned().collect())
+        self.fold
+            .last_good(|decisions| decisions.as_slice().iter().filter(|decision| decision.seq > seq).cloned().collect())
     }
 
     /// Append `decision` under the next number; returns it. The number is taken and the line
@@ -125,9 +126,20 @@ pub enum ActivationEvent {
         /// own id. None in logs written before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
+        /// Pulse that caused the accepted request, preserved when a hub resumes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<PulseId>,
     },
     Started {
         at: String,
+        /// This runner records dispatch before any tool can act. Older starts cannot prove this.
+        #[serde(default)]
+        guarded: bool,
+    },
+    Dispatching {
+        at: String,
+        tool: String,
+        call_id: String,
     },
     AssistantTurn {
         at: String,
@@ -163,6 +175,11 @@ pub enum ActivationEvent {
         /// A story kept before then has none on the line; `read_older` fills it in as that line is read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<String>,
+    },
+    /// This child belongs to its parent even if the hub stops before either index is updated.
+    JoinedTo {
+        at: String,
+        parent: String,
     },
     /// A further signal of the user's joined this activation.
     Joined {
@@ -250,13 +267,9 @@ impl ActivationEvent {
 
 /// The story of activation `id`, as its log holds it. A line torn by a crash, even inside a
 /// character, costs only itself.
-pub fn read_activation(paths: &Paths, id: &str) -> Vec<ActivationEvent> {
-    crate::jsonl::read(&paths.activation_log(id))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<ActivationEvent>(line).ok())
-        .map(ActivationEvent::read_older)
-        .collect()
+pub fn read_activation(paths: &Paths, id: &str) -> io::Result<Vec<ActivationEvent>> {
+    let records = crate::jsonl::records::<ActivationEvent>(&paths.activation_log(id))?;
+    Ok(records.iter().cloned().map(ActivationEvent::read_older).collect())
 }
 
 /// One line of `stores/activations.jsonl`: an activation's life in brief.
@@ -279,7 +292,7 @@ pub struct ActivationLine {
 /// Every line of the index, oldest first, as a snapshot shared with other readers: only what
 /// was appended since this process last read it is parsed (jsonl.rs).
 pub fn activation_index(paths: &Paths) -> Arc<Vec<ActivationLine>> {
-    crate::jsonl::records(&paths.activations_index())
+    crate::jsonl::Folded::shared(&paths.activations_index()).last_good(crate::jsonl::Records::snapshot)
 }
 
 /// Every line of the index, oldest first, as a copy to keep.
@@ -333,17 +346,17 @@ impl Logs {
         Some(value)
     }
 
-    pub(super) fn event(&self, id: &str, event: &ActivationEvent) {
-        let Some(clean) = self.clean(event) else { return };
+    pub(super) fn event(&self, id: &str, event: &ActivationEvent) -> io::Result<()> {
+        let clean = self.clean(event).ok_or_else(|| io::Error::other("cannot serialize activation event"))?;
         let log = self.paths.activation_log(id);
-        if crate::jsonl::append(&log, &clean).is_ok() {
-            crate::board_link::committed(&log, crate::board_link::CommittedLog::Activation, vec![id.to_string()]);
-        }
+        crate::jsonl::append(&log, &clean)?;
+        crate::board_link::committed(&log, crate::board_link::CommittedLog::Activation, vec![id.to_string()]);
+        Ok(())
     }
 
     /// An activation moved on (decision D156): the event in its story and the line in the index,
     /// written together here and nowhere else, so neither is ever without the other.
-    pub(super) fn moved(&self, activation: &Activation, transition: Transition) {
+    pub(super) fn moved(&self, activation: &Activation, transition: Transition) -> io::Result<bool> {
         let at = now();
         let (event, state, summary) = match transition {
             Transition::Created { summary } => (
@@ -353,11 +366,14 @@ impl Logs {
                     topic: activation.topic.clone(),
                     trigger: Box::new(activation.trigger.clone()),
                     trace_id: Some(activation.trace_id.clone()),
+                    cause: activation.cause.clone(),
                 },
                 "created",
                 summary,
             ),
-            Transition::Started => (ActivationEvent::Started { at: at.clone() }, "started", String::new()),
+            Transition::Started => {
+                (ActivationEvent::Started { at: at.clone(), guarded: true }, "started", String::new())
+            }
             Transition::Resumed { delta } => {
                 (ActivationEvent::Resumed { at: at.clone(), delta_summary: delta }, "resumed", String::new())
             }
@@ -389,11 +405,44 @@ impl Logs {
             }
             Transition::Unspent { why } => (ActivationEvent::finished_unspent(why.clone()), "finished", why),
             Transition::JoinedInto { into } => {
-                (ActivationEvent::finished_unspent(format!("reviewed with activation {into}")), "joined", into)
+                (ActivationEvent::finished_unspent(format!("joined activation {into}")), "joined", into)
             }
         };
-        self.event(&activation.id, &event);
-        self.line(ActivationLine {
+        // Reserve the index entry before accepting the payload. A crash between these writes
+        // leaves an unaccepted reservation. Terminal evidence goes to the story first.
+        if matches!(event, ActivationEvent::Created { .. }) {
+            let path = self.paths.activation_log(&activation.id);
+            let clean = self.clean(&event).ok_or_else(|| io::Error::other("cannot serialize accepted trigger"))?;
+            // Serialize retries by activation id. Only the caller that stored the trigger wakes the runner.
+            let fresh = crate::jsonl::Folded::<crate::jsonl::Records<ActivationEvent>>::shared(&path).append_with(
+                |story| {
+                    if !story.as_slice().is_empty() {
+                        return (Vec::new(), Ok(false));
+                    }
+                    match self.index(activation, at, state, summary) {
+                        Ok(()) => (vec![clean], Ok(true)),
+                        Err(error) => (Vec::new(), Err(error)),
+                    }
+                },
+            )??;
+            if fresh {
+                crate::board_link::committed(
+                    &path,
+                    crate::board_link::CommittedLog::Activation,
+                    vec![activation.id.clone()],
+                );
+            }
+            Ok(fresh)
+        } else {
+            self.event(&activation.id, &event)?;
+            self.index(activation, at, state, summary)?;
+            Ok(true)
+        }
+    }
+
+    /// Also completes an index write interrupted after its authoritative story event.
+    pub(super) fn index(&self, activation: &Activation, at: String, state: &str, summary: String) -> io::Result<()> {
+        let line = ActivationLine {
             id: activation.id.clone(),
             at,
             state: state.into(),
@@ -402,41 +451,12 @@ impl Logs {
             topic: activation.topic.clone(),
             summary,
             trace_id: Some(activation.trace_id.clone()),
-        });
-    }
-
-    /// A signal of the user's that joined the activation `into` while it ran: never an
-    /// activation of its own, its story says it was made and where it went, and the index that
-    /// it joined.
-    pub(super) fn joined_running(&self, id: &str, topic: &str, trigger: Trigger, trace_id: &str, into: &str) {
-        let at = now();
-        let created = ActivationEvent::Created {
-            at: at.clone(),
-            priority: Priority::P0,
-            topic: topic.into(),
-            trigger: Box::new(trigger),
-            trace_id: Some(trace_id.into()),
         };
-        self.event(id, &created);
-        self.event(id, &ActivationEvent::finished_unspent(format!("joined activation {into}")));
-        self.line(ActivationLine {
-            id: id.into(),
-            at,
-            state: "joined".into(),
-            priority: Some(Priority::P0),
-            kind: "userSignal".into(),
-            topic: topic.into(),
-            summary: into.into(),
-            trace_id: Some(trace_id.into()),
-        });
-    }
-
-    fn line(&self, line: ActivationLine) {
-        let Some(clean) = self.clean(&line) else { return };
+        let clean = self.clean(&line).ok_or_else(|| io::Error::other("cannot serialize activation index"))?;
         let index = self.paths.activations_index();
-        if crate::jsonl::append(&index, &clean).is_ok() {
-            crate::board_link::committed(&index, crate::board_link::CommittedLog::Activations, vec![line.id]);
-        }
+        crate::jsonl::append(&index, &clean)?;
+        crate::board_link::committed(&index, crate::board_link::CommittedLog::Activations, vec![line.id]);
+        Ok(())
     }
 
     /// Write what the Principal is doing, whole, so a reader never sees half of it.
@@ -487,9 +507,9 @@ mod tests {
             Transition::Finished { summary: "done".into() },
         ];
         for step in steps {
-            logs.moved(&activation, step);
+            logs.moved(&activation, step).unwrap();
         }
-        logs.moved(&activation, Transition::JoinedInto { into: "a-11".into() });
+        logs.moved(&activation, Transition::JoinedInto { into: "a-11".into() }).unwrap();
         let lines = activation_lines(&paths);
         let states: Vec<&str> = lines.iter().map(|line| line.state.as_str()).collect();
         assert_eq!(states, ["created", "started", "suspended", "resumed", "finished", "joined"]);
@@ -498,11 +518,9 @@ mod tests {
         );
         assert_eq!((lines[2].summary.as_str(), lines[5].summary.as_str()), ("a-10", "a-11"));
         let story: Vec<ActivationEvent> =
-            crate::jsonl::records::<ActivationEvent>(&paths.activation_log("a-9")).to_vec();
+            crate::jsonl::records::<ActivationEvent>(&paths.activation_log("a-9")).unwrap().to_vec();
         assert_eq!(story.len(), lines.len(), "one event for each line");
-        assert!(
-            matches!(&story[5], ActivationEvent::Finished { summary, .. } if summary == "reviewed with activation a-11")
-        );
+        assert!(matches!(&story[5], ActivationEvent::Finished { summary, .. } if summary == "joined activation a-11"));
     }
 
     /// A secret JSON text would escape (a newline, a quote, a backslash, a tab) is taken out of
@@ -516,8 +534,11 @@ mod tests {
         SecretStore::open(home.path()).unwrap().set(&Handle::parse("cred://tls/key").unwrap(), pem).unwrap();
         let logs = Logs { paths: paths.clone(), scrubber: crate::shared::live_scrubber(home.path()) };
         let said = format!("the key is {pem}");
-        logs.event("a-1", &ActivationEvent::finished_unspent(said.clone()));
-        logs.line(ActivationLine { id: "a-1".into(), topic: said.clone(), ..Default::default() });
+        logs.event("a-1", &ActivationEvent::finished_unspent(said.clone())).unwrap();
+        let trigger = Trigger::Idle { why: "manual".into(), digest: String::new() };
+        let mut activation = Activation::of(Wake { id: "a-1".into(), trigger, cause: None });
+        activation.topic = said.clone();
+        logs.index(&activation, now(), "finished", said.clone()).unwrap();
         let view = ActivationView {
             id: "a-1".into(),
             priority: Priority::P1,
@@ -622,6 +643,7 @@ mod tests {
         ];
         crate::jsonl::append_all(&paths.activation_log("a-1"), &lines).unwrap();
         let began: Vec<Option<String>> = read_activation(&paths, "a-1")
+            .unwrap()
             .into_iter()
             .map(|event| match event {
                 ActivationEvent::ToolResult { task, .. } => task,

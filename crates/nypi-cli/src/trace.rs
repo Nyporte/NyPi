@@ -24,7 +24,7 @@ pub fn run(paths: &Paths, id: Option<&str>, days: usize) -> anyhow::Result<i32> 
         });
     }
     let Some(id) = id else {
-        let pulses = pulses::recent(&reads, &audit, days, 30);
+        let pulses = pulses::recent(&reads, &audit, days, 30)?;
         if pulses.is_empty() {
             nypi_hub::outln!("No pulses in the audit log of the last {days} days ({}).", audit.display());
         }
@@ -33,7 +33,7 @@ pub fn run(paths: &Paths, id: Option<&str>, days: usize) -> anyhow::Result<i32> 
         }
         return Ok(0);
     };
-    let Some(found) = pulses::find(&reads, &audit, id, days) else {
+    let Some(found) = pulses::find(&reads, &audit, id, days)? else {
         nypi_hub::errln!("No pulse {id} in the audit log of the last {days} days. Try a larger --days.");
         return Ok(1);
     };

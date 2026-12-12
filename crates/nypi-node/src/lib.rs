@@ -294,9 +294,9 @@ impl Node {
     }
 
     /// Keep the journal in `file`, so taken ids and unacknowledged results outlive the process.
-    pub fn with_journal(self, file: std::path::PathBuf) -> Self {
-        *self.journal.lock().unwrap() = journal::Journal::open(file);
-        self
+    pub fn with_journal(self, file: std::path::PathBuf) -> std::io::Result<Self> {
+        *self.journal.lock().unwrap() = journal::Journal::open(file)?;
+        Ok(self)
     }
 
     /// Hand the hub's news of itself to `news` (decision D94).
@@ -371,8 +371,8 @@ impl Node {
     }
 
     /// The hub has the result of call `id`.
-    pub fn ack(&self, id: &str) {
-        self.journal.lock().unwrap().ack(id);
+    pub fn ack(&self, id: &str) -> std::io::Result<()> {
+        self.journal.lock().unwrap().ack(id)
     }
 
     /// The results the hub has not acknowledged, for a new link to hand over.
@@ -422,11 +422,25 @@ impl Node {
         // drop every link it was handed over on (decision D133).
         let last = |event: FromNode| {
             let event = frame::fitted(event);
-            self.journal.lock().unwrap().ended(&event);
+            let event = match self.journal.lock().unwrap().ended(&event) {
+                Ok(()) => event,
+                Err(error) => FromNode::Refused {
+                    id: call.id.clone(),
+                    reason: format!("could not journal the outcome of the accepted call: {error}"),
+                },
+            };
             let _ = events.send(event);
         };
         let refuse = |reason: String| last(FromNode::Refused { id: call.id.clone(), reason });
         let taken = self.journal.lock().unwrap().take(&call.id);
+        let taken = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                let reason = format!("could not journal call acceptance: {error}");
+                let _ = events.send(FromNode::Refused { id: call.id.clone(), reason });
+                return;
+            }
+        };
         if !taken {
             // Asked again about a call that ended (the hub lost the link before the answer):
             // the answer, not a second run.
@@ -558,6 +572,33 @@ mod tests {
         std::iter::from_fn(|| heard.try_recv().ok()).collect()
     }
 
+    /// Failure to write Taken neither enters the tool nor reserves the id in memory. The
+    /// retry after repair executes once, and the durable result survives reopening the node.
+    #[tokio::test]
+    async fn a_failed_acceptance_never_enters_the_tool() {
+        let dir = std::env::temp_dir().join(format!("nypi-node-accept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("journal.jsonl");
+        let mut node = Node::this_computer().with_journal(file.clone()).unwrap();
+        node.register(Arc::new(Echo));
+        std::fs::create_dir(&file).unwrap();
+        let ask = || call("same", "echo", json!("hello"));
+        let failed = all(&node, ask()).await;
+        assert!(
+            matches!(&failed[..], [FromNode::Refused { reason, .. }] if reason.contains("journal call acceptance"))
+        );
+        assert!(node.unacknowledged().is_empty());
+        std::fs::remove_dir(&file).unwrap();
+        let heard = all(&node, ask()).await;
+        assert!(matches!(
+            heard.as_slice(),
+            [FromNode::Started { .. }, FromNode::Output { .. }, FromNode::Finished { .. }]
+        ));
+        let reopened = Node::this_computer().with_journal(file).unwrap();
+        assert_eq!(all(&reopened, ask()).await, heard[2..]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_node_declares_its_tools_and_carries_out_a_call_once() {
         let mut node = Node::this_computer();
@@ -581,7 +622,7 @@ mod tests {
         // and refused after, whatever it asks for; so is a tool the device does not have.
         let again = all(&node, call("c-1", "echo", json!({ "text": "twice" }))).await;
         assert_eq!(again, [FromNode::Finished { id: "c-1".into(), result: CallResult::text("hi (in /site)") }]);
-        node.ack("c-1");
+        node.ack("c-1").unwrap();
         let again = all(&node, call("c-1", "echo", json!({ "text": "twice" }))).await;
         assert!(matches!(&again[..], [FromNode::Refused { reason, .. }] if reason.contains("at most once")));
         let unknown = all(&node, call("c-2", "tap", json!({}))).await;
@@ -652,7 +693,7 @@ mod tests {
             [FromNode::Finished { id: "c-1".into(), result: CallResult::error("cancelled") }]
         );
         // Acknowledged, then asked again: refused, and still nothing left to hand over.
-        node.ack("c-1");
+        node.ack("c-1").unwrap();
         let again = all(&node, call("c-1", "echo", json!({}))).await;
         assert!(matches!(&again[..], [FromNode::Refused { .. }]));
         assert!(node.unacknowledged().is_empty());
@@ -682,7 +723,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nypi-node-huge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("journal.jsonl");
-        let mut node = Node::this_computer().with_journal(file.clone());
+        let mut node = Node::this_computer().with_journal(file.clone()).unwrap();
         node.register(Arc::new(Huge));
         let heard = all(&node, call("c-1", "huge", json!({}))).await;
         let [FromNode::Started { .. }, FromNode::Finished { result, .. }] = &heard[..] else {

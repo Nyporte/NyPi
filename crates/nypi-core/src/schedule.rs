@@ -424,10 +424,15 @@ impl ScheduleStore {
     /// Look at every schedule ever added, finished ones included, oldest first, without copying
     /// them. Only what was appended to the log since the last look is read.
     fn read<R>(&self, look: impl FnOnce(&[Schedule]) -> R) -> R {
-        self.schedules.read(|all| look(&all.list))
+        self.schedules.last_good(|all| look(&all.list))
     }
 
     /// Every schedule ever added, finished ones included, oldest first.
+    pub fn try_load_all(&self) -> std::io::Result<Vec<Schedule>> {
+        self.schedules.read(|all| all.list.clone())
+    }
+
+    /// All schedules for background operations that can use the last complete fold.
     pub fn load_all(&self) -> Vec<Schedule> {
         self.read(<[Schedule]>::to_vec)
     }
@@ -438,12 +443,12 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Option<Schedule> {
-        self.schedules.read(|all| all.get(id).cloned())
+        self.schedules.last_good(|all| all.get(id).cloned())
     }
 
     /// The schedules from this round's successful add calls which can bring its worker back.
     pub(crate) fn continuations(&self, ids: &[String]) -> Vec<String> {
-        self.schedules.read(|all| {
+        self.schedules.last_good(|all| {
             ids.iter().filter(|id| all.get(id).and_then(Schedule::continuation).is_some()).cloned().collect()
         })
     }

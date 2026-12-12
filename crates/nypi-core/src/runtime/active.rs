@@ -21,16 +21,16 @@ impl<'a> ActiveRun<'a> {
     }
 
     /// The task the run is of, as the ledger has it from now on, and as the run's records name
-    /// it (decision D135). None when the ledger could not be written: they then name none.
-    pub(super) fn of_task(&mut self, task: Option<TaskId>) {
+    /// it (decision D135). Only an accepted task reaches this point.
+    pub(super) fn of_task(&mut self, task: TaskId) {
         let request = self.runtime.run.lock().unwrap().request.clone();
         let work = |task: &TaskId| crate::inspector::Work {
             task: task.clone(),
             round: request.round,
             trace_id: request.trace_id.clone(),
         };
-        self.runtime.inspector.set_work(task.as_ref().map(work));
-        self.task = task;
+        self.runtime.inspector.set_work(Some(work(&task)));
+        self.task = Some(task);
     }
 
     /// The run came to its end: its task is recorded as it came out.

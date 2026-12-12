@@ -51,7 +51,9 @@ pub struct Act {
 pub fn event_at(event: &ActivationEvent) -> &str {
     match event {
         ActivationEvent::Created { at, .. }
-        | ActivationEvent::Started { at }
+        | ActivationEvent::JoinedTo { at, .. }
+        | ActivationEvent::Dispatching { at, .. }
+        | ActivationEvent::Started { at, .. }
         | ActivationEvent::AssistantTurn { at, .. }
         | ActivationEvent::ToolResult { at, .. }
         | ActivationEvent::Joined { at, .. }
@@ -90,7 +92,7 @@ impl Act {
                 act.last = act.last.max(at);
             }
             match event {
-                ActivationEvent::Created { at, priority, topic, trigger, trace_id } => {
+                ActivationEvent::Created { at, priority, topic, trigger, trace_id, .. } => {
                     act.created = ms_of(at).unwrap_or(first);
                     act.priority = priority.label().to_string();
                     // A fired schedule is named by what it asks: activations logged before named it
@@ -240,10 +242,15 @@ impl Act {
 /// The story of activation `id`, read from its log once for each state of the file; None when none
 /// is logged.
 pub fn act(reads: &ReadCache, paths: &Paths, id: &str) -> Option<Arc<Act>> {
-    reads.file(&paths.activation_log(id), "", |path| {
+    try_act(reads, paths, id).ok().flatten()
+}
+
+/// A requested story must distinguish absence from an unavailable log.
+pub fn try_act(reads: &ReadCache, paths: &Paths, id: &str) -> std::io::Result<Option<Arc<Act>>> {
+    reads.try_file(&paths.activation_log(id), "", |path| {
         // Its values weigh a few times the text they were read from.
         let weight = FileStamp::of(path).map_or(0, |stamp| stamp.length()) * 3;
-        Act::of(id, principal::read_activation(paths, id)).map(|act| (act, weight))
+        Ok(Act::of(id, principal::read_activation(paths, id)?).map(|act| (act, weight)))
     })
 }
 

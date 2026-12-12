@@ -25,22 +25,22 @@ fn pulse_id(record: &Value) -> Option<&str> {
 }
 
 /// The most recent pulse records of the last `days` files, newest first.
-pub fn recent(reads: &ReadCache, audit_dir: &Path, days: usize, limit: usize) -> Vec<Value> {
-    let mut pulses: Vec<Value> =
-        reads.load_window(audit_dir, days, "", |line| audit::raw_is_pulse(line).then(|| audit::parse(line)).flatten());
+pub fn recent(reads: &ReadCache, audit_dir: &Path, days: usize, limit: usize) -> std::io::Result<Vec<Value>> {
+    let mut pulses: Vec<Value> = reads
+        .load_window(audit_dir, days, "", |line| audit::raw_is_pulse(line).then(|| audit::parse(line)).flatten())?;
     pulses.retain(|record| pulse_id(record).is_some());
     pulses.reverse();
     pulses.truncate(limit);
-    pulses
+    Ok(pulses)
 }
 
 /// None when no pulse with this ID is in the searched files.
-pub fn find(reads: &ReadCache, audit_dir: &Path, id: &str, days: usize) -> Option<PulseChain> {
+pub fn find(reads: &ReadCache, audit_dir: &Path, id: &str, days: usize) -> std::io::Result<Option<PulseChain>> {
     let records = reads.load_window(audit_dir, days, "", |line| {
         (audit::raw_is_pulse(line) || audit::raw_cause(line) == Some(id)).then(|| audit::parse(line)).flatten()
-    });
+    })?;
     let pulses: HashMap<&str, &Value> = records.iter().filter_map(|r| Some((pulse_id(r)?, r))).collect();
-    let target = *pulses.get(id)?;
+    let Some(&target) = pulses.get(id) else { return Ok(None) };
 
     let mut chain = vec![target.clone()];
     let mut current = target;
@@ -55,7 +55,7 @@ pub fn find(reads: &ReadCache, audit_dir: &Path, id: &str, days: usize) -> Optio
     let children =
         records.iter().filter(|r| pulse_id(r).is_some() && r["payload"]["causation"] == id).cloned().collect();
     let effects = records.iter().filter(|r| pulse_id(r).is_none() && r["cause"] == id).cloned().collect();
-    Some(PulseChain { chain, children, effects })
+    Ok(Some(PulseChain { chain, children, effects }))
 }
 
 #[cfg(test)]
@@ -91,17 +91,17 @@ mod tests {
         write("2026-10-31.jsonl", &day1);
         write("2026-11-01.jsonl", &day2);
 
-        let trace = find(&reads, dir.path(), "a-3", 7).unwrap();
+        let trace = find(&reads, dir.path(), "a-3", 7).unwrap().unwrap();
         let ids: Vec<&str> = trace.chain.iter().filter_map(pulse_id).collect();
         assert_eq!(ids, ["a-1", "a-2", "a-3"]);
 
-        let root = find(&reads, dir.path(), "a-1", 7).unwrap();
+        let root = find(&reads, dir.path(), "a-1", 7).unwrap().unwrap();
         assert_eq!(root.children.iter().filter_map(pulse_id).collect::<Vec<_>>(), ["a-2", "a-4"]);
         assert_eq!(root.effects.len(), 2);
 
-        assert!(find(&reads, dir.path(), "a-1", 1).is_none(), "only the newest day is searched");
+        assert!(find(&reads, dir.path(), "a-1", 1).unwrap().is_none(), "only the newest day is searched");
         let newest: Vec<String> =
-            recent(&reads, dir.path(), 7, 2).iter().filter_map(|r| pulse_id(r).map(str::to_string)).collect();
+            recent(&reads, dir.path(), 7, 2).unwrap().iter().filter_map(|r| pulse_id(r).map(str::to_string)).collect();
         assert_eq!(newest, ["a-4", "a-3"]);
     }
 }

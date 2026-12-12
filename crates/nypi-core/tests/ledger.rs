@@ -47,7 +47,7 @@ async fn a_run_is_a_task_with_its_tool_calls_recorded() {
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(kinds, ["created", "state", "titled", "toolStarted", "toolFinished", "state"]);
+    assert_eq!(kinds, ["created", "titled", "state", "toolStarted", "toolFinished", "state"]);
     assert_eq!(task.title(), "Run echo");
     assert!(runtime.interrupted_tasks().is_empty());
 }
@@ -344,4 +344,26 @@ async fn the_reviewers_task_context_is_the_runs_own_and_cleared_after() {
     runtime.prompt("count the files", &tx).await.unwrap();
     assert_eq!(runtime.inspector().task_context(), "", "kept after the run");
     assert_eq!(*during.lock().unwrap(), ["deploy the site", "count the files"]);
+}
+
+/// A failure in the acceptance write must precede even the first provider request. The same
+/// runtime can take a real run after the disk is repaired.
+#[tokio::test]
+async fn a_failed_ledger_acceptance_runs_no_model_or_tool() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = FauxProvider::new(vec![
+        FauxResponse::tool_call("one", "write", json!({"path": "receipt", "content": "executed"})),
+        FauxResponse::text("Done: written."),
+    ]);
+    let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::Ephemeral);
+    let log = runtime.paths.ledger();
+    std::fs::create_dir_all(&log).unwrap();
+    let (tx, _) = mpsc::unbounded_channel();
+    let failure = runtime.prompt("write the receipt", &tx).await.expect_err("ledger refused");
+    assert!(failure.downcast_ref::<std::io::Error>().is_some());
+    assert!(faux.requests().is_empty());
+    assert!(!work.path().join("receipt").exists());
+    std::fs::remove_dir(log).unwrap();
+    assert!(runtime.prompt("write the receipt", &tx).await.unwrap().task.is_some());
+    assert_eq!(std::fs::read_to_string(work.path().join("receipt")).unwrap(), "executed");
 }

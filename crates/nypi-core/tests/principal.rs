@@ -135,13 +135,15 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("I'll look into it.\n[[PRINCIPAL]]")));
     let (chat, mut events) = chat::start(runtime(home.path(), work.path()), options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
-    let event = principal.wake(Trigger::SchedulePrompt {
-        occurrence: None,
-        schedule: "s-1".into(),
-        text: "Review the goals.".into(),
-        goal: None,
-        focus: None,
-    });
+    let event = principal
+        .wake(Trigger::SchedulePrompt {
+            occurrence: None,
+            schedule: "s-1".into(),
+            text: "Review the goals.".into(),
+            goal: None,
+            focus: None,
+        })
+        .unwrap();
     until("the event's second step", || principal_model.requests().len() == 2).await;
     let active = principal.status().active.unwrap();
     assert_eq!((active.id.as_str(), active.priority, active.steps), (event.as_str(), Priority::P1, 2));
@@ -163,7 +165,7 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
     assert!(decisions[1].summary.contains("Reviewed the goals"));
 
     // Suspended with its steps, and resumed told what the owner's activation decided.
-    let story = read_activation(&paths, &event);
+    let story = read_activation(&paths, &event).unwrap();
     let suspended = story.iter().find_map(|event| match event {
         ActivationEvent::Suspended { by_activation, step_count, .. } => Some((by_activation.clone(), *step_count)),
         _ => None,
@@ -214,17 +216,19 @@ async fn waiting_activations_run_by_priority() {
         chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model));
     let principal = chat.principal().clone();
     let signal = |topic: &str| Trigger::user_signal(topic, "normal", format!("User: {topic}"), String::new(), None);
-    let first = principal.wake(signal("first"));
+    let first = principal.wake(signal("first")).unwrap();
     until("the first activation", || principal.status().active.is_some()).await;
     // A review, then an event, while the user's runs: neither preempts it.
-    let idle = principal.wake(Trigger::Idle { why: "quiet".into(), digest: "Nothing open.".into() });
-    let fired = principal.wake(Trigger::SchedulePrompt {
-        occurrence: None,
-        schedule: "s-2".into(),
-        text: "Check the backup.".into(),
-        goal: None,
-        focus: None,
-    });
+    let idle = principal.wake(Trigger::Idle { why: "quiet".into(), digest: "Nothing open.".into() }).unwrap();
+    let fired = principal
+        .wake(Trigger::SchedulePrompt {
+            occurrence: None,
+            schedule: "s-2".into(),
+            text: "Check the backup.".into(),
+            goal: None,
+            focus: None,
+        })
+        .unwrap();
     until("both waiting", || principal.status().queued.len() == 2).await;
     let queued: Vec<Priority> = principal.status().queued.iter().map(|view| view.priority).collect();
     assert_eq!(queued, [Priority::P1, Priority::P2]);
@@ -260,13 +264,16 @@ async fn a_schedule_the_principal_sets_for_a_goal_records_both() {
     ]);
     let (chat, _events) =
         chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![]), &principal_model));
-    let activation = chat.principal().wake(Trigger::user_signal(
-        "Remind me about the passport",
-        "normal",
-        "User: remind me about the passport".into(),
-        String::new(),
-        None,
-    ));
+    let activation = chat
+        .principal()
+        .wake(Trigger::user_signal(
+            "Remind me about the passport",
+            "normal",
+            "User: remind me about the passport".into(),
+            String::new(),
+            None,
+        ))
+        .unwrap();
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
     let schedule = nypi_core::schedule::ScheduleStore::new(paths.schedules()).active().pop().unwrap();
     assert_eq!(schedule.goal.as_deref(), Some(goal.as_str()));
@@ -325,14 +332,16 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     let runtime = runtime_as_set(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
-    let told = principal.wake(Trigger::user_signal(
-        "The owner's sister had a baby",
-        "normal",
-        "Owner: my sister had a baby!".into(),
-        String::new(),
-        None,
-    ));
-    let idle = principal.wake(Trigger::Idle { why: "manual".into(), digest: "Nothing is due.".into() });
+    let told = principal
+        .wake(Trigger::user_signal(
+            "The owner's sister had a baby",
+            "normal",
+            "Owner: my sister had a baby!".into(),
+            String::new(),
+            None,
+        ))
+        .unwrap();
+    let idle = principal.wake(Trigger::Idle { why: "manual".into(), digest: "Nothing is due.".into() }).unwrap();
     until("both decisions", || DecisionJournal::new(&paths).load().len() == 2).await;
 
     let requests = principal_model.requests();
@@ -352,8 +361,12 @@ async fn the_system_prompt_stays_the_same_and_an_activation_that_did_nothing_is_
     let decisions = DecisionJournal::new(&paths).load();
     let decided = decisions.iter().find(|d| d.activation_id == told).unwrap();
     assert_eq!(decided.disposition, "noted_only: the owner only shared the news");
-    assert!(read_activation(&paths, &told).iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })));
-    assert!(!read_activation(&paths, &idle).iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })));
+    assert!(
+        read_activation(&paths, &told).unwrap().iter().any(|event| matches!(event, ActivationEvent::Nudged { .. }))
+    );
+    assert!(
+        !read_activation(&paths, &idle).unwrap().iter().any(|event| matches!(event, ActivationEvent::Nudged { .. }))
+    );
 }
 
 /// Material that came in is disposed of too (decision D89): an inbound activation that ends
@@ -384,13 +397,18 @@ async fn inbound_material_left_unhandled_is_nudged() {
     let chat_model = FauxProvider::new(vec![]);
     let runtime = runtime_as_set(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&chat_model, &principal_model));
-    let material = chat.principal().wake(Trigger::Inbound {
-        source: "the inbound webhook".into(),
-        note: "00-inbox/2611-newsletter.md".into(),
-        text: "This week's newsletter.".into(),
-    });
+    let material = chat
+        .principal()
+        .wake(Trigger::Inbound {
+            source: "the inbound webhook".into(),
+            note: "00-inbox/2611-newsletter.md".into(),
+            text: "This week's newsletter.".into(),
+        })
+        .unwrap();
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
-    assert!(read_activation(&paths, &material).iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })));
+    assert!(
+        read_activation(&paths, &material).unwrap().iter().any(|event| matches!(event, ActivationEvent::Nudged { .. }))
+    );
     assert_eq!(DecisionJournal::new(&paths).load()[0].disposition, "noted_only: a newsletter, nothing to file");
 }
 
@@ -454,7 +472,7 @@ async fn a_review_that_fails_is_held_and_run_again() {
     });
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
-    chat.principal().wake(signal("Count the files", None));
+    chat.principal().wake(signal("Count the files", None)).unwrap();
     let (mut failed, mut reviewed, mut told) = (None, None, None);
     while reviewed.is_none() || told.is_none() {
         match next(&mut events).await {
@@ -492,7 +510,7 @@ async fn a_review_that_fails_twice_tells_the_user_what_the_task_reported() {
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
-    chat.principal().wake(signal("Count the files", None));
+    chat.principal().wake(signal("Count the files", None)).unwrap();
     let (mut reviewed, mut told) = (Vec::new(), None);
     while reviewed.is_empty() || told.is_none() {
         match next(&mut events).await {
@@ -528,7 +546,7 @@ async fn a_transient_failure_is_retried_within_the_activation() {
     ]);
     let runtime = runtime_as_set(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
-    chat.principal().wake(signal("Note the news", None));
+    chat.principal().wake(signal("Note the news", None)).unwrap();
     until("the decision", || !DecisionJournal::new(&paths).load().is_empty()).await;
     let decision = DecisionJournal::new(&paths).load().remove(0);
     assert_eq!(decision.summary, "Handled after a retry.");
@@ -569,7 +587,7 @@ async fn each_task_the_principal_starts_begins_with_a_clean_transcript() {
     }
     let session = chat.worker().session_id();
     for (topic, folder) in [("task-alpha-one", &alpha), ("task-alpha-two", &alpha), ("task-beta", &beta)] {
-        chat.principal().wake(signal(topic, Some(Focus::here(folder.path()))));
+        chat.principal().wake(signal(topic, Some(Focus::here(folder.path())))).unwrap();
         loop {
             if let ModuleEvent::Replied { stimulus: true, .. } = next(&mut events).await {
                 break;
@@ -632,7 +650,7 @@ async fn a_concluded_review_is_not_passed_on_raw_and_a_sent_back_round_stays_the
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
-    chat.principal().wake(signal("Check the backup", None));
+    chat.principal().wake(signal("Check the backup", None)).unwrap();
     let mut verdicts = Vec::new();
     while verdicts.len() < 2 {
         if let ModuleEvent::Reviewed { accepted, said, round, .. } = next(&mut events).await {
@@ -691,16 +709,18 @@ async fn a_steer_can_stop_the_command_a_worker_is_stuck_on() {
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
     let principal = chat.principal().clone();
-    principal.wake(signal("Fetch the dataset", None));
+    principal.wake(signal("Fetch the dataset", None)).unwrap();
     until("the command runs", || chat.pool().describe(None).contains("bash sleep 30 (running for")).await;
     let started = Instant::now();
-    principal.wake(Trigger::SchedulePrompt {
-        occurrence: None,
-        schedule: "s-1".into(),
-        text: "Look in on the fetch.".into(),
-        goal: None,
-        focus: None,
-    });
+    principal
+        .wake(Trigger::SchedulePrompt {
+            occurrence: None,
+            schedule: "s-1".into(),
+            text: "Look in on the fetch.".into(),
+            goal: None,
+            focus: None,
+        })
+        .unwrap();
     let reviewed = loop {
         if let ModuleEvent::Reviewed { accepted, .. } = next(&mut events).await {
             break accepted;
@@ -828,7 +848,7 @@ async fn a_direct_task_that_settles_done_reaches_the_user_without_a_review() {
     let chat_model = phrasing_chat();
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
-    chat.principal().wake(signal("What is the weather tomorrow?", None));
+    chat.principal().wake(signal("What is the weather tomorrow?", None)).unwrap();
     let (mut reviewed, mut told) = (None, None);
     while reviewed.is_none() || told.is_none() {
         match next(&mut events).await {
@@ -890,7 +910,7 @@ async fn a_direct_task_with_a_report_delivers_the_report() {
     }));
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
-    chat.principal().wake(signal("Which mirror is fastest?", None));
+    chat.principal().wake(signal("Which mirror is fastest?", None)).unwrap();
     let told = loop {
         if let ModuleEvent::Replied { text, stimulus: true, .. } = next(&mut events).await {
             break text;
@@ -914,7 +934,7 @@ async fn a_direct_task_that_fails_wakes_the_principal() {
     }));
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
-    chat.principal().wake(signal("What is the weather tomorrow?", None));
+    chat.principal().wake(signal("What is the weather tomorrow?", None)).unwrap();
     let (mut reviewed, mut told) = (None, None);
     while reviewed.is_none() || told.is_none() {
         match next(&mut events).await {
@@ -965,7 +985,7 @@ async fn workspaces_and_the_conversation_go_only_to_tasks_that_need_them() {
     std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
-    chat.principal().wake(signal("Please fix the importer the way I said", None));
+    chat.principal().wake(signal("Please fix the importer the way I said", None)).unwrap();
     until("every task asked its worker", || worker.requests().len() >= 5).await;
     let given = |marker: &str| {
         worker.requests().iter().map(last_said).find(|said| said.contains(marker)).unwrap_or_else(|| panic!("{marker}"))
@@ -1054,11 +1074,11 @@ async fn a_call_that_ends_the_activation_takes_one_model_call() {
         let principal_model = principal_once(first);
         let runtime = runtime_working(home.path(), work.path(), &worker);
         let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
-        let activation = chat.principal().wake(signal("Some news", None));
+        let activation = chat.principal().wake(signal("Some news", None)).unwrap();
         let decision = decided(&paths, &activation).await;
         assert_eq!(principal_model.requests().len(), 1, "{summary}: one model call");
         assert!(decision.summary.starts_with(summary), "{decision:?}");
-        let events = read_activation(&paths, &activation);
+        let events = read_activation(&paths, &activation).unwrap();
         assert!(!events.iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })), "{summary}");
     }
 }
@@ -1074,7 +1094,7 @@ async fn a_failed_sibling_keeps_the_activation_going() {
     let principal_model = principal_once(calls(vec![escape, conclude]));
     let runtime = runtime(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
-    let activation = chat.principal().wake(signal("File this", None));
+    let activation = chat.principal().wake(signal("File this", None)).unwrap();
     let decision = decided(&paths, &activation).await;
     let requests = principal_model.requests();
     assert_eq!(requests.len(), 2, "the failure is shown to the model");
@@ -1123,22 +1143,19 @@ async fn an_urgent_user_signal_interrupts_a_running_user_activation_and_runs_fir
     });
     let runtime = runtime(home.path(), work.path());
     let (chat, _events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
-    let slow = chat.principal().wake(signal("Research everything", None));
+    let slow = chat.principal().wake(signal("Research everything", None)).unwrap();
     tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
 
-    let interrupt = chat.principal().wake(Trigger::user_signal(
-        "Stop that now",
-        "interrupt",
-        "User: Stop that now".into(),
-        String::new(),
-        None,
-    ));
+    let interrupt = chat
+        .principal()
+        .wake(Trigger::user_signal("Stop that now", "interrupt", "User: Stop that now".into(), String::new(), None))
+        .unwrap();
     let interrupt_decision = decided(&paths, &interrupt).await;
     assert!(interrupt_decision.summary.contains("stopped per user request"), "{interrupt_decision:?}");
     let slow_decision = decided(&paths, &slow).await;
     assert!(slow_decision.summary.contains("user stopped it"), "{slow_decision:?}");
     assert_eq!(*order.lock().unwrap(), ["interrupt", "resumed"], "interrupt ran before suspended P0 resumed");
-    let story = read_activation(&paths, &slow);
+    let story = read_activation(&paths, &slow).unwrap();
     assert!(
         story
             .iter()
@@ -1177,9 +1194,9 @@ async fn a_request_that_joins_names_the_trace_it_goes_on_in() {
     });
     let runtime = runtime(home.path(), work.path());
     let (chat, mut events) = chat::start(runtime, options(&FauxProvider::new(vec![]), &principal_model));
-    let first = chat.principal().wake(signal("What is the weather?", None).with_trace("turn-1"));
+    let first = chat.principal().wake(signal("What is the weather?", None).with_trace("turn-1")).unwrap();
     tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
-    let second = chat.principal().wake(signal("And the wind?", None).with_trace("turn-2"));
+    let second = chat.principal().wake(signal("And the wind?", None).with_trace("turn-2")).unwrap();
     let mut finished = Vec::new();
     while finished.len() < 2 {
         if let ModuleEvent::ActivationFinished { decision, .. } = next(&mut events).await {
@@ -1238,7 +1255,7 @@ async fn a_batch_review_that_fails_after_sending_one_back_reviews_the_rest_again
     });
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
-    chat.principal().wake(signal("Count both", None));
+    chat.principal().wake(signal("Count both", None)).unwrap();
     until("both tasks working", || chat.pool().running() == 2).await;
     // Let both first rounds finish, however late each began to wait.
     let release = tokio::spawn({
@@ -1288,10 +1305,10 @@ async fn a_settlement_dropped_from_a_full_queue_is_let_go_and_told() {
     let runtime = runtime_working(home.path(), work.path(), &worker);
     let (chat, mut events) = chat::start(runtime, options(&chat_model, &principal_model));
     // The Principal is busy with one request, and material that came in fills its queue.
-    chat.principal().wake(signal("First thing", None));
+    chat.principal().wake(signal("First thing", None)).unwrap();
     until("the Principal busy", || principal_model.requests().len() == 1).await;
     let inbound = Trigger::Inbound { source: "webhook".into(), note: "a note".into(), text: "news".into() };
-    chat.principal().wake(inbound);
+    chat.principal().wake(inbound).unwrap();
     until("the queue full", || chat.principal().status().queued.len() == 1).await;
     // A task settles now: its review has no room.
     let brief = nypi_core::task_pool::TaskBrief { instruction: "count the files".into(), ..Default::default() };
@@ -1311,4 +1328,227 @@ async fn a_settlement_dropped_from_a_full_queue_is_let_go_and_told() {
     assert!(told.unwrap().contains("too much queued"));
     assert!(chat.pool().views().is_empty(), "the task was let go");
     busy.notify_waiters();
+}
+
+/// Drop the Tokio runtime with a Principal turn and a worker still running. The only
+/// information shared with the next hub is the home on disk.
+#[test]
+fn hub_restart_reconciles_spawned_tasks_queued_requests_and_held_reviews() {
+    use nypi_core::ledger::Ledger;
+    use nypi_core::principal::Decision;
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_owned() };
+    let boot = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let inbound = || Trigger::Inbound { source: "fixture".into(), note: "incoming".into(), text: "Material".into() };
+    let (parent, queued, decided, held_id, sibling) = boot().block_on(async {
+        let worker = FauxProvider::answering(|ctx| {
+            Some(if format!("{:?}", ctx.messages).contains("short assignment") {
+                FauxResponse::text("Done: short assignment complete.")
+            } else {
+                held(&Arc::default(), "Waiting.")
+            })
+        });
+        let principal = FauxProvider::answering(|ctx| {
+            let task = |id, topic| {
+                FauxResponse::tool_call(
+                    id,
+                    "start_task",
+                    json!({ "topic": topic, "runner": "native", "review_policy": "batch_unless_failed" }),
+                )
+            };
+            Some(match tool_results(ctx) {
+                0 => task("s1", "long assignment"),
+                1 => task("s2", "short assignment"),
+                _ => held(&Arc::default(), "Waiting."),
+            })
+        });
+        let runtime = runtime_working(home.path(), work.path(), &worker);
+        let (chat, _events) = chat::start_in_hub(runtime, options(&phrasing_chat(), &principal));
+        let handle = chat.principal();
+        let parent = handle.wake(signal("Start both tasks", None).with_trace("turn-parent")).unwrap();
+        until("one held batch settlement", || handle.status().queued.iter().any(|a| a.kind == "taskSettled")).await;
+        let held_id = handle.status().queued.into_iter().find(|a| a.kind == "taskSettled").unwrap().id;
+        let ledger = Ledger::new(paths.ledger()).snapshot();
+        assert_eq!(ledger.len(), 2);
+        let sibling = ledger.values().find(|t| !t.state.is_terminal()).unwrap().id.clone();
+        let queued = handle.wake(inbound()).unwrap();
+        let decided = handle.wake(inbound()).unwrap();
+        // The process can also die after appending a decision but before indexing its finish.
+        handle
+            .journal()
+            .append(Decision {
+                activation_id: decided.clone(),
+                summary: "Already decided".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        (parent, queued, decided, held_id, sibling)
+    });
+    let second = FauxProvider::answering(|ctx| {
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Handled.")
+        } else {
+            FauxResponse::tool_call(
+                "done",
+                "conclude_activation",
+                json!({ "disposition": "completed", "reason": "checked" }),
+            )
+        })
+    });
+    boot().block_on(async {
+        let (chat, _) =
+            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &second));
+        let handle = chat.principal();
+        until("the recovered queued request finished", || {
+            handle.journal().load().iter().any(|d| d.activation_id == queued)
+        })
+        .await;
+        let decisions = handle.journal().load();
+        let reconciled = decisions.iter().find(|d| d.activation_id == parent).unwrap();
+        assert_eq!(reconciled.trace_id.as_deref(), Some("turn-parent"));
+        assert_eq!(reconciled.tasks_touched.len(), 2);
+        assert_eq!(decisions.iter().filter(|d| d.activation_id == decided).count(), 1);
+        assert!(handle.status().queued.iter().any(|a| a.id == held_id));
+        assert!(matches!(read_activation(&paths, &decided).unwrap().last(), Some(ActivationEvent::Finished { .. })));
+
+        // The sibling settles in the new process. Its review takes the held dossier with it.
+        let story = read_activation(&paths, &held_id).unwrap();
+        let Some(ActivationEvent::Created { trigger, .. }) = story.first() else { panic!("missing settlement") };
+        let Trigger::TaskSettled(mut other) = trigger.as_ref().clone() else { panic!("wrong trigger") };
+        other.task = sibling.0.clone();
+        let last = handle.wake(Trigger::TaskSettled(other)).unwrap();
+        until("the batch review finished", || handle.journal().load().iter().any(|d| d.activation_id == last)).await;
+        let batch = handle.journal().load().into_iter().find(|d| d.activation_id == last).unwrap();
+        assert_eq!(batch.tasks_touched.len(), 2);
+        assert!(
+            activation_lines(&paths)
+                .iter()
+                .any(|line| line.id == held_id && line.state == "joined" && line.summary == last)
+        );
+        assert_eq!(Ledger::new(paths.ledger()).snapshot().len(), 2);
+    });
+    // A further restart consumes none of the finished work.
+    boot().block_on(async {
+        let model = FauxProvider::new(vec![]);
+        let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+        tokio::task::yield_now().await;
+        assert!(chat.principal().status().queued.is_empty());
+        assert!(model.requests().is_empty());
+    });
+}
+
+/// Before any tool is admitted an interrupted model request can start from its original words.
+#[test]
+fn hub_restart_resumes_a_guarded_start_without_effects_under_its_original_id() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let boot = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let id = boot().block_on(async {
+        let model = FauxProvider::answering(|_| Some(held(&Arc::default(), "Never delivered.")));
+        let (chat, _) = chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model));
+        let id = chat.principal().wake(signal("Check the calendar", None)).unwrap();
+        until("the first model request", || !model.requests().is_empty()).await;
+        id
+    });
+    boot().block_on(async {
+        let model = FauxProvider::answering(|_| Some(FauxResponse::text("Checked.")));
+        let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+        until("the interrupted request completed", || {
+            chat.principal().journal().load().iter().any(|d| d.activation_id == id)
+        })
+        .await;
+        assert!(first_said(&model.requests()[0]).contains("Check the calendar"));
+        assert_eq!(
+            read_activation(chat.principal().paths(), &id)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ActivationEvent::Created { .. }))
+                .count(),
+            1
+        );
+    });
+}
+
+/// The typed story can predate its index after a crash. A join claim can predate the
+/// parent's copy, and a dispatched tool can predate its receipt. Each has its own outcome.
+#[tokio::test]
+async fn orphaned_stories_recover_joined_words_without_repeating_an_uncertain_dispatch() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_owned() };
+    for (id, words) in
+        [("a-parent", "First request"), ("a-child", "Further instructions"), ("a-uncertain", "Already dispatched")]
+    {
+        let event = ActivationEvent::Created {
+            at: chrono::Utc::now().to_rfc3339(),
+            priority: nypi_core::principal::Priority::P0,
+            topic: words.into(),
+            trigger: Box::new(signal(words, None)),
+            trace_id: Some(format!("turn-{id}")),
+            cause: None,
+        };
+        nypi_vault::jsonl::append(&paths.activation_log(id), &event).unwrap();
+    }
+    nypi_vault::jsonl::append(
+        &paths.activation_log("a-child"),
+        &ActivationEvent::JoinedTo { at: "t".into(), parent: "a-parent".into() },
+    )
+    .unwrap();
+    nypi_vault::jsonl::append(
+        &paths.activation_log("a-uncertain"),
+        &ActivationEvent::Dispatching { at: "t".into(), tool: "start_task".into(), call_id: "c1".into() },
+    )
+    .unwrap();
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("Handled.")));
+    let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+    let handle = chat.principal();
+    until("the parent decided", || handle.journal().load().iter().any(|d| d.activation_id == "a-parent")).await;
+    let request = first_said(&model.requests()[0]);
+    assert!(request.contains("First request") && request.contains("Further instructions"));
+    let decisions = handle.journal().load();
+    let uncertain = decisions.iter().find(|d| d.activation_id == "a-uncertain").unwrap();
+    assert_eq!(uncertain.disposition, "interrupted");
+    assert_eq!(uncertain.trace_id.as_deref(), Some("turn-a-uncertain"));
+    assert!(decisions.iter().all(|d| d.activation_id != "a-child"));
+    assert!(
+        activation_lines(&paths).iter().any(|l| l.id == "a-child" && l.state == "joined" && l.summary == "a-parent")
+    );
+    // A retry of the same accepted id, even after it finished, cannot enqueue another turn.
+    handle.wake_caused("a-parent".into(), signal("Duplicate", None), None).unwrap();
+    assert_eq!(
+        read_activation(&paths, "a-parent")
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ActivationEvent::Created { .. }))
+            .count(),
+        1
+    );
+    assert!(model.requests().iter().all(|ctx| !first_said(ctx).contains("Already dispatched")));
+}
+
+/// Neither a marker nor the fallback from a failed chat provider can claim a failed handoff.
+#[tokio::test]
+async fn chat_reports_a_failed_durable_handoff() {
+    for reply in [FauxResponse::text("Checking.\n[[PRINCIPAL]]"), FauxResponse::error("bad request")] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let model = FauxProvider::new(vec![]);
+        let (chat, mut events) =
+            chat::start(runtime(home.path(), work.path()), options(&FauxProvider::new(vec![reply]), &model));
+        let paths = chat.principal().paths().clone();
+        std::fs::create_dir_all(paths.activations_index()).unwrap();
+        chat.say("Look up the calendar");
+        loop {
+            match next(&mut events).await {
+                ModuleEvent::ChatFailed { delegated, error, .. } => {
+                    assert!(!delegated);
+                    assert!(error.contains("handoff failed"));
+                    break;
+                }
+                ModuleEvent::Replied { signalled: true, .. } => panic!("claimed handoff before acceptance"),
+                _ => {}
+            }
+        }
+        until("the turn's record", || !chat::read_turns(&paths).is_empty()).await;
+        assert!(chat::read_turns(&paths).last().unwrap().signals_fired.is_empty());
+        assert!(model.requests().is_empty());
+    }
 }

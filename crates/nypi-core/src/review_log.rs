@@ -154,7 +154,7 @@ impl PassLog {
     /// Every pass, oldest first, as a snapshot shared with other readers: only what was
     /// appended since this process last read the log is parsed (jsonl.rs).
     pub fn passes(&self) -> std::sync::Arc<Vec<Pass>> {
-        crate::jsonl::records(&self.path)
+        crate::jsonl::Folded::shared(&self.path).last_good(crate::jsonl::Records::snapshot)
     }
 
     pub fn load(&self) -> Vec<Pass> {
@@ -164,8 +164,16 @@ impl PassLog {
     /// Passes and tokens since local midnight, of every kind. A count to show, never a limit:
     /// nothing holds a review back for what the day already holds (decision D146).
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
+        Self::count_today(&self.passes(), now)
+    }
+
+    /// Today's count for readers which surface a pass-log error.
+    pub fn try_today(&self, now: DateTime<Utc>) -> std::io::Result<(usize, u64)> {
+        Ok(Self::count_today(crate::jsonl::records::<Pass>(&self.path)?.as_slice(), now))
+    }
+
+    fn count_today(passes: &[Pass], now: DateTime<Utc>) -> (usize, u64) {
         let midnight = now.with_timezone(&chrono::Local).date_naive();
-        let passes = self.passes();
         let mut count = 0usize;
         let mut tokens = 0u64;
         for pass in passes.iter() {

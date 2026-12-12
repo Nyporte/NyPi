@@ -14,7 +14,7 @@ fn line(m: &Memory) -> String {
 
 pub fn list(paths: &Paths, settings: &Settings, limit: usize) -> anyhow::Result<i32> {
     let store = MemoryStore::new(paths.memory());
-    let memories = store.load();
+    let memories = store.load()?;
     if memories.is_empty() {
         nypi_hub::outln!(
             "No memories yet ({}). Lucia remembers what you tell her that lasts; or: nypi memory add \"...\"",
@@ -60,7 +60,7 @@ pub async fn search(
         None => None,
     };
     let query_embedding = vector.as_ref().map(|(model, v)| (model.as_str(), v.as_slice()));
-    let hits = store.search(query, limit, query_embedding, &settings.memory.weights);
+    let hits = store.search(query, limit, query_embedding, &settings.memory.weights)?;
     if hits.is_empty() {
         nypi_hub::outln!("No memories match.");
     }
@@ -100,7 +100,7 @@ pub async fn add(paths: &Paths, settings: &Settings, text: &str, tags: Vec<Strin
 
 pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<i32> {
     let store = MemoryStore::new(paths.memory());
-    if store.get(id).is_none() {
+    if store.get(id)?.is_none() {
         nypi_hub::errln!("No memory {id}.");
         return Ok(1);
     }

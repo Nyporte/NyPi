@@ -77,6 +77,10 @@ impl Runtime {
         let mut message = message;
         let attachments = request.attachments.clone();
         let (mut run, scope) = ActiveRun::begin(self, request, &text);
+        // Acceptance covers preparation too: memory lookup can call an embedding provider.
+        let task = run.begin_task(&text, &pulse, sink).context("could not record the task in the ledger")?;
+        run.inspector.set_cause(Some(pulse.clone()));
+        run.of_task(task);
         // What the user attached goes with the opening prompt (decision D141), for NyPi's own loop
         // and an ACP agent alike: where the run works on this computer, with the files' places.
         if !attachments.is_empty() {
@@ -86,9 +90,6 @@ impl Runtime {
         if matches!(run.driver, Driver::Model) {
             run.open_valve(&mut message, &text, &pulse).await;
         }
-        let task = run.begin_task(&text, &pulse, sink);
-        run.inspector.set_cause(Some(pulse.clone()));
-        run.of_task(task);
         let outcome = run.run_prompt(Some(message), &pulse, &scope, sink).await;
         // An image was for the turn it came with: a round sent back, or a compaction, does not
         // carry it again (its label stays).

@@ -1305,8 +1305,13 @@ way; everything below holds for both.
   `finished` with summary, tokens, cost). `stores/activations.jsonl`: an index line per change of state. A change of
   state is written to both by `Logs::moved` alone (decision D156): the runner names the step (`Transition`: created,
   started, suspended, resumed, finished, finished without a model call, joined into another), and the story's event
-  and the index line come out together, as does a signal of the user's that joined a running activation
-  (`Logs::joined_running`).
+  and the index line describe the same transition. Chat reports a handoff only after the Principal stores the
+  typed trigger under its activation id and accepts the wake. The hub alone restores unfinished stories at startup
+  (D161). It keeps the original id and trace, reconstructs joined requests and sibling reviews, and uses the
+  original settlement time for the hold deadline. A recorded decision closes the activation. Tasks already
+  attributed to it remain in the ledger. A guarded start with no admitted tool can resume from its trigger.
+  Before either Principal runner dispatches a tool, it syncs a `dispatching` event. If recovery finds a possible
+  effect or an older start without that guard, it records an interrupted decision and raises an alert.
   `stores/decisions.jsonl` (`DecisionJournal`): one line per finished activation (`seq`, activation, priority,
   trigger, topic, summary, disposition, tasks and goals touched, whether chat was asked to speak, tokens, cost).
   Each `assistantTurn`, `finished`, and decision also carries the model, the time its model calls took, and the
@@ -1766,7 +1771,9 @@ folds is its state type's (`LogFold`, decision D126), so two handles on one log 
 whose meaning is its lines folds to `Records<T>`, a snapshot readers share that is copied only when a line comes while
 one is held (chat's turns, the decisions, the activation index, the review passes; `DecisionJournal::last_seq` copies
 nothing). Lines are cut at newlines before they are decoded, so bytes torn inside a character cost only their own line
-(the hot logs read whole as UTF-8 lost everything before D126; an activation's own story is read the same lossy way).
+(D161). A missing log starts empty. An incomplete tail stays pending at the previous newline. An open, stat,
+seek or read error propagates and leaves the cursor and its last complete fold intact. Brain returns HTTP 500
+when a memory read fails, including after an earlier successful read.
 A fold follows the file, not the process's own writes, so another process may append too; it starts over when the file
 is not the one it was reading, told by `Position` (the offset, the inode, and the last 64 bytes taken in), which the
 read model's audit caches use too. Folds are shared per file within a process, keyed by the
@@ -1952,8 +1959,8 @@ many times a minute, and it is copied only when an event arrives while one of th
 
 - States: `Planned`, `Running`, `BlockedOnUser`, `Done`, `Failed`, `Cancelled`, `Stalled`, `Waiting`.
 - Every run of a runtime is a task: `created` (goal, full prompt, owner, origin, session, working folder and device,
-  pid, the pulse that started it) and `running` are written before the model is called; the run's status sets the end
-  state. Other events: `titled` (the task's name in lists, decision D116: the Principal's `title` for a task it
+  pid, the pulse that started it), attribution and `running` are synced before preparation or execution (D161).
+  A failed append returns an error before a provider or tool is called. The run's status sets its end state. Other events: `titled` (the task's name in lists, decision D116: the Principal's `title` for a task it
   starts, else `ledger::short_title` of its text, one line at most), `campaign` (`goal_id`, `spawned_by_activation`,
   §4.6, and the causal trace the task is of, `traceId`, decision D121), `workspace`, `toolStarted` and
   `toolFinished` (written around each call, so a crash leaves exactly which calls were cut off), heartbeats (at most
@@ -2391,7 +2398,9 @@ which are the hub's.
   the folder a call names, under this machine's sandbox, protected paths, and guard as the node's gate, so what may
   never be touched here is refused here whatever the hub asked. A node whose settings do not read refuses to start.
 - **The call journal** (decision D74, `nypi-node/src/journal.rs`, `~/.nypi/node/journal.jsonl`). The node journals
-  every call id it takes and the last word on every call until the hub acknowledges it. When a link drops, calls go on
+  every call id it takes and the last word on every call until the hub acknowledges it. A persistent node
+  syncs acceptance before updating its in-memory journal or calling the tool. A failed acceptance refuses the
+  call. A failed result write reports uncertainty and retains the accepted id (D161). When a link drops, calls go on
   for a lease (120 s) and a new link first hands over every unacknowledged result; a call asked for again under a
   known id is answered from the journal, never run twice. What a node says is measured as the line it is sent as
   before it is journaled (decision D133, `frame.rs`): a link drops a line over `MAX_LINE`, so a result that would not

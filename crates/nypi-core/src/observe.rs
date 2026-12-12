@@ -309,7 +309,10 @@ impl Tool for InspectSystem {
 fn activation(sources: &Sources, id: Option<&str>) -> String {
     let paths = &sources.paths;
     if let Some(id) = id {
-        let story = crate::principal::read_activation(paths, id);
+        let story = match crate::principal::read_activation(paths, id) {
+            Ok(story) => story,
+            Err(error) => return format!("Could not read activation {id}: {error}"),
+        };
         if story.is_empty() {
             return format!("No activation {id} is logged.");
         }
@@ -363,7 +366,9 @@ fn event_line(event: &ActivationEvent) -> String {
         ActivationEvent::Created { at, priority, topic, trigger, .. } => {
             format!("{} created [{}] {} ({})", time(at), priority.label(), one_line(topic, 120), trigger.kind())
         }
-        ActivationEvent::Started { at } => format!("{} started", time(at)),
+        ActivationEvent::JoinedTo { at, parent } => format!("{} joined {parent}", time(at)),
+        ActivationEvent::Dispatching { at, tool, .. } => format!("{} dispatching {tool}", time(at)),
+        ActivationEvent::Started { at, .. } => format!("{} started", time(at)),
         ActivationEvent::Briefed { at, pack } => {
             let items: Vec<String> = pack.items.iter().map(|item| one_line(&item.title, 60)).collect();
             format!(
@@ -485,7 +490,10 @@ fn health(sources: &Sources, hours: i64) -> String {
         }
     }
     let now = chrono::Utc::now().timestamp_millis();
-    let health = Health::over(&sources.reads, &sources.paths, now, since);
+    let health = match Health::over(&sources.reads, &sources.paths, now, since) {
+        Ok(value) => value,
+        Err(error) => return format!("Could not read audit data: {error}"),
+    };
     let _ = write!(
         text,
         "\n\nFrom the audit log: {} retry notice(s), {} error alert(s); the approval reviewer let {} call(s) run \
@@ -520,7 +528,10 @@ fn spent_line(name: &str, tally: &Tally) -> String {
 /// reply (`inspect_system`'s economics): the read model's economics, the same the board counts.
 pub fn spending(reads: &ReadCache, paths: &Paths, hours: i64) -> String {
     let now = chrono::Utc::now().timestamp_millis();
-    let spent = Economics::over(reads, paths, now - hours * 3_600_000, now + 1);
+    let spent = match Economics::over(reads, paths, now - hours * 3_600_000, now + 1) {
+        Ok(value) => value,
+        Err(error) => return format!("Could not read audit data: {error}"),
+    };
     let mut text = format!("## Spending over the last {hours} hour(s)\nBy plane:");
     for plane in Plane::ALL {
         if let Some(tally) = spent.planes.get(&plane) {

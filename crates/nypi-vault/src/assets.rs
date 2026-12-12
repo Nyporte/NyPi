@@ -142,12 +142,17 @@ impl AssetRegistry {
     }
 
     fn read<R>(&self, look: impl FnOnce(&All) -> R) -> R {
-        self.all.read(look)
+        self.all.last_good(look)
     }
 
     /// Every record, by id.
     pub fn list(&self) -> Vec<AssetRecord> {
         self.read(|all| all.records.values().cloned().collect())
+    }
+
+    /// The registry for a reader that must report a storage failure.
+    pub fn try_list(&self) -> std::io::Result<Vec<AssetRecord>> {
+        self.all.read(|all| all.records.values().cloned().collect())
     }
 
     pub fn get(&self, id: &str) -> Option<AssetRecord> {

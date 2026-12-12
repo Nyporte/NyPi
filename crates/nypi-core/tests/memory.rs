@@ -59,7 +59,7 @@ async fn a_later_session_recalls_what_an_earlier_one_remembered() {
     );
 
     let store = MemoryStore::new(paths.memory());
-    let memory = store.load().pop().unwrap();
+    let memory = store.load().unwrap().pop().unwrap();
     assert_eq!(memory.provenance.by, "Lucia");
     assert_eq!(memory.provenance.task, outcome.task.as_ref().map(|t| t.0.clone()));
 
@@ -71,7 +71,11 @@ async fn a_later_session_recalls_what_an_earlier_one_remembered() {
     let outcome = runtime2.prompt("我妹妹住在哪里?", &tx).await.unwrap();
     let recalled = results(&outcome.new_messages);
     assert!(recalled[0].0.contains("The user's sister Mei lives in Chengdu."), "{recalled:?}");
-    assert_eq!(store.get(&memory.id).unwrap().recall_count, 2, "the valve attached it, then the tool recalled it");
+    assert_eq!(
+        store.get(&memory.id).unwrap().unwrap().recall_count,
+        2,
+        "the valve attached it, then the tool recalled it"
+    );
 }
 
 /// The text of the last user message the model received.
@@ -134,7 +138,7 @@ async fn the_valve_attaches_relevant_memories_and_holds_back_sensitive_ones() {
     runtime.prompt("Can you help me write a few lines about my grandmother Rosa?", &tx).await.unwrap();
     assert!(last_user(&faux).contains(&rosa), "asked about directly, it is brought in");
     assert!(decision().is_open());
-    assert_eq!(store.get(&tyre).unwrap().recall_count, 1, "held-back memories are not counted as used");
+    assert_eq!(store.get(&tyre).unwrap().unwrap().recall_count, 1, "held-back memories are not counted as used");
 }
 
 /// An embeddings endpoint that takes `delay` to answer, putting anything about teal or cyan on
@@ -224,11 +228,11 @@ async fn a_slow_embedder_does_not_hold_up_remember_and_the_vector_follows() {
     let took = started.elapsed();
     assert!(took < Duration::from_millis(350), "remember waited {took:?}");
     let id = said.strip_prefix("Remembered as ").and_then(|rest| rest.strip_suffix('.')).unwrap().to_string();
-    let on_disk = MemoryStore::new(path.clone()).get(&id).expect("written at once");
+    let on_disk = MemoryStore::new(path.clone()).get(&id).unwrap().expect("written at once");
     assert!(on_disk.embedding.is_none(), "written before its vector came");
 
     let returned = Instant::now();
-    while store.get(&id).unwrap().embedding.is_none() {
+    while store.get(&id).unwrap().unwrap().embedding.is_none() {
         assert!(returned.elapsed() < Duration::from_secs(1), "the vector was not added within a second");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

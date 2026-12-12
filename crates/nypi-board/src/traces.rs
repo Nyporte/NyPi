@@ -102,11 +102,11 @@ impl TraceQuery {
 }
 
 /// `/api/traces`: the traces with anything in the last `hours`, newest first.
-pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLive]) -> TraceList {
+pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLive]) -> std::io::Result<TraceList> {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(ask.hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(reads, paths, now);
-    let audit = reads.audit_scan(&paths.audit(), now, cutoff);
+    let store = Store::open(reads, paths, now)?;
+    let audit = reads.audit_scan(&paths.audit(), now, cutoff)?;
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
     let mut traces: Vec<(TraceSummary, String)> = built
@@ -128,7 +128,7 @@ pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLiv
     traces.sort_by(|a, b| b.0.started_at.cmp(&a.0.started_at));
     let total = traces.len() as u32;
     traces.truncate(ask.limit.max(1));
-    TraceList { traces: traces.into_iter().map(|(summary, _)| summary).collect(), total }
+    Ok(TraceList { traces: traces.into_iter().map(|(summary, _)| summary).collect(), total })
 }
 
 /// The summaries of the traces that `ids` (turns, activations, tasks) are in, and of the turn in
@@ -140,11 +140,11 @@ pub fn summaries_of(
     hours: u32,
     ids: &HashSet<String>,
     live: &[PlaneLive],
-) -> Vec<TraceSummary> {
+) -> std::io::Result<Vec<TraceSummary>> {
     let now = Utc::now().timestamp_millis();
     let cutoff = now - i64::from(hours.clamp(1, 24 * 90)) * 3_600_000;
-    let store = Store::open(reads, paths, now);
-    let audit = reads.audit_scan(&paths.audit(), now, cutoff);
+    let store = Store::open(reads, paths, now)?;
+    let audit = reads.audit_scan(&paths.audit(), now, cutoff)?;
     let unread = nypi_vault::secrets::SecretScrubber::default();
     let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
     let mut roots: Vec<Node> = Vec::new();
@@ -166,7 +166,7 @@ pub fn summaries_of(
     summaries.extend(
         built.live_traces().into_iter().map(|trace| trace.summary).filter(|summary| !stored.contains(&summary.id)),
     );
-    summaries
+    Ok(summaries)
 }
 
 /// `/api/trace/:id`: the trace `id` names, or the one a turn, activation, or task of it is in.
@@ -176,10 +176,10 @@ pub fn detail(
     id: &str,
     live: &[PlaneLive],
     secrets: &nypi_vault::secrets::SecretScrubber,
-) -> Option<TraceDetail> {
+) -> std::io::Result<Option<TraceDetail>> {
     let now = Utc::now().timestamp_millis();
     let floor = now - DETAIL_DAYS * 86_400_000;
-    let store = Store::open(reads, paths, now);
+    let store = Store::open(reads, paths, now)?;
     // Read from before the trace the thing named is in began, so every task of it is whole; the
     // audit log once, for the spans and for every task's story.
     let root = store.node_of(id).map(|node| store.root_of(&node));
@@ -187,34 +187,35 @@ pub fn detail(
     let from = began.unwrap_or(now - 7 * 86_400_000).max(floor);
     let days = ((now - from).max(0) / 86_400_000) as usize + 2;
     let mut inputs = Inputs::default();
-    nypi_core::audit_log::audit_files(&paths.audit(), 1).into_iter().for_each(|file| inputs.read(file));
+    nypi_core::audit_log::audit_files(&paths.audit(), 1)?.into_iter().for_each(|file| inputs.read(file));
     // Whole records, as the spans and stories read them, but only from the trace's start on.
-    let records = reads.load_window(&paths.audit(), days, &rfc(from), nypi_core::read_model::audit::parse);
+    let records = reads.load_window(&paths.audit(), days, &rfc(from), nypi_core::read_model::audit::parse)?;
     let audit = nypi_core::read_model::audit::scan(&records, from);
     let known = Known { records: &records, from, tasks: &store.tasks, inputs: &inputs };
     let built = Built { known: Some(known), ..Built::new(reads, &store, &audit, secrets, from, live, true) };
     let stored = root.and_then(|root| built.trace(&root));
-    let trace = stored.or_else(|| built.live_traces().into_iter().find(|trace| trace.summary.id == id))?;
-    Some(TraceDetail { summary: trace.summary, spans: trace.spans })
+    let trace = stored.or_else(|| built.live_traces().into_iter().find(|trace| trace.summary.id == id));
+    Ok(trace.map(|trace| TraceDetail { summary: trace.summary, spans: trace.spans }))
 }
 
 /// Put each turn's trace on it, for the conversation's trace cards.
-pub fn attach(reads: &ReadCache, paths: &Paths, turns: &mut [ChatTurn]) {
+pub fn attach(reads: &ReadCache, paths: &Paths, turns: &mut [ChatTurn]) -> std::io::Result<()> {
     if turns.is_empty() {
-        return;
+        return Ok(());
     }
-    let store = Store::open(reads, paths, Utc::now().timestamp_millis());
+    let store = Store::open(reads, paths, Utc::now().timestamp_millis())?;
     for turn in turns.iter_mut() {
         turn.trace_id = store.trace_of(&turn.turn_id);
     }
+    Ok(())
 }
 
 /// The trace of tasks and activations, for the Brain view's links. Built once, asked many times.
 pub(super) struct Roots<'p>(Store<'p>);
 
 impl<'p> Roots<'p> {
-    pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths) -> Roots<'p> {
-        Roots(Store::open(reads, paths, Utc::now().timestamp_millis()))
+    pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths) -> std::io::Result<Roots<'p>> {
+        Ok(Roots(Store::open(reads, paths, Utc::now().timestamp_millis())?))
     }
 
     pub(super) fn of_task(&self, id: &str) -> Option<String> {
@@ -993,7 +994,7 @@ impl<'s, 'p> Built<'s, 'p> {
     /// `ReadCache` for each state of what it is read from (decision D127), and, where it is not kept
     /// yet, told from the records this answer read already (decision D135).
     fn story(&self, task: &TaskRecord) -> Option<nypi_board_proto::TaskDetail> {
-        story::kept(self.reads, self.store.paths, &task.id.0, self.secrets, self.known.as_ref())
+        story::kept(self.reads, self.store.paths, &task.id.0, self.secrets, self.known.as_ref()).ok().flatten()
     }
 
     fn harness_span(&self, note: &HarnessNote, id: &str, parent: &str, depth: u32) -> Option<Draft> {
@@ -1256,13 +1257,14 @@ mod tests {
     fn a_lookup_joins_its_first_reply_in_one_trace() {
         let home = Home::new();
         chain_through(&home, "nothing-secret", true);
-        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]).unwrap();
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         let trace = &list.traces[0];
         assert_eq!((trace.id.as_str(), trace.origin), ("c-1", TraceOrigin::User));
         assert_eq!(trace.turn_ids, ["c-1", "c-1l", "c-2"]);
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-1l", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1l").as_deref(), Some("turn:c-1"));
@@ -1275,7 +1277,7 @@ mod tests {
     fn a_users_request_is_one_trace_from_chat_to_the_workers_and_back() {
         let home = Home::new();
         chain(&home, "nothing-secret");
-        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]).unwrap();
         let trace = list.traces.iter().find(|trace| trace.id == "c-1").expect("the user's trace");
         assert_eq!(list.total, 1, "one trace: {:#?}", list.traces);
         assert_eq!(trace.origin, TraceOrigin::User);
@@ -1296,6 +1298,7 @@ mod tests {
 
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-1", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         let parent = |id: &str| span(&detail, id).parent_id.clone();
         assert_eq!(parent("turn:c-1"), None);
@@ -1338,16 +1341,17 @@ mod tests {
         assert_eq!(
             super::detail(&ReadCache::new(), &home.paths, "t-2", &[], &nypi_vault::secrets::SecretScrubber::default())
                 .unwrap()
+                .unwrap()
                 .summary
                 .id,
             "c-1"
         );
 
         // `?turn=` finds the trace a turn is in, and each turn carries its trace.
-        let found = super::list(&ReadCache::new(), &home.paths, &query("turn=c-2"), &[]);
+        let found = super::list(&ReadCache::new(), &home.paths, &query("turn=c-2"), &[]).unwrap();
         assert_eq!(found.traces.iter().map(|trace| trace.id.as_str()).collect::<Vec<_>>(), ["c-1"]);
         let mut view = super::super::planes::chat_view(&home.paths, 50);
-        attach(&ReadCache::new(), &home.paths, &mut view.turns);
+        attach(&ReadCache::new(), &home.paths, &mut view.turns).unwrap();
         let ids: Vec<Option<&str>> = view.turns.iter().map(|turn| turn.trace_id.as_deref()).collect();
         assert_eq!(ids, [Some("c-1"), Some("c-1")]);
     }
@@ -1367,17 +1371,18 @@ mod tests {
         home.activation_lines("a-old", &lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>());
         home.decision(json!({ "seq": 1, "activationId": "a-old", "at": home.ago(80), "triggerKind": "schedulePrompt",
             "summary": "done", "tokens": 50, "cost": 0.03 }));
-        assert_eq!(principal::read_activation(&home.paths, "a-old").len(), 4, "every old line parses");
+        assert_eq!(principal::read_activation(&home.paths, "a-old").unwrap().len(), 4, "every old line parses");
         assert_eq!(DecisionJournal::new(&home.paths).load()[0].input_tokens, 0);
         assert_eq!(nypi_core::chat::read_turns(&home.paths)[0].duration_ms, 0);
 
-        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &[]).unwrap();
         let by_id = |id: &str| list.traces.iter().find(|trace| trace.id == id).unwrap();
         assert_eq!((by_id("c-old").origin, by_id("c-old").total_cost), (TraceOrigin::User, 0.1));
         let old = by_id("a-old");
         assert_eq!((old.origin, old.total_cost, old.cache_hit_pct), (TraceOrigin::Schedule, 0.03, None));
         let detail =
             detail(&ReadCache::new(), &home.paths, "a-old", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         assert_eq!(span(&detail, "act:a-old").duration_ms, 10_000);
     }
@@ -1415,6 +1420,7 @@ mod tests {
 
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-3", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         let delivery = span(&detail, "delivery:c-4");
         assert_eq!((delivery.kind, delivery.parent_id.as_deref()), (SpanKind::Delivery, Some("task:t-3")));
@@ -1425,7 +1431,7 @@ mod tests {
         assert_eq!(span(&detail, "turn:c-4").parent_id.as_deref(), Some("delivery:c-4"));
         assert_eq!(detail.summary.turn_ids, ["c-3", "c-4"]);
         let mut view = super::super::planes::chat_view(&home.paths, 50);
-        attach(&ReadCache::new(), &home.paths, &mut view.turns);
+        attach(&ReadCache::new(), &home.paths, &mut view.turns).unwrap();
         assert!(view.turns.iter().all(|turn| turn.trace_id.as_deref() == Some("c-3")));
     }
 
@@ -1485,7 +1491,7 @@ mod tests {
             ..Default::default()
         });
 
-        let all = list(&ReadCache::new(), &home.paths, &query(""), &[]);
+        let all = list(&ReadCache::new(), &home.paths, &query(""), &[]).unwrap();
         let origin = |id: &str| all.traces.iter().find(|trace| trace.id == id).map(|trace| trace.origin);
         assert_eq!(origin("a-s"), Some(TraceOrigin::Schedule));
         assert_eq!(origin("a-w"), Some(TraceOrigin::Webhook));
@@ -1496,6 +1502,7 @@ mod tests {
 
         let ids = |ask: &str| {
             list(&ReadCache::new(), &home.paths, &query(ask), &[])
+                .unwrap()
                 .traces
                 .into_iter()
                 .map(|trace| trace.id)
@@ -1514,12 +1521,13 @@ mod tests {
         // nothing finds nothing, never everything.
         assert!(ids("origin=user").is_empty() && ids("origin=nowhere").is_empty() && ids("status=nothing").is_empty());
         assert_eq!(ids("q=morning"), ["a-s"]);
-        let cut = list(&ReadCache::new(), &home.paths, &query("limit=2"), &[]);
+        let cut = list(&ReadCache::new(), &home.paths, &query("limit=2"), &[]).unwrap();
         assert_eq!((cut.traces.len(), cut.total), (2, 4));
         // Only what is within the hours asked for.
         assert!(ids("hours=1").contains(&"a-s".to_string()));
         assert!(
             detail(&ReadCache::new(), &home.paths, "a-none", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .is_none()
         );
     }
@@ -1563,6 +1571,7 @@ mod tests {
             &flights,
             &nypi_vault::secrets::SecretScrubber::default(),
         )
+        .unwrap()
         .unwrap();
         assert_eq!(span(&detail, "task:t-think").status, TraceStatus::Running);
         assert_eq!(span(&detail, "task:t-think/tool:w-1").status, TraceStatus::Ok);
@@ -1606,6 +1615,7 @@ mod tests {
         ]);
         let detail =
             detail(&ReadCache::new(), &home.paths, "t-ask", &[], &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         let approvals: Vec<_> = detail
             .spans
@@ -1635,7 +1645,7 @@ mod tests {
             "a-run",
             &[
                 created(&home, 62, P0, "Build it", user_signal("Build it")),
-                ActivationEvent::Started { at: home.ago(62) },
+                ActivationEvent::Started { at: home.ago(62), guarded: false },
                 started(&home, 50, json!({}), "t-run", "p-run"),
             ],
         );
@@ -1683,12 +1693,13 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let list = list(&ReadCache::new(), &home.paths, &query(""), &flights);
+        let list = list(&ReadCache::new(), &home.paths, &query(""), &flights).unwrap();
         let trace = list.traces.iter().find(|trace| trace.id == "c-5").unwrap();
         assert_eq!((trace.status, trace.ended_at.as_ref()), (TraceStatus::Running, None));
         assert!(trace.duration_ms >= 60_000);
         let detail =
             detail(&ReadCache::new(), &home.paths, "c-5", &flights, &nypi_vault::secrets::SecretScrubber::default())
+                .unwrap()
                 .unwrap();
         assert_eq!(span(&detail, "act:a-run").status, TraceStatus::Running);
         assert_eq!(span(&detail, "task:t-run").status, TraceStatus::Running);
@@ -1716,13 +1727,14 @@ mod tests {
                 &flights,
                 &nypi_vault::secrets::SecretScrubber::default()
             )
+            .unwrap()
             .is_some()
         );
         assert!(list.traces.iter().filter(|trace| trace.status == TraceStatus::Running).count() == 2);
         // A flight that ended is kept a moment with its step idle, and is nothing under way.
         let ended: Vec<PlaneLive> =
             flights.iter().cloned().map(|flight| PlaneLive { step: Step::Idle, ..flight }).collect();
-        let quiet = super::list(&ReadCache::new(), &home.paths, &query(""), &ended);
+        let quiet = super::list(&ReadCache::new(), &home.paths, &query(""), &ended).unwrap();
         assert!(!quiet.traces.iter().any(|trace| trace.id == "live-p-chat"));
     }
 
@@ -1747,7 +1759,7 @@ mod tests {
                 id,
                 &[
                     created(&home, 30, P1, "Task settled", user_signal("Tests")),
-                    ActivationEvent::Started { at: home.ago(30) },
+                    ActivationEvent::Started { at: home.ago(30), guarded: false },
                     stimulated(id),
                 ],
             );
@@ -1770,6 +1782,7 @@ mod tests {
                 std::slice::from_ref(&flight),
                 &nypi_vault::secrets::SecretScrubber::default(),
             )
+            .unwrap()
             .unwrap()
         };
         let shown = |detail: &TraceDetail| detail.spans.iter().any(|span| span.id.ends_with("live:p-s"));
@@ -1813,19 +1826,21 @@ mod tests {
                     "Review 2 tasks",
                     Trigger::TaskSettledBatch { tasks: vec![one("t-a"), one("t-b")] },
                 ),
-                ActivationEvent::Started { at: home.ago(198) },
+                ActivationEvent::Started { at: home.ago(198), guarded: false },
                 finished(&home, 190, "Both through.", 0.001),
             ],
         );
         let reads = ReadCache::new();
-        let first = detail(&reads, &home.paths, "t-a", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
+        let first =
+            detail(&reads, &home.paths, "t-a", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap().unwrap();
         assert!(
             first
                 .spans
                 .iter()
                 .any(|span| span.kind == SpanKind::Activation && span.ref_id.as_deref() == Some("a-batch"))
         );
-        let second = detail(&reads, &home.paths, "t-b", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap();
+        let second =
+            detail(&reads, &home.paths, "t-b", &[], &nypi_vault::secrets::SecretScrubber::default()).unwrap().unwrap();
         assert_eq!(second.summary.id, "t-b", "a trace of its own");
         assert!(!second.spans.iter().any(|span| span.kind == SpanKind::Activation));
         let review = second.spans.iter().find(|span| span.kind == SpanKind::Review).expect("where it was reviewed");
@@ -1834,7 +1849,7 @@ mod tests {
             (Some("a-batch"), &SpanLabel::ReviewedWith { activation: "a-batch".into() })
         );
         assert!(matches!(&review.detail, SpanPayload::Review { accepted: true, .. }), "{:?}", review.detail);
-        let list = list(&reads, &home.paths, &query(""), &[]);
+        let list = list(&reads, &home.paths, &query(""), &[]).unwrap();
         assert_eq!(list.traces.len(), 2);
     }
 }
