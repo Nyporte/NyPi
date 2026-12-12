@@ -51,6 +51,7 @@ fn evidence(manifest: &Manifest, scrubber: &SecretScrubber) -> EvidenceManifest 
         })
         .collect();
     EvidenceManifest {
+        oversized_session_bytes: manifest.oversized_bytes,
         entries,
         run_steps: count(manifest.run_steps),
         file_changes: count(manifest.file_changes),
@@ -93,7 +94,7 @@ pub fn kept(
     secrets: &SecretScrubber,
     known: Option<&Known>,
 ) -> std::io::Result<Option<TaskDetail>> {
-    let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
+    let tasks = Ledger::new(paths.ledger()).family(&TaskId(id.to_owned()))?;
     let Some(task) = tasks.get(&TaskId(id.to_string())) else { return Ok(None) };
     // How a task stands is in part whether its process lives, which no file says; a child's shows
     // in its parent's story.
@@ -124,7 +125,7 @@ fn build(
     inputs: &mut Inputs,
 ) -> std::io::Result<Option<TaskDetail>> {
     inputs.read(paths.ledger());
-    let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
+    let tasks = Ledger::new(paths.ledger()).family(&TaskId(id.to_owned()))?;
     let Some(task) = tasks.get(&TaskId(id.to_string())) else { return Ok(None) };
     let story = match known.filter(|known| known.whole(task)) {
         Some(known) => {
@@ -274,6 +275,7 @@ fn beside(
     // as it goes. A note not there yet is an input too, so it shows once it is.
     let mut note = |path: String| {
         let vault = vault.as_ref()?;
+        let path = vault.stored_path(&path).ok()?;
         if let Ok(file) = vault.resolve(&path) {
             inputs.read(file);
         }

@@ -3,7 +3,8 @@
 //! billed), scrubbed of secrets before it is written, and read back by the read model and the
 //! board.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use nypi_agent::AgentEvent;
 use nypi_ai::{ContentBlock, Message};
@@ -99,10 +100,22 @@ pub struct SignalFired {
     pub activation_id: String,
 }
 
+/// Chat's causal links are indexed as each complete canonical turn arrives.
+#[derive(Clone, Default)]
+pub struct TurnKeys {
+    pub turn_index: HashMap<String, usize>,
+    pub(crate) signalled: HashMap<String, usize>,
+    pub(crate) times: BTreeMap<i64, Vec<usize>>,
+    pub(crate) traces: HashMap<String, Vec<usize>>,
+    pub(crate) legacy: BTreeMap<i64, Vec<usize>>,
+    pub(crate) legacy_stimuli: Vec<usize>,
+}
+
 /// Chat's records and the positions of unanswered decisions, folded together. A refresh
 /// only visits appended lines; an old question stays reachable outside the conversation tail.
 #[derive(Clone, Default)]
 pub struct ChatLog {
+    pub(crate) keys: Arc<TurnKeys>,
     records: std::sync::Arc<Vec<TurnRecord>>,
     open: HashMap<String, usize>,
 }
@@ -138,7 +151,22 @@ impl ChatLog {
                 None => self.open.clear(), // Older writers recorded no target.
             }
         }
-        std::sync::Arc::make_mut(&mut self.records).push(turn);
+        let pos = self.records.len();
+        let keys = Arc::make_mut(&mut self.keys);
+        keys.turn_index.insert(turn.turn_id.clone(), pos);
+        keys.times.entry(crate::read_model::traces::turn_end(&turn)).or_default().push(pos);
+        if let Some(trace) = &turn.trace_id {
+            keys.traces.entry(trace.clone()).or_default().push(pos);
+        } else {
+            keys.legacy.entry(crate::read_model::traces::turn_end(&turn)).or_default().push(pos);
+            if turn.origin == "principalStimulus" {
+                keys.legacy_stimuli.push(pos);
+            }
+        }
+        for signal in &turn.signals_fired {
+            keys.signalled.entry(signal.activation_id.clone()).or_insert(pos);
+        }
+        Arc::make_mut(&mut self.records).push(turn);
     }
 
     /// Open questions in conversation order, plus a recent tail when requested.

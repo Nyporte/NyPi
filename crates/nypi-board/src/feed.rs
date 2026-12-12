@@ -86,7 +86,10 @@ impl Drop for Following<'_> {
 }
 
 /// What a change says may have moved: the traces of these ids, the turn in flight, or nothing.
-fn moved(change: &Change, ids: &mut HashSet<String>) -> bool {
+fn moved(feed: &TraceFeed, change: &Change, ids: &mut HashSet<String>) -> bool {
+    if !feed.followed() {
+        return false;
+    }
     match change {
         Change::Committed { ids: named, .. } => {
             ids.extend(named.iter().cloned());
@@ -153,7 +156,8 @@ pub async fn follow(board: Arc<Board>) {
     loop {
         tokio::select! {
             change = changes.recv() => match change {
-                Ok(change) => flying |= moved(&change, &mut ids),
+                Ok(change) if board.feed.followed() => flying |= moved(&board.feed,&change, &mut ids),
+                Ok(_) => whole = true,
                 Err(broadcast::error::RecvError::Lagged(_)) => whole = true,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
@@ -167,7 +171,16 @@ pub async fn follow(board: Arc<Board>) {
             _ = board.feed.woken.notified() => whole = true,
         }
         let due = whole || flying || !ids.is_empty();
-        if !due || !board.feed.followed() {
+        if !board.feed.followed() {
+            // A single baseline replaces every hint missed while idle, even after days offline.
+            known = None;
+            shown_live = HashSet::new();
+            ids = HashSet::new();
+            whole = true;
+            flying = false;
+            continue;
+        }
+        if !due {
             continue;
         }
         tokio::time::sleep(SETTLE).await;
@@ -175,12 +188,15 @@ pub async fn follow(board: Arc<Board>) {
         loop {
             match changes.try_recv() {
                 Ok(change) => {
-                    moved(&change, &mut ids);
+                    moved(&board.feed, &change, &mut ids);
                 }
                 // Hints went by unread: only the whole window says what they named.
                 Err(broadcast::error::TryRecvError::Lagged(_)) => whole = true,
                 Err(_) => break,
             }
+        }
+        if !board.feed.followed() {
+            continue;
         }
         let live = super::web::flights(&board);
         let live_now = super::traces::live_trace_ids(&live);
@@ -218,10 +234,12 @@ pub async fn follow(board: Arc<Board>) {
         }
         let cutoff = chrono::Utc::now().timestamp_millis() - i64::from(HOURS) * 3_600_000;
         let update = match known.as_mut() {
-            // What a first read finds is in the list a page reads as it opens: it is only kept.
+            // Publish the baseline as well: the initial HTTP list may predate this subscription.
             None => {
-                known = Some(fresh.into_iter().map(|summary| (summary.id.clone(), summary)).collect());
-                continue;
+                let mut first = HashMap::new();
+                let update = diff(&mut first, fresh, cutoff);
+                known = Some(first);
+                update
             }
             Some(known) if read_whole => diff(known, fresh, cutoff),
             Some(known) => changed(known, fresh, &vanished),
@@ -262,6 +280,19 @@ mod tests {
     use nypi_board_proto::TraceStatus;
 
     use super::*;
+
+    /// Disconnected subscribers incur no allocation proportional to daemon uptime.
+    #[test]
+    fn idle_hints_do_not_collect_ids() {
+        let feed = TraceFeed::new();
+        let mut ids = HashSet::new();
+        for n in 0..10_000 {
+            let change =
+                Change::Committed { log: nypi_core::board_link::CommittedLog::Activation, ids: vec![format!("a-{n}")] };
+            assert!(!moved(&feed, &change, &mut ids));
+        }
+        assert_eq!(ids.capacity(), 0);
+    }
 
     fn trace(id: &str, started: &str, duration_ms: u64, status: TraceStatus) -> TraceSummary {
         TraceSummary { id: id.into(), started_at: started.into(), duration_ms, status, ..Default::default() }

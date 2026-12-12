@@ -1141,6 +1141,54 @@ impl<S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin> Events<S>
     }
 }
 
+/// An independent subscriber may keep the old snapshot hot during sleep. Reopening still
+/// reads canonical files before its first event, including a report moved into the archive.
+#[tokio::test]
+async fn reconnect_reads_the_settled_task_and_turn_before_sending_the_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths { home: dir.path().to_owned() };
+    let (_board, client) = hosted_board(dir.path(), Duration::from_secs(3600)).await;
+    let at = chrono::Utc::now().to_rfc3339();
+    let id = "t-reconnect";
+    append_line(
+        &paths.ledger(),
+        &json!({"event":"created","task":id,"at":at,"goal":"Check the report","prompt":"check","owner":"lucia","origin":"cli","sessionId":"s","cwd":"/","pid":0}),
+    );
+    let open = || async {
+        Events { stream: client.get("/api/live?chat=1").send().await.unwrap().bytes_stream(), buffer: String::new() }
+    };
+    let complete = |events: &[(String, Value)]| events.iter().any(|(k, _)| k == "chat");
+    let mut other = open().await;
+    assert!(other.until(Duration::from_secs(5), complete).await.is_some());
+    let mut sleeping = open().await;
+    sleeping.until(Duration::from_secs(5), complete).await.unwrap();
+    drop(sleeping);
+    append_line(&paths.ledger(), &json!({"event":"workspace","task":id,"at":at,"workspace":"10-workspaces/check"}));
+    append_line(&paths.ledger(), &json!({"event":"state","task":id,"at":at,"state":"done","note":"Done"}));
+    append_line(
+        &paths.chat_turns(),
+        &json!({"at":at,"turnId":"c-offline","origin":"principalStimulus","replyText":"Done."}),
+    );
+    let vault = nypi_vault::vault::Vault::open(&paths.vault()).unwrap();
+    vault.write("10-workspaces/check/report.md", "Archived result", nypi_vault::vault::WriteMode::Replace).unwrap();
+    vault.archive("10-workspaces/check", "2026-01").unwrap();
+    let mut resumed = open().await;
+    let events = resumed.until(Duration::from_secs(5), complete).await.unwrap();
+    let first = &events.iter().find(|(k, _)| k == "now").unwrap().1["now"];
+    assert!(first["graph"].as_array().unwrap().iter().any(|r| r["id"] == id && r["state"] == "done"));
+    assert!(
+        events.iter().find(|(k, _)| k == "chat").unwrap().1["chat"]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["turnId"] == "c-offline")
+    );
+    let report: Value = client.json("/api/task/t-reconnect/report?round=0").await;
+    let detail: Value = client.json("/api/task/t-reconnect").await;
+    assert_eq!(report["text"], "Archived result");
+    assert_eq!(detail["report"], "Archived result");
+}
+
 /// Whether a stream's events hold chat's view with turn `id`, and a trace of that turn.
 fn told_of_turn(read: &[(String, Value)], id: &str) -> bool {
     // Whole as the stream opened, or among the turns that changed since (decision D127).

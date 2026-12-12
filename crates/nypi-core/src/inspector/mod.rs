@@ -41,6 +41,7 @@ mod guard;
 mod judge;
 mod policy;
 mod shell;
+pub(crate) use shell::is_check_command;
 
 pub use alerts::{Alert, AlertLevel};
 pub use approval::{Approval, ApprovalEvent, ApprovalRequest, ExternalDecision, call_summary};

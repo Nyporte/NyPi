@@ -243,6 +243,8 @@ const FINDINGS_START: &str = "# Findings\n\nWhat this task has established so fa
 /// How a task came out, as the principal reviews it.
 #[derive(Clone, Debug)]
 pub struct Settlement {
+    /// The provider ended normally and the specialist reported Done.
+    clean: bool,
     pub status: RunStatus,
     pub answer: String,
     /// What the report cites, checked by the harness, in one line.
@@ -259,9 +261,15 @@ impl Settlement {
                 } else {
                     sources.trim().to_string()
                 };
-                Settlement { status: outcome.status.clone(), answer: outcome.answer.clone(), evidence }
+                Settlement {
+                    clean: outcome.clean_done(),
+                    status: outcome.status.clone(),
+                    answer: outcome.answer.clone(),
+                    evidence,
+                }
             }
             Err(error) => Settlement {
+                clean: false,
                 status: RunStatus { kind: StatusKind::Failed, text: error.clone(), synthesized: true },
                 answer: String::new(),
                 evidence: "The run ended in an error before it could report.".into(),
@@ -409,7 +417,19 @@ impl TaskPool {
         let base = format!("{}/{day}-{}", nypi_vault::vault::WORKSPACES, nypi_vault::vault::slug(&brief.name()));
         let mut path = base.clone();
         let mut number = 1;
-        while vault.vault().resolve(&path).is_ok_and(|resolved| resolved.exists()) {
+        // A chat link keeps this name after archiving. Reserve a fresh directory atomically so
+        // concurrent tasks with the same brief also keep separate reports.
+        use std::os::unix::fs::DirBuilderExt;
+        loop {
+            let stored = vault.vault().stored_path(&path).ok()?;
+            if stored == path {
+                let dir = vault.vault().resolve(&path).ok()?;
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return None,
+                }
+            }
             number += 1;
             path = format!("{base}-{number}");
         }
@@ -952,20 +972,6 @@ impl TaskPool {
                 run.reported = now;
             }
         }
-        // A specialist's run adds to its experience log (principle B2).
-        if let Some(name) = &review.brief.specialist
-            && let Ok(specialist) = self.specialist(name)
-            && let Err(error) = specialist.record_experience(
-                task,
-                &review.settlement.status,
-                &crate::shared::live_scrubber(&self.0.own.paths().home),
-            )
-        {
-            self.0.own.inspector().alert(crate::inspector::Alert::new(
-                crate::inspector::AlertLevel::Warning,
-                format!("{name}: could not update the experience log: {error}"),
-            ));
-        }
         Some(review)
     }
 
@@ -1068,16 +1074,40 @@ impl TaskPool {
         })
     }
 
-    /// Whether the task is working (again): it was started, or sent back, and has not settled.
-    pub fn is_working(&self, task: &str) -> bool {
-        self.0.runs.lock().unwrap().get(&TaskId(task.to_string())).is_some_and(|run| run.settled.is_none())
+    /// A later round proves the Principal sent this one back, even if that later round has settled.
+    pub fn continued_after(&self, task: &str, round: u32) -> bool {
+        self.0.runs.lock().unwrap().get(&TaskId(task.to_string())).is_some_and(|run| run.round > round)
+    }
+
+    /// Accept this particular round once. A stale review cannot release or teach from its successor.
+    pub fn accept_round(&self, task: &str, round: u32) {
+        let id = TaskId(task.to_owned());
+        let run = {
+            let mut runs = self.0.runs.lock().unwrap();
+            if !runs.get(&id).is_some_and(|r| r.round == round && r.settled.is_some()) {
+                return;
+            }
+            runs.remove(&id).expect("checked under the same lock")
+        };
+        if let Some(settled) = run.settled.filter(|s| s.clean)
+            && let Some(name) = run.brief.specialist
+            && let Ok(specialist) = self.specialist(&name)
+            && let Err(error) = specialist.record_experience(
+                &id,
+                round,
+                &settled.status,
+                &crate::shared::live_scrubber(&self.0.own.paths().home),
+            )
+        {
+            self.warn(format!("{name}: could not update the experience log: {error}"));
+        }
     }
 
     /// The principal is through with a task: its runtime beside the conversation's is let go.
-    pub fn release(&self, task: &str) {
+    pub fn release(&self, task: &str, round: u32) {
         let mut runs = self.0.runs.lock().unwrap();
         let id = TaskId(task.to_string());
-        if runs.get(&id).is_some_and(|run| run.settled.is_some()) {
+        if runs.get(&id).is_some_and(|run| run.round == round && run.settled.is_some()) {
             runs.remove(&id);
         }
     }

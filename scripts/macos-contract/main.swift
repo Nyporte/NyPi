@@ -201,3 +201,17 @@ if failures.isEmpty {
         + failures.map { "  - \($0)" }.joined(separator: "\n") + "\n").utf8))
     exit(1)
 }
+
+/// A reconnect reports the proactive turn received during sleep once, including after relaunch.
+do {
+    func proactive(_ id: String, _ at: String) -> ChatTurnEntry {
+        ChatTurnEntry(["turnId": id, "at": at, "origin": "principalStimulus", "skipped": false, "replyText": "Done"])!
+    }
+    let first = proactive("c-1", "2026-01-01T10:00:00Z")
+    let offline = proactive("c-2", "2026-01-01T11:00:00Z")
+    var receipts = TurnReceipts(saved: nil)
+    precondition(receipts.observe([first]).isEmpty)
+    var resumed = TurnReceipts(saved: receipts.saved)
+    precondition(resumed.observe([first, offline]).map(\.id) == ["c-2"])
+    precondition(resumed.observe([offline]).isEmpty)
+}

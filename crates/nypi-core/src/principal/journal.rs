@@ -286,6 +286,9 @@ pub struct ActivationLine {
     pub kind: String,
     pub topic: String,
     pub summary: String,
+    /// The tasks linked by a review, in host order. Older rows resolve these from the story.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reviewed_tasks: Vec<String>,
     /// The causal trace the activation is of (decision D121); None in lines written before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
@@ -453,6 +456,11 @@ impl Logs {
             topic: activation.topic.clone(),
             summary,
             trace_id: Some(activation.trace_id.clone()),
+            reviewed_tasks: if state == "created" {
+                activation.trigger.settled_tasks().into_iter().map(|s| s.ledger_id().to_owned()).collect()
+            } else {
+                Vec::new()
+            },
         };
         let clean = self.clean(&line).ok_or_else(|| io::Error::other("cannot serialize activation index"))?;
         let index = self.paths.activations_index();

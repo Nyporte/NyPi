@@ -167,7 +167,7 @@ async fn without_specialists_there_is_no_delegate_tool() {
 
 /// The Principal may start a task on a specialist (decision D129): the task's runtime is the
 /// specialist's, with its instructions and tools, the task is the specialist's in the ledger,
-/// and its settlement adds to the specialist's experience.
+/// and only an accepted round adds to the specialist's experience.
 #[tokio::test]
 async fn a_task_of_the_pool_may_be_a_specialists() {
     use nypi_core::pulse::PulseSource;
@@ -180,7 +180,10 @@ async fn a_task_of_the_pool_may_be_a_specialists() {
     std::fs::write(dir.join("profile.json"), r#"{"kind":"native","description":"Analyses data.","tools":["read"]}"#)
         .unwrap();
     std::fs::write(dir.join("instructions.md"), "Show your numbers.").unwrap();
-    let faux = FauxProvider::new(vec![FauxResponse::text("The sum is 5.\n\nDone: summed the numbers.")]);
+    let faux = FauxProvider::new(vec![
+        FauxResponse::text("The sum is 5.\n\nDone: summed the numbers."),
+        FauxResponse::text("Done: verified the revised total."),
+    ]);
     let (worker, mut events) = nypi_core::worker::spawn(runtime(home.path(), work.path(), &faux));
     let pool = TaskPool::new(worker, 2, None);
     let brief =
@@ -206,7 +209,23 @@ async fn a_task_of_the_pool_may_be_a_specialists() {
     assert_eq!(task.owner, "analyst");
     let review = pool.settled(&begun.task, &Ok(outcome)).unwrap();
     assert_eq!(review.task, begun.task);
-    assert!(specialist::find(&paths, work.path(), "analyst").unwrap().experience().contains("summed the numbers"));
+    let profile = specialist::find(&paths, work.path(), "analyst").unwrap();
+    assert!(profile.experience().is_empty(), "settlement is awaiting review");
+    let (next, _) =
+        pool.continue_task(&begun.task.0, "Verify the total", 2, PulseSource::module("test"), None).await.unwrap();
+    let outcome = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
+        if let WorkerEvent::Settled { outcome, .. } = event {
+            break outcome;
+        }
+    };
+    let revised = pool.settled(&begun.task, &outcome).unwrap();
+    assert_eq!(revised.round, next);
+    pool.accept_round(&begun.task.0, review.round);
+    assert!(profile.experience().is_empty(), "the rejected round cannot teach or release its successor");
+    pool.accept_round(&begun.task.0, next);
+    let lessons = profile.experience();
+    assert!(lessons.contains("verified the revised total") && !lessons.contains("summed the numbers"), "{lessons}");
 
     // An external profile cannot carry a task: the brief is refused with the way forward.
     let old = specialist::create(&paths, "cli").unwrap();

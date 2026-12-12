@@ -308,7 +308,7 @@ async fn a_direct_delivery_is_linked_to_its_task_by_ids() {
     let reads = ReadCache::new();
     let store = Store::open(&reads, &run.paths, now).unwrap();
     let index = store.turn_index[&told.turn_id];
-    let linked = &store.delivered[&index];
+    let linked = store.delivery(index).unwrap();
     assert_eq!((linked.task.as_str(), linked.line), (run.task.id.0.as_str(), Some(line)));
     assert_eq!(store.parent(&Node::Turn(index)), Some(Node::Task(run.task.id.0.clone())));
     assert_eq!(store.trace_of(&told.turn_id).as_deref(), Some(trace.as_str()));

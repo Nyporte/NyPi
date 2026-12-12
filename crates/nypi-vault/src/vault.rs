@@ -168,6 +168,40 @@ impl Vault {
         Ok(path)
     }
 
+    /// Follow a historical workspace reference across its archive rename. A missing note in
+    /// an active workspace stays missing. Every candidate goes through the usual path checks.
+    pub fn stored_path(&self, path: &str) -> Result<String, VaultError> {
+        let relative = self.relative(&self.resolve(path)?);
+        let Some(suffix) = relative.strip_prefix("10-workspaces/") else {
+            return Ok(relative);
+        };
+        let (workspace, rest) = suffix.split_once('/').unwrap_or((suffix, ""));
+        if self
+            .resolve(&format!("{WORKSPACES}/{workspace}"))?
+            .try_exists()
+            .map_err(|e| VaultError::Io(e.to_string()))?
+        {
+            return Ok(relative);
+        }
+        let mut found = None;
+        let months = match self.list(ARCHIVE) {
+            Err(VaultError::NotFound(_)) => return Ok(relative),
+            other => other?,
+        };
+        for month in months.into_iter().filter(|e| e.is_dir) {
+            let candidate = format!("{}/{workspace}", month.path);
+            if self.resolve(&candidate)?.try_exists().map_err(|e| VaultError::Io(e.to_string()))? {
+                if found.is_some() {
+                    return Err(VaultError::Refused("ambiguous archived workspace".into()));
+                }
+                let path = if rest.is_empty() { candidate } else { format!("{candidate}/{rest}") };
+                self.resolve(&path)?;
+                found = Some(path);
+            }
+        }
+        Ok(found.unwrap_or(relative))
+    }
+
     /// A note's text.
     pub fn read(&self, relative: &str) -> Result<String, VaultError> {
         let path = self.resolve(relative)?;
@@ -387,29 +421,32 @@ impl Vault {
     /// Every Markdown note under `folder` (the whole vault when empty), with when it last changed,
     /// by path: the one listing of notes, whoever shows them. A folder that is not there has none.
     pub fn note_files(&self, folder: &str) -> Vec<NoteFile> {
+        self.try_note_files(folder).unwrap_or_default()
+    }
+
+    /// A failed enumeration cannot prove a previously indexed note was removed.
+    pub fn try_note_files(&self, folder: &str) -> Result<Vec<NoteFile>, VaultError> {
         let mut found = Vec::new();
-        let Ok(start) = self.resolve(folder) else { return found };
+        let start = self.resolve(folder)?;
         let mut pending = vec![start];
         while let Some(dir) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.filter_map(Result::ok) {
+            let entries = std::fs::read_dir(&dir).map_err(|e| io("list", &dir, e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| io("list", &dir, e))?;
                 if entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| io("stat", &path, e))?;
                 if meta.is_dir() {
                     pending.push(path);
-                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                } else if meta.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
                     found.push(NoteFile { path: self.relative(&path), modified: meta.modified().ok() });
                 }
             }
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
-        found
+        Ok(found)
     }
 }
 
@@ -622,7 +659,7 @@ mod tests {
         vault.write("10-workspaces/new/note.md", "private", WriteMode::Replace).unwrap();
         vault.write("10-workspaces/new/note.md", "more", WriteMode::Append).unwrap();
         vault.attach("shot.png", b"one").unwrap();
-        crate::index::VaultIndex::default().save(&vault).unwrap();
+        crate::index::VaultIndex::open(&vault).unwrap();
         let mode = |path: &str| std::fs::metadata(vault.root().join(path)).unwrap().permissions().mode() & 0o777;
         for file in ["10-workspaces/new/note.md", "attachments/shot.png", crate::index::INDEX_FILE] {
             assert_eq!(mode(file), 0o600, "{file}");

@@ -134,6 +134,26 @@ impl Pass {
     }
 }
 
+/// Keep daily totals and chronological positions as the canonical pass log advances.
+#[derive(Default)]
+struct Passes {
+    records: std::sync::Arc<Vec<Pass>>,
+    days: std::collections::BTreeMap<chrono::NaiveDate, (usize, u64, f64)>,
+}
+impl crate::jsonl::LogFold for Passes {
+    fn apply(&mut self, line: &str, _: u64) {
+        if let Ok(pass) = serde_json::from_str::<Pass>(line) {
+            if let Some(at) = parse(&pass.at) {
+                let total = self.days.entry(at.with_timezone(&chrono::Local).date_naive()).or_default();
+                total.0 += 1;
+                total.1 = total.1.saturating_add(pass.tokens);
+                total.2 += pass.cost;
+            }
+            std::sync::Arc::make_mut(&mut self.records).push(pass);
+        }
+    }
+}
+
 pub struct PassLog {
     path: PathBuf,
 }
@@ -154,7 +174,7 @@ impl PassLog {
     /// Every pass, oldest first, as a snapshot shared with other readers: only what was
     /// appended since this process last read the log is parsed (jsonl.rs).
     pub fn passes(&self) -> std::sync::Arc<Vec<Pass>> {
-        crate::jsonl::Folded::shared(&self.path).last_good(crate::jsonl::Records::snapshot)
+        crate::jsonl::Folded::shared(&self.path).last_good(|s: &Passes| s.records.clone())
     }
 
     pub fn load(&self) -> Vec<Pass> {
@@ -164,27 +184,20 @@ impl PassLog {
     /// Passes and tokens since local midnight, of every kind. A count to show, never a limit:
     /// nothing holds a review back for what the day already holds (decision D146).
     pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
-        Self::count_today(&self.passes(), now)
+        crate::jsonl::Folded::shared(&self.path).last_good(|s: &Passes| {
+            let (n, tokens, _) =
+                s.days.get(&now.with_timezone(&chrono::Local).date_naive()).copied().unwrap_or_default();
+            (n, tokens)
+        })
     }
 
-    /// Today's count for readers which surface a pass-log error.
-    pub fn try_today(&self, now: DateTime<Utc>) -> std::io::Result<(usize, u64)> {
-        Ok(Self::count_today(crate::jsonl::records::<Pass>(&self.path)?.as_slice(), now))
-    }
-
-    fn count_today(passes: &[Pass], now: DateTime<Utc>) -> (usize, u64) {
-        let midnight = now.with_timezone(&chrono::Local).date_naive();
-        let mut count = 0usize;
-        let mut tokens = 0u64;
-        for pass in passes.iter() {
-            if DateTime::parse_from_rfc3339(&pass.at)
-                .is_ok_and(|t| t.with_timezone(&chrono::Local).date_naive() == midnight)
-            {
-                count += 1;
-                tokens = tokens.saturating_add(pass.tokens);
-            }
-        }
-        (count, tokens)
+    /// The current day's totals and a bounded recent tail, from the same log position.
+    pub fn recent_day(&self, now: DateTime<Utc>, limit: usize) -> std::io::Result<(usize, f64, Vec<Pass>)> {
+        crate::jsonl::Folded::shared(&self.path).read(|s: &Passes| {
+            let (count, _, cost) =
+                s.days.get(&now.with_timezone(&chrono::Local).date_naive()).copied().unwrap_or_default();
+            (count, cost, s.records.iter().rev().take(limit).cloned().collect())
+        })
     }
 }
 
@@ -219,12 +232,11 @@ pub fn consolidate(paths: &Paths, archive_after_days: u64, now: DateTime<Utc>) -
         return found;
     }
     let Ok(vault) = nypi_vault::vault::Vault::open(&paths.vault()) else { return found };
-    let tasks = Ledger::new(paths.ledger()).load();
+    let ledger = Ledger::new(paths.ledger());
     let workspaces = vault.list(nypi_vault::vault::WORKSPACES).unwrap_or_default();
     for workspace in workspaces.into_iter().filter(|entry| entry.is_dir) {
-        let mut of_it =
-            tasks.values().filter(|task| task.workspace.as_deref() == Some(workspace.path.as_str())).peekable();
-        if of_it.peek().is_none() {
+        let Ok(of_it) = ledger.workspace_tasks(&workspace.path) else { continue };
+        if of_it.is_empty() {
             continue;
         }
         // Every round of the task is over, and the last of them long enough ago.

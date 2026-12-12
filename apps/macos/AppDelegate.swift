@@ -137,7 +137,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
         })
     }
 
+    private var nextPermissionCheck = Date.distantPast
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        notifier.refreshPermission()
+    }
+
     private func tick() {
+        // Also catch System Settings changes while the app lives only in the menu bar.
+        if Date() >= nextPermissionCheck {
+            nextPermissionCheck = Date().addingTimeInterval(60)
+            notifier.refreshPermission()
+        }
         notifier.show(home.takeNotices())
         let board = home.board
         if board == nil { bootstrap() }
@@ -200,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             lines.append(Words.node(name, trust: trust, state: state))
         }
         lines.append(Words.waiting(waiting.total))
-        status?.update(summary: lines, attention: waiting.total > 0)
+        status?.update(summary: lines, attention: waiting.total > 0, bannersDisabled: notifier.bannersDisabled)
     }
 
     // MARK: The window

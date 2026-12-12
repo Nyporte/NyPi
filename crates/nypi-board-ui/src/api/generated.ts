@@ -342,6 +342,8 @@ export type EvidenceEntry = {
 
 /** The evidence manifest as a person reads it (decisions D87, D159): each step the report cites, what it did, its call in a line and whole, and what came back, each cut in Rust. The Principal reads the same facts as text; nothing here is parsed from that text. */
 export type EvidenceManifest = {
+  /** The session exceeded the evidence size bound; no step was inspected. */
+  oversizedSessionBytes?: number,
   /** The cited steps, in the order first cited. */
   entries: Array<EvidenceEntry>,
   /** Tool results of the task's latest run, and how many of them changed files. */
@@ -1230,7 +1232,7 @@ export type TraceSummary = {
 
 /** One thing beneath a chat reply that opens in the inspector (decision D114). */
 export type TurnAttachment =
-  | { "kind": "report", taskId: string, title: string, hasReportMd: boolean, chars: number, }
+  | { "kind": "report", taskId: string, /** Historical report selected by a chat turn, when a later round exists. */ round?: number, title: string, hasReportMd: boolean, chars: number, }
   | { "kind": "evidence", taskId: string, verified: number, unknown: number, changes: number, uncheckedChange: boolean, }
   | { "kind": "vaultNote", path: string, label: string, }
   | { "kind": "artifact", artifactKind: string, label: string, target: string, }

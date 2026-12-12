@@ -16,7 +16,7 @@ use nypi_board_proto::{
 use nypi_core::config::{Paths, Settings};
 use nypi_core::goals::{Goal, GoalsFile, Term};
 use nypi_core::ledger::{TaskId, TaskRecord, TaskState};
-use nypi_core::principal::{self, ActivationEvent, DecisionJournal, Trigger};
+use nypi_core::principal::{self, ActivationEvent, Trigger};
 use nypi_core::read_model::activations::{self, Act};
 use nypi_core::read_model::traces::Store;
 use nypi_core::read_model::{Inputs, ReadCache, economics};
@@ -29,10 +29,6 @@ use super::failure::ReadError;
 pub const CHAT_TURNS: usize = 200;
 /// Notes listed per folder of the vault (`listed`).
 const NOTES_PER_FOLDER: usize = 200;
-
-pub(super) fn since_midnight(at: &str, midnight: DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&Utc) >= midnight)
-}
 
 /// The local day's start.
 pub(super) fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -114,14 +110,13 @@ pub(super) fn principal_card(
 ) -> PrincipalCard {
     let start = midnight(now);
     let status = principal::saved_status(paths).map(|saved| saved.status).unwrap_or_default();
-    let decisions = DecisionJournal::new(paths).snapshot();
     let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
     PrincipalCard {
         model: super::settings::principal_model(settings),
         active: status.active.as_ref().map(|view| card_of(reads, paths, view)),
         suspended: status.suspended.iter().map(|view| card_of(reads, paths, view)).collect(),
         queued: status.queued.iter().map(|view| card_of(reads, paths, view)).collect(),
-        decisions_today: decisions.iter().filter(|decision| since_midnight(&decision.at, start)).count() as u32,
+        decisions_today: activations::decisions_since(paths, start.timestamp_millis()) as u32,
         cost_today: spends.iter().map(|spend| spend.usage.cost).sum(),
         live: None,
     }
@@ -143,7 +138,7 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
     inputs.read(paths.ledger());
     let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).try_snapshot()?;
     // Read only: a board with no vault yet does not make one.
-    inputs.read(paths.vault().join(".index.jsonl"));
+    inputs.read(paths.vault().join(nypi_vault::vault::WORKSPACES));
     let vault = Vault::open_existing(&paths.vault()).ok();
     // Release the fold before opening any files referenced by a turn. The snapshot shares
     // the record vector so long replies and tool results need no intermediate copies.
@@ -197,19 +192,16 @@ pub(super) fn attachments(
     if let Some(stimulus) = &turn.stimulus {
         let mut tasks: Vec<TaskId> = stimulus.task_ids.iter().map(|id| TaskId(id.clone())).collect();
         if tasks.is_empty() && !stimulus.activation.is_empty() {
-            tasks = ledger
-                .values()
-                .filter(|task| task.spawned_by_activation.as_deref() == Some(stimulus.activation.as_str()))
-                .map(|task| task.id.clone())
-                .collect();
+            tasks = nypi_core::ledger::Ledger::new(paths.ledger()).spawned_by(&stimulus.activation);
         }
-        let mut reported_notes: Vec<String> = Vec::new();
+        let mut reported_notes: std::collections::HashMap<String, String> = Default::default();
         for id in tasks {
             let Some(record) = ledger.get(&id) else { continue };
-            let report_path = record
-                .workspace
-                .as_deref()
-                .map(|workspace| format!("{workspace}/{}", nypi_core::evidence::REPORT_FILE));
+            let round = stimulus.task_rounds.get(&id.0).copied().unwrap_or_else(|| {
+                super::traces::ms_of(&turn.at)
+                    .map_or(record.round, |at| nypi_core::ledger::Ledger::new(paths.ledger()).round_at(&id, at))
+            });
+            let report_path = vault.and_then(|v| nypi_core::evidence::report_path(v, record, round).ok().flatten());
             if let Some(path) = &report_path {
                 inputs.read(paths.vault().join(path));
             }
@@ -222,22 +214,28 @@ pub(super) fn attachments(
                 .and_then(|(path, vault)| vault.read(path).ok())
                 .filter(|text| !text.trim().is_empty());
             let active = matches!(record.state, TaskState::Planned | TaskState::Running);
-            if report.is_some() || (record.workspace.is_some() && !active) || record.note.chars().count() >= 120 {
+            if report.is_some()
+                || (round == record.round
+                    && ((record.workspace.is_some() && !active) || record.note.chars().count() >= 120))
+            {
                 if report.is_some()
                     && let Some(path) = &report_path
+                    && let Some(workspace) = &record.workspace
                 {
-                    reported_notes.push(path.clone());
+                    reported_notes.insert(format!("{workspace}/{}", nypi_core::evidence::REPORT_FILE), path.clone());
                 }
                 let chars = report.as_deref().unwrap_or(&record.note).chars().count();
                 out.push(TurnAttachment::Report {
                     task_id: id.0.clone(),
+                    round: report.is_some().then_some(round),
                     title: record.goal.lines().next().unwrap_or_default().chars().take(80).collect(),
                     has_report_md: report.is_some(),
                     chars: u32::try_from(chars).unwrap_or(u32::MAX),
                 });
             }
-            if let Some(steps) =
-                nypi_core::evidence::task_steps(reads, paths, &id).filter(|steps| !steps.steps.is_empty())
+            if round == record.round
+                && let Some(steps) = nypi_core::evidence::task_steps(reads, paths, &id)
+                    .filter(|steps| !steps.steps.is_empty() || steps.oversized_bytes.is_some())
             {
                 let cited_in = format!("{}\n{}", report.as_deref().unwrap_or_default(), record.note);
                 let manifest = nypi_core::evidence::manifest(&steps, &cited_in);
@@ -253,14 +251,18 @@ pub(super) fn attachments(
         }
         let named = |target: &str| {
             stimulus.artifacts.iter().any(|artifact| artifact.target == target)
-                || reported_notes.iter().any(|path| path == target)
+                || reported_notes.contains_key(target)
+                || reported_notes.values().any(|path| path == target)
         };
         if let Some(note) = stimulus.vault_ref.as_ref().filter(|note| !named(note)) {
             out.push(TurnAttachment::VaultNote { path: note.clone(), label: note_label(note) });
         }
         for artifact in &stimulus.artifacts {
             out.push(match artifact.kind.as_str() {
-                "vault" => TurnAttachment::VaultNote { path: artifact.target.clone(), label: artifact.label.clone() },
+                "vault" => TurnAttachment::VaultNote {
+                    path: reported_notes.get(&artifact.target).unwrap_or(&artifact.target).clone(),
+                    label: artifact.label.clone(),
+                },
                 kind => TurnAttachment::Artifact {
                     artifact_kind: kind.to_string(),
                     label: artifact.label.clone(),
@@ -424,9 +426,7 @@ pub(super) fn task_of(tool: &str, arguments: &serde_json::Value, started: Option
 /// `/api/activation/:id`, read once through the read model (decision D127).
 pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> std::io::Result<Option<ActivationDetail>> {
     let Some(act) = activations::try_act(reads, paths, id)? else { return Ok(None) };
-    let lines = nypi_vault::jsonl::records::<principal::ActivationLine>(&paths.activations_index())?;
-    let decisions = nypi_vault::jsonl::records::<principal::Decision>(&paths.decisions())?;
-    let row = activations::row_of(&act, &lines, &decisions, &activations::alive(paths));
+    let row = activations::indexed_row(paths, &act, &activations::alive(paths))?;
     Ok(Some(activation_detail_of(row, &act, |id| activations::act(reads, paths, id))))
 }
 
@@ -434,7 +434,7 @@ pub fn activation_detail(reads: &ReadCache, paths: &Paths, id: &str) -> std::io:
 /// in it without reading the logs again.
 pub fn activation_detail_in(store: &Store, id: &str) -> Option<ActivationDetail> {
     let act = store.act(id)?;
-    let row = activations::row_of(&act, &store.lines, &store.decisions, &store.alive);
+    let row = store.activation_row(&act);
     Some(activation_detail_of(row, &act, |id| store.act(id)))
 }
 
@@ -540,9 +540,7 @@ fn activation_detail_of(
 }
 
 /// A goal as the board shows it, with the tasks that served it.
-fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -> GoalCard {
-    let served: Vec<&TaskRecord> =
-        tasks.values().filter(|task| task.goal_id.as_deref() == Some(goal.id.as_str())).collect();
+fn goal_card(paths: &Paths, goal: &Goal, served: &[TaskRecord]) -> GoalCard {
     let project = goal.attribute("vault").map(|folder| folder.trim_end_matches('/').to_string());
     let plan =
         project.as_ref().map(|folder| format!("{folder}/plan.md")).filter(|plan| paths.vault().join(plan).is_file());
@@ -567,7 +565,7 @@ fn goal_card(paths: &Paths, goal: &Goal, tasks: &BTreeMap<TaskId, TaskRecord>) -
             .filter(|dir| !dir.is_empty())
             .map(|folder| nypi_board_proto::Focus { folder: folder.into(), device: None })
             .or_else(|| {
-                let mut newest_first = served.clone();
+                let mut newest_first: Vec<_> = served.iter().collect();
                 newest_first.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at));
                 newest_first.into_iter().find_map(|task| project_spot(paths, task))
             }),
@@ -601,7 +599,7 @@ fn project_spot(paths: &Paths, task: &TaskRecord) -> Option<nypi_board_proto::Fo
 
 /// The tasks of the home screen's tree under the goals they serve, in the tree's order; a
 /// task working for another stays with its parent's goal. Those that serve none come last.
-pub fn campaigns(paths: &Paths, graph: &[TaskNode], tasks: &BTreeMap<TaskId, TaskRecord>) -> Vec<GoalGroup> {
+pub fn campaigns(paths: &Paths, graph: &[TaskNode], ledger: &nypi_core::ledger::Ledger) -> Vec<GoalGroup> {
     let goals = GoalsFile::new(paths.goals()).goals();
     let mut groups: Vec<GoalGroup> = Vec::new();
     let mut loose = GoalGroup::default();
@@ -617,7 +615,10 @@ pub fn campaigns(paths: &Paths, graph: &[TaskNode], tasks: &BTreeMap<TaskId, Tas
         };
         match groups.iter_mut().find(|group| group.goal.as_ref().is_some_and(|card| card.id == goal.id)) {
             Some(group) => group.tasks.push(node.clone()),
-            None => groups.push(GoalGroup { goal: Some(goal_card(paths, goal, tasks)), tasks: vec![node.clone()] }),
+            None => groups.push(GoalGroup {
+                goal: Some(goal_card(paths, goal, &ledger.for_goal(&goal.id).unwrap_or_default())),
+                tasks: vec![node.clone()],
+            }),
         }
     }
     if !loose.tasks.is_empty() {
@@ -641,9 +642,12 @@ fn listed(mut notes: Vec<NoteFile>) -> Vec<NoteFile> {
 
 /// `/api/vault`: every goal (open first), and the notes of each folder of the vault. Before there
 /// is a vault its folders are empty, and looking makes none.
-pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> Result<VaultView, ReadError> {
-    let mut goals: Vec<GoalCard> =
-        GoalsFile::new(paths.goals()).goals().iter().map(|goal| goal_card(paths, goal, tasks)).collect();
+pub fn vault_view(paths: &Paths) -> Result<VaultView, ReadError> {
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger());
+    let mut goals = Vec::new();
+    for goal in GoalsFile::new(paths.goals()).goals() {
+        goals.push(goal_card(paths, &goal, &ledger.for_goal(&goal.id)?));
+    }
     goals.sort_by_key(|goal| goal.done);
     let vault = match Vault::open_existing(&paths.vault()) {
         Ok(vault) => Some(vault),
@@ -662,11 +666,46 @@ pub fn vault_view(paths: &Paths, tasks: &BTreeMap<TaskId, TaskRecord>) -> Result
     Ok(VaultView { goals, folders })
 }
 
+/// Search every indexed note, including custom folders and files outside the browse window.
+pub fn search_vault(reads: &ReadCache, paths: &Paths, query: &str) -> Result<Vec<VaultFolder>, ReadError> {
+    let vault = match Vault::open_existing(&paths.vault()) {
+        Ok(vault) => vault,
+        Err(VaultError::NotFound(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    // Hold one connection for this reader. Refresh reconciles Markdown written by other tools.
+    let shared = reads
+        .view(&paths.home, "vault-index", "", |_| {
+            Some(std::sync::Arc::new(std::sync::Mutex::new(None::<nypi_vault::index::VaultIndex>)))
+        })
+        .expect("always initialized");
+    let mut held = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let unread = |_| ReadError::Failed("vault search index could not be read".into());
+    match held.as_mut() {
+        Some(index) => index.refresh(&vault).map(|_| ()).map_err(unread)?,
+        None => *held = Some(nypi_vault::index::VaultIndex::open(&vault).map_err(unread)?),
+    }
+    let hits = held.as_mut().expect("opened above").search_current(&vault, query, 200, None).map_err(unread)?;
+    drop(held);
+    let mut folders: Vec<VaultFolder> = Vec::new();
+    for hit in hits {
+        let name = hit.path.split_once('/').map_or("", |(folder, _)| folder);
+        let pos = folders.iter().position(|f| f.name == name).unwrap_or_else(|| {
+            folders.push(VaultFolder { name: name.to_owned(), notes: Vec::new() });
+            folders.len() - 1
+        });
+        let modified = vault.resolve(&hit.path)?.metadata()?.modified()?;
+        folders[pos].notes.push(super::records::vault_note(NoteFile { path: hit.path, modified: Some(modified) }));
+    }
+    Ok(folders)
+}
+
 /// `/api/vault?path=…`: one note, as the vault's own checks allow it read.
 pub fn vault_note(paths: &Paths, relative: &str, scrubber: &SecretScrubber) -> Result<VaultNoteText, ReadError> {
     let vault = Vault::open_existing(&paths.vault())?;
-    let text = vault.read(relative)?;
-    let modified = std::fs::metadata(vault.resolve(relative)?)
+    let located = vault.stored_path(relative)?;
+    let text = vault.read(&located)?;
+    let modified = std::fs::metadata(vault.resolve(&located)?)
         .and_then(|meta| meta.modified())
         .map(|at| DateTime::<Utc>::from(at).to_rfc3339())
         .unwrap_or_default();
@@ -699,6 +738,20 @@ mod tests {
         assert!(kept.windows(2).all(|pair| pair[0].path < pair[1].path), "by path");
         notes.truncate(NOTES_PER_FOLDER);
         assert_eq!(listed(notes.clone()), notes, "within the bound, as it is");
+    }
+
+    /// Browsing caps a folder, while lexical search sees even its oldest note's body.
+    #[test]
+    fn vault_search_reaches_past_the_browse_window() {
+        let home = Home::new();
+        let vault = Vault::open(&home.paths.vault()).unwrap();
+        for n in 0..=NOTES_PER_FOLDER {
+            let body = if n == 0 { "needleplatypus" } else { "daily log" };
+            vault.write(&format!("00-inbox/{n}.md"), body, nypi_vault::vault::WriteMode::Replace).unwrap();
+        }
+        let results = search_vault(&ReadCache::new(), &home.paths, "needleplatypus").unwrap();
+        assert_eq!(results[0].notes[0].path, "00-inbox/0.md");
+        assert_eq!(listed(vault.note_files("00-inbox")).len(), NOTES_PER_FOLDER);
     }
 
     /// A goal's spot is where its newest task worked in a project folder: a remote one reads as
@@ -736,13 +789,37 @@ mod tests {
             attributes: Vec::new(),
             line: 0,
         };
-        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, Some(remote));
+        assert_eq!(
+            goal_card(
+                &home.paths,
+                &shop,
+                &tasks.values().filter(|r| r.goal_id.as_deref() == Some(&shop.id)).cloned().collect::<Vec<_>>()
+            )
+            .spot,
+            Some(remote)
+        );
         // The folder the goal names comes first.
         shop.attributes.push(("dir".into(), "~/code/shop".into()));
-        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, Some(local("~/code/shop")));
+        assert_eq!(
+            goal_card(
+                &home.paths,
+                &shop,
+                &tasks.values().filter(|r| r.goal_id.as_deref() == Some(&shop.id)).cloned().collect::<Vec<_>>()
+            )
+            .spot,
+            Some(local("~/code/shop"))
+        );
         shop.attributes.clear();
         tasks.retain(|id, _| id.0 == "t-root");
-        assert_eq!(goal_card(&home.paths, &shop, &tasks).spot, None);
+        assert_eq!(
+            goal_card(
+                &home.paths,
+                &shop,
+                &tasks.values().filter(|r| r.goal_id.as_deref() == Some(&shop.id)).cloned().collect::<Vec<_>>()
+            )
+            .spot,
+            None
+        );
     }
 
     /// A task's session with one command and its check, for the evidence manifest.
@@ -814,6 +891,7 @@ mod tests {
             [
                 TurnAttachment::Report {
                     task_id: "t-1".into(),
+                    round: Some(0),
                     title: "Run the tests".into(),
                     has_report_md: true,
                     chars: 21
@@ -892,6 +970,29 @@ mod tests {
         std::fs::copy(&written, later(&one)).unwrap();
         let evidenced = chat_view_shared(&reads, &one.paths, 50).unwrap();
         assert_eq!((report(&evidenced), evidence(&evidenced)), (Some(true), true));
+        // A later round and an archive rename both preserve the report this turn announced.
+        let vault = Vault::open_existing(&one.paths.vault()).unwrap();
+        std::fs::rename(
+            one.paths.vault().join("10-workspaces/tests/report.md"),
+            one.paths.vault().join("10-workspaces/tests/report.round-0.md"),
+        )
+        .unwrap();
+        vault.write("10-workspaces/tests/report.md", "Round one", nypi_vault::vault::WriteMode::Replace).unwrap();
+        one.append(
+            &one.paths.ledger(),
+            &json!({"event":"reopened","task":"t-1","at":one.ago(1),"round":1,"prompt":"again","pid":0}).to_string(),
+        );
+        vault.archive("10-workspaces/tests", "2026-11").unwrap();
+        let saved = chat_view_shared(&reads, &one.paths, 50).unwrap();
+        assert!(matches!(
+            &saved.turns[0].attachments[0],
+            TurnAttachment::Report { round: Some(0), has_report_md: true, .. }
+        ));
+        let record = nypi_core::ledger::Ledger::new(one.paths.ledger()).get(&TaskId("t-1".into())).unwrap();
+        for (round, expected) in [(0, "The tests pass [t1]."), (1, "Round one")] {
+            let path = nypi_core::evidence::report_path(&vault, &record, round).unwrap().unwrap();
+            assert_eq!(vault.read(&path).unwrap().trim(), expected);
+        }
         let theirs = chat_view_shared(&reads, &two.paths, 50).unwrap();
         assert_eq!((report(&theirs), evidence(&theirs)), (Some(false), false), "the other home's view is its own");
     }
@@ -935,6 +1036,7 @@ mod tests {
             of("c-direct"),
             [TurnAttachment::Report {
                 task_id: "t-done".into(),
+                round: Some(0),
                 title: "Write report".into(),
                 has_report_md: true,
                 chars: 18

@@ -467,7 +467,16 @@ pub struct ChatTurn {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TurnAttachment {
     /// A task's report: its `report.md`, or its final reply.
-    Report { task_id: String, title: String, has_report_md: bool, chars: u32 },
+    Report {
+        task_id: String,
+        /// Historical report selected by a chat turn, when a later round exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        round: Option<u32>,
+        title: String,
+        has_report_md: bool,
+        chars: u32,
+    },
     /// The evidence manifest the harness drew from a task's session.
     Evidence { task_id: String, verified: u32, unknown: u32, changes: u32, unchecked_change: bool },
     /// A note in the vault.

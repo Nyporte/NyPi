@@ -172,12 +172,11 @@ stitches them from the planes' logs (§3).
 
 ### 2.4 Work (`/work`) and a task (`/task/:id`)
 
+- Work groups tasks under their campaign goal. Open tasks and tasks awaiting review stay visible through bursts of completed work. The 40-task cap applies to recent settled history.
 - **Active Pool:** a card per running task with what it is for, its id, Worker, place, and cost; its step, a
   running command's output tail (its last lines, scrubbed), the tool calls so far, its Context gauge, and *Steer*,
-  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Below it what waits or is blocked
-  (*等待与未结*): every task that has not ended, one that stalled or lost its process included, however long ago it
-  last moved (decision D152). A waiting
-  task says the schedules it counts on to bring the agent back, by id (*等待定时任务 s-1、s-2*): a task waits on
+  *Interrupt Tool* (cuts short only the call under way), and *Stop*. Each goal also lists its waiting, blocked
+  and interrupted tasks regardless of their age. Work without a goal appears under *其他任务*. A waiting task says the schedules it counts on to bring the agent back, by id (*等待定时任务 s-1、s-2*): a task waits on
   nothing else (decision D150).
 - **Goals & Campaigns:** each goal with its horizon and due date, its campaign (`10-projects/<slug>/plan.md`), and its
   tasks, with the activation that started each.
@@ -201,13 +200,19 @@ stitches them from the planes' logs (§3).
 - A task's steps and its whole carry their tokens as the read model splits them (D121: uncached input, cache reads,
   cache writes, output, and cost, `usage`), shown as input with the share cached, output, and cost.
 
+A report link identifies its task and round. The board resolves it under the active workspace or the monthly archive.
+Evidence identifies a successful read of the changed file or a successful test/check in its folder. An oversized
+session shows its byte count. The live stream sends current snapshots on every connection. An idle trace feed
+retains no changed ids. NyPi.app keeps recent proactive-turn receipts across reconnects and offers system
+notification settings in its menu when macOS disables banners.
+
 ### 2.5 Brain (`/brain`)
 
 What Lucia knows and believes, read only (`/api/brain/*`):
 
 - **Vault:** notes by folder with a filter; a note opens beside the list (`?path=`), its `[[links]]` followed in
   place. With none asked for, a wide window opens the note changed last, found in the list the view reads (of each
-  folder, the 200 notes changed last).
+  folder, the 200 notes changed last). Typing a query searches the full vault with FTS5 via `/api/brain/vault?q=…`, including note bodies and custom folders.
 - **Memory:** what Lucia remembers, searched and sorted by when, how important, or how often recalled; a sensitive
   one shows that it exists, not its text.
 - **Portrait:** what Lucia has learned about the user, by category, each trait with the user's own words it

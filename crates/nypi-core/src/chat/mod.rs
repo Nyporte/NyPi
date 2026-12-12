@@ -51,6 +51,7 @@ use crate::worker::{self, WorkerEvent, WorkerHandle};
 
 mod history;
 mod log;
+pub use log::TurnKeys;
 mod marker;
 mod render;
 mod state;
@@ -573,7 +574,7 @@ fn start_planes(
                         // A task settles on a bus thread of its own, out of chat's hearing: its
                         // result reaches chat's context from here.
                         note(settled_note(&review.settlement.status, &review.settlement.answer));
-                        pool.release(&review.task.0)
+                        pool.accept_round(&review.task.0, review.round)
                     }
                     None => {}
                 }

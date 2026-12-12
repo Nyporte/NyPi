@@ -697,6 +697,8 @@ impl ReadCache {
                 self.counters.views_shared.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(value.clone()));
             }
+            // Release stale snapshots before advancing their copy-on-write log folds.
+            views.remove(&key);
         }
         let mut inputs = Inputs::default();
         let Some(value) = build(&mut inputs)? else { return Ok(None) };

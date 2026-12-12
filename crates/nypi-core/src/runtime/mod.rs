@@ -220,6 +220,15 @@ pub struct RunOutcome {
     pub citations: crate::citations::Citations,
 }
 
+impl RunOutcome {
+    /// A status attached to an aborted or failed request cannot become specialist experience.
+    pub fn clean_done(&self) -> bool {
+        self.final_stop == Some(StopReason::Stop)
+            && self.error.is_none()
+            && self.status.kind == status::StatusKind::Done
+    }
+}
+
 /// Closes a runtime's thread on the pulse bus when the runtime is dropped, so the modules that
 /// listen there (thinking, recall on drafts, chat) stop instead of waiting on a bus that other
 /// threads keep alive.

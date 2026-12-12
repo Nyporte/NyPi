@@ -21,6 +21,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private weak var actions: StatusActions?
     private var summary: [String] = ["NyPi"]
+    private var bannersDisabled = false
     private var attention = false
 
     /// The attention dot, as fractions of the icon's square (y down), where the mark's level stick
@@ -38,7 +39,8 @@ final class StatusItem: NSObject, NSMenuDelegate {
         update(summary: summary, attention: false)
     }
 
-    func update(summary: [String], attention: Bool) {
+    func update(summary: [String], attention: Bool, bannersDisabled: Bool = false) {
+        self.bannersDisabled = bannersDisabled
         self.summary = summary
         self.attention = attention
         item.button?.image = attention ? StatusItem.attentionImage : StatusItem.plainImage
@@ -83,6 +85,13 @@ final class StatusItem: NSObject, NSMenuDelegate {
             menu.addItem(entry)
         }
         menu.addItem(.separator())
+        if bannersDisabled {
+            let status = NSMenuItem(title: Words.notificationsDisabled, action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+            add(menu, Words.enableNotifications, #selector(notificationSettings), "")
+            menu.addItem(.separator())
+        }
         add(menu, Words.openNyPi, #selector(open), "o")
         add(menu, Words.newMessage, #selector(newMessage), "n")
         let hotKey = add(menu, Words.globalShortcut(HotKey.label), #selector(toggleHotKey), "")
@@ -102,6 +111,12 @@ final class StatusItem: NSObject, NSMenuDelegate {
         entry.target = self
         menu.addItem(entry)
         return entry
+    }
+
+    @objc private func notificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func open() { actions?.openWindow() }

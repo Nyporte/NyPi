@@ -23,7 +23,7 @@ pub const QUERY_EMBED_TIMEOUT: Duration = Duration::from_secs(3);
 /// The vault with its index, as the tools and the runtime share it.
 pub struct VaultStore {
     vault: Vault,
-    index: Mutex<VaultIndex>,
+    index: Mutex<Option<VaultIndex>>,
     embeddings: Option<Arc<dyn Embed>>,
     /// Set while a search's catch-up runs in the background, so searches do not stack them.
     catching_up: AtomicBool,
@@ -33,8 +33,22 @@ impl VaultStore {
     /// Open the vault at `root` (made when missing) and read its index.
     pub fn open(root: &Path, embeddings: Option<Arc<dyn Embed>>) -> Result<Arc<VaultStore>, VaultError> {
         let vault = Vault::open(root)?;
-        let index = Mutex::new(VaultIndex::open(&vault));
+        let index = Mutex::new(VaultIndex::open(&vault).ok());
         Ok(Arc::new(VaultStore { vault, index, embeddings, catching_up: AtomicBool::new(false) }))
+    }
+
+    /// Drop an unusable cache so the next lookup reconciles every canonical change. A failed
+    /// index update after a successful append must never ask the caller to append it again.
+    fn indexed<R>(&self, use_index: impl FnOnce(&mut VaultIndex) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        let mut held = self.index.lock().unwrap();
+        if held.is_none() {
+            *held = Some(VaultIndex::open(&self.vault)?);
+        }
+        let result = use_index(held.as_mut().expect("opened above"));
+        if result.is_err() {
+            *held = None;
+        }
+        result
     }
 
     pub fn vault(&self) -> &Vault {
@@ -44,7 +58,7 @@ impl VaultStore {
     /// Write a note and take it into the index at once.
     pub fn write(&self, path: &str, content: &str, mode: WriteMode) -> Result<String, VaultError> {
         let written = self.vault.write(path, content, mode)?;
-        self.index.lock().unwrap().note_written(&self.vault, &written);
+        let _ = self.indexed(|index| index.note_written(&self.vault, &written));
         Ok(written)
     }
 
@@ -68,42 +82,42 @@ impl VaultStore {
             }
             std::fs::rename(&old, &new).map_err(|error| VaultError::Io(format!("cannot rename {from}: {error}")))?;
         }
-        self.index.lock().unwrap().refresh(&self.vault);
+        let _ =
+            self.indexed(|index| index.note_moved(&self.vault, &self.vault.relative(&old), &self.vault.relative(&new)));
         Ok(())
     }
 
     /// Move a workspace to the archive and let the index follow.
     pub fn archive(&self, workspace: &str, month: &str) -> Result<String, VaultError> {
         let archived = self.vault.archive(workspace, month)?;
-        self.index.lock().unwrap().refresh(&self.vault);
+        let _ = self.indexed(|index| index.refresh(&self.vault));
         Ok(archived)
     }
 
     /// Look at the files again (something other than these tools may have written a note: the
     /// harness, an inbound message) and embed what has no vector yet, at most `limit` chunks.
     pub async fn catch_up(&self, limit: usize) -> usize {
-        let todo = {
-            let mut index = self.index.lock().unwrap();
-            index.refresh(&self.vault);
-            match self.embeddings.as_ref().and_then(|e| e.active()) {
-                Some(model) => index.unembedded(&model, limit),
-                None => Vec::new(),
-            }
-        };
+        let todo = self
+            .indexed(|index| {
+                index.refresh(&self.vault)?;
+                match self.embeddings.as_ref().and_then(|e| e.active()) {
+                    Some(model) => index.unembedded(&model, limit),
+                    None => Ok(Vec::new()),
+                }
+            })
+            .unwrap_or_default();
         let Some(embeddings) = self.embeddings.as_ref().filter(|_| !todo.is_empty()) else { return 0 };
         let mut done = 0;
         for batch in todo.chunks(EMBED_BATCH) {
-            let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+            let texts: Vec<String> = batch.iter().map(|pending| pending.text.clone()).collect();
             // An embedding source that fails leaves the search to words; it is not the search's error.
             let Ok((model, vectors)) = embeddings.embed(&texts, EmbedKind::Document).await else { break };
-            let mut index = self.index.lock().unwrap();
-            for ((id, _), vector) in batch.iter().zip(vectors) {
-                index.set_vector(id, &model, vector);
-                done += 1;
-            }
-        }
-        if done > 0 {
-            let _ = self.index.lock().unwrap().save(&self.vault);
+            let _ = self.indexed(|index| {
+                for (pending, vector) in batch.iter().zip(vectors) {
+                    done += usize::from(index.set_vector(pending, &model, &vector)?);
+                }
+                Ok(())
+            });
         }
         done
     }
@@ -120,7 +134,9 @@ impl VaultStore {
     /// query's embedding: chat's lookups wait less (decision D114).
     pub async fn search_within(self: &Arc<Self>, query: &str, limit: usize, wait: Duration) -> Vec<VaultHit> {
         let wait = wait.min(QUERY_EMBED_TIMEOUT);
-        self.index.lock().unwrap().refresh(&self.vault);
+        if self.indexed(|index| index.refresh(&self.vault)).is_err() {
+            return Vec::new();
+        }
         self.catch_up_in_background();
         let embedded = match &self.embeddings {
             Some(embeddings) => tokio::time::timeout(wait, embeddings.embed_one(query, EmbedKind::Query))
@@ -129,8 +145,8 @@ impl VaultStore {
                 .and_then(Result::ok),
             None => None,
         };
-        let index = self.index.lock().unwrap();
-        index.search(query, limit, embedded.as_ref().map(|(model, vector)| (model.as_str(), vector.as_slice())))
+        let embedding = embedded.as_ref().map(|(model, vector)| (model.as_str(), vector.as_slice()));
+        self.indexed(|index| index.search_current(&self.vault, query, limit, embedding)).unwrap_or_default()
     }
 
     /// Embed what has no vector yet, at most `EMBED_PER_SEARCH` chunks, unless that is already
@@ -150,17 +166,14 @@ impl VaultStore {
     /// link from it, without waiting: None while the index is in use (decision D88, a briefing
     /// put together before a model call must never hold it up).
     pub fn search_now(&self, query: &str, limit: usize) -> Option<Vec<(VaultHit, String, Vec<String>)>> {
-        let index = self.index.try_lock().ok()?;
-        let hits = index.search(query, limit, None);
+        let held = self.index.try_lock().ok()?;
+        let index = held.as_ref()?;
+        let hits = index.search(query, limit, None).ok()?;
         Some(
             hits.into_iter()
                 .map(|hit| {
-                    let text = index
-                        .note(&hit.path)
-                        .and_then(|note| note.chunks.iter().find(|chunk| chunk.id == hit.chunk))
-                        .map(|chunk| chunk.text.clone())
-                        .unwrap_or_else(|| hit.snippet.clone());
-                    let links = index.neighbors(&hit.path).into_iter().collect();
+                    let text = index.body(&hit.chunk).unwrap_or_else(|_| hit.snippet.clone());
+                    let links = index.neighbors(&hit.path).unwrap_or_default().into_iter().collect();
                     (hit, text, links)
                 })
                 .collect(),
@@ -169,15 +182,7 @@ impl VaultStore {
 
     /// One chunk of a note by its heading (as written, or as its slug), or None.
     pub fn section(&self, path: &str, heading: &str) -> Option<String> {
-        let index = self.index.lock().unwrap();
-        let note = index.note(path)?;
-        let wanted = crate::vault::slug(heading);
-        note.chunks
-            .iter()
-            .find(|chunk| {
-                chunk.heading.eq_ignore_ascii_case(heading.trim()) || chunk.id.ends_with(&format!("#{wanted}"))
-            })
-            .map(|chunk| chunk.text.clone())
+        self.indexed(|index| index.section(path, heading)).ok().flatten()
     }
 }
 
@@ -197,6 +202,61 @@ mod tests {
         async fn embed(&self, _: &[String], _: EmbedKind) -> anyhow::Result<(String, Vec<Vec<f32>>)> {
             std::future::pending().await
         }
+    }
+
+    /// An unavailable disposable file cannot turn a committed Markdown append into a retry.
+    #[tokio::test]
+    async fn a_cache_failure_does_not_repeat_a_note_write() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(crate::index::INDEX_FILE);
+        std::fs::create_dir(&cache).unwrap();
+        let store = VaultStore::open(home.path(), None).unwrap();
+        store.write("log.md", "one entry", WriteMode::Append).unwrap();
+        assert_eq!(store.read("log.md").unwrap().trim(), "one entry");
+        assert!(store.search_now("entry", 1).is_none());
+        std::fs::remove_dir(&cache).unwrap();
+        assert_eq!(store.search("entry", 1).await[0].path, "log.md");
+    }
+
+    /// Hold a real background request open across a frontmatter-only write.
+    #[tokio::test]
+    async fn an_in_flight_embedding_loses_to_a_frontmatter_edit() {
+        #[derive(Default)]
+        struct Held {
+            began: tokio::sync::Notify,
+            finish: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl Embed for Held {
+            fn active(&self) -> Option<String> {
+                Some("test".into())
+            }
+
+            async fn embed(&self, inputs: &[String], _: EmbedKind) -> anyhow::Result<(String, Vec<Vec<f32>>)> {
+                assert!(inputs[0].contains("first"));
+                self.began.notify_one();
+                self.finish.notified().await;
+                Ok(("test".into(), vec![vec![1.0]]))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let held = Arc::new(Held::default());
+        let store = VaultStore::open(root.path(), Some(held.clone())).unwrap();
+        let write = |title| {
+            store.write("note.md", &format!("---\ntitle: {title}\n---\nsame body"), WriteMode::Replace).unwrap()
+        };
+        write("first");
+        let background = tokio::spawn({
+            let store = store.clone();
+            async move { store.catch_up(1).await }
+        });
+        held.began.notified().await;
+        write("second");
+        held.finish.notify_one();
+        assert_eq!(background.await.unwrap(), 0);
+        assert_eq!(store.search_now("second", 1).unwrap()[0].0.title, "second");
+        assert_eq!(store.indexed(|index| index.unembedded("test", 1)).unwrap().len(), 1);
     }
 
     /// A renamed note is found under its new name only, and never takes another's place.

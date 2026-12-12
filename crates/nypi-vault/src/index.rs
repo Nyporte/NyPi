@@ -4,26 +4,23 @@
 //! does, then follows links one step: a note linked to or from a strong hit comes up with it,
 //! so asking about a project also brings its servers, people, and playbooks.
 //!
-//! The notes are the truth and the index is rebuilt from them. What is kept on disk, in
-//! `.index.jsonl` inside the vault, is only what is costly to make again: each chunk's vector
-//! (with the model that made it and a hash of the text it was made from) and each file's
-//! fingerprint. A chunk is embedded again only when its text changed.
+//! SQLite keeps only derived chunks and links. Markdown is authoritative (D165).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::MetadataExt;
+mod db;
+pub use db::VaultIndex;
+
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ranking::{Blend, Corpus, cosine};
-use crate::vault::{Vault, slug};
+use crate::vault::slug;
 
 /// A chunk longer than this is split at paragraph breaks.
 pub const MAX_CHUNK_CHARS: usize = 1200;
 /// The index's own file inside the vault; no tool may name it.
-pub const INDEX_FILE: &str = ".index.jsonl";
+pub const INDEX_FILE: &str = ".index.sqlite";
 
 /// Below this a chunk does not count as found.
 const FLOOR: f64 = 0.15;
@@ -51,6 +48,7 @@ pub struct Note {
     /// Relative to the vault.
     pub path: String,
     pub title: String,
+    pub summary: String,
     pub kind: String,
     pub status: String,
     pub updated: String,
@@ -74,43 +72,8 @@ pub struct VaultHit {
     pub linked_from: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Fingerprint {
-    mtime_ns: i64,
-    size: u64,
-    sha256: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Vector {
-    /// Hash of the text the vector was made from.
-    sha: String,
-    model: String,
-    vector: Vec<f32>,
-}
-
-/// A line of `.index.jsonl`.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Line {
-    File { path: String, print: Fingerprint },
-    Chunk { id: String, vector: Vector },
-}
-
-#[derive(Default)]
-pub struct VaultIndex {
-    notes: BTreeMap<String, Note>,
-    prints: BTreeMap<String, Fingerprint>,
-    vectors: HashMap<String, Vector>,
-    /// Every name a link may use for a note (path, file name, title, alias), lowercased.
-    names: HashMap<String, String>,
-    forward: BTreeMap<String, BTreeSet<String>>,
-    back: BTreeMap<String, BTreeSet<String>>,
-}
-
-fn sha(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+fn sha(input: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(input))
 }
 
 fn link_pattern() -> &'static regex::Regex {
@@ -243,6 +206,10 @@ pub fn parse_note(path: &str, source: &str) -> Note {
             chunks.push(Chunk { id, heading: heading.clone(), text: piece });
         }
     }
+    // A note consisting only of frontmatter still has a searchable title, summary and tags.
+    if chunks.is_empty() {
+        chunks.push(Chunk { id: format!("{path}#top"), heading: String::new(), text: String::new() });
+    }
     let mut links: Vec<String> =
         link_pattern().captures_iter(body).map(|found| link_name(&found[1])).filter(|l| !l.is_empty()).collect();
     links.sort();
@@ -250,6 +217,7 @@ pub fn parse_note(path: &str, source: &str) -> Note {
     Note {
         path: path.to_string(),
         title,
+        summary: first("summary"),
         kind: first("kind"),
         status: first("status"),
         updated: first("updated"),
@@ -257,227 +225,6 @@ pub fn parse_note(path: &str, source: &str) -> Note {
         aliases: all("aliases"),
         chunks,
         links,
-    }
-}
-
-impl VaultIndex {
-    /// The index of `vault`: what was kept of it on disk, brought up to date with the notes.
-    pub fn open(vault: &Vault) -> VaultIndex {
-        let mut index = VaultIndex::default();
-        if let Ok(text) = std::fs::read_to_string(vault.root().join(INDEX_FILE)) {
-            for line in text.lines() {
-                // Kept vectors are only trusted against the text they name by hash; fingerprints
-                // are read again from the files, since nothing is in memory yet.
-                if let Ok(Line::Chunk { id, vector }) = serde_json::from_str::<Line>(line) {
-                    index.vectors.insert(id, vector);
-                }
-            }
-        }
-        index.refresh(vault);
-        index
-    }
-
-    pub fn notes(&self) -> impl Iterator<Item = &Note> {
-        self.notes.values()
-    }
-
-    pub fn note(&self, path: &str) -> Option<&Note> {
-        self.notes.get(path)
-    }
-
-    /// Take in what changed in the vault's files since the last look. Returns how many notes
-    /// were read again or dropped.
-    pub fn refresh(&mut self, vault: &Vault) -> usize {
-        let listed = vault.notes();
-        let mut changed = 0;
-        for path in &listed {
-            let file = vault.root().join(path);
-            let Ok(meta) = std::fs::metadata(&file) else { continue };
-            let (mtime_ns, size) =
-                (meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()), meta.len());
-            if self.prints.get(path).is_some_and(|print| print.mtime_ns == mtime_ns && print.size == size) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&file) else { continue };
-            let source = String::from_utf8_lossy(&bytes);
-            let sha256 = sha(&source);
-            let same = self.prints.get(path).is_some_and(|print| print.sha256 == sha256);
-            self.prints.insert(path.clone(), Fingerprint { mtime_ns, size, sha256 });
-            if !same || !self.notes.contains_key(path) {
-                self.notes.insert(path.clone(), parse_note(path, &source));
-                changed += 1;
-            }
-        }
-        let gone: Vec<String> = self.notes.keys().filter(|path| !listed.contains(path)).cloned().collect();
-        for path in gone {
-            self.notes.remove(&path);
-            self.prints.remove(&path);
-            changed += 1;
-        }
-        if changed > 0 {
-            self.relink();
-        }
-        changed
-    }
-
-    /// A note the vault's own tool just wrote: taken in at once, without waiting for a look at
-    /// the files.
-    pub fn note_written(&mut self, vault: &Vault, path: &str) {
-        self.prints.remove(path);
-        self.refresh(vault);
-    }
-
-    /// Rebuild the names links may use and the graph of links, and let go of vectors whose
-    /// chunks are gone or have other text now.
-    fn relink(&mut self) {
-        self.names.clear();
-        for note in self.notes.values() {
-            let without = link_name(&note.path);
-            let stem = without.rsplit('/').next().unwrap_or(&without).to_string();
-            // A full path always names its own note; shorter names go to the first note that has them.
-            self.names.insert(without, note.path.clone());
-            for name in
-                std::iter::once(stem).chain([link_name(&note.title)]).chain(note.aliases.iter().map(|a| link_name(a)))
-            {
-                if !name.is_empty() {
-                    self.names.entry(name).or_insert_with(|| note.path.clone());
-                }
-            }
-        }
-        self.forward.clear();
-        self.back.clear();
-        for note in self.notes.values() {
-            for link in &note.links {
-                let Some(target) = self.names.get(link).filter(|target| **target != note.path) else { continue };
-                self.forward.entry(note.path.clone()).or_default().insert(target.clone());
-                self.back.entry(target.clone()).or_default().insert(note.path.clone());
-            }
-        }
-        let live: HashMap<&str, String> = self
-            .notes
-            .values()
-            .flat_map(|note| &note.chunks)
-            .map(|chunk| (chunk.id.as_str(), sha(&chunk.text)))
-            .collect();
-        self.vectors.retain(|id, vector| live.get(id.as_str()).is_some_and(|text| *text == vector.sha));
-    }
-
-    /// The notes one link away from `path`, in either direction.
-    pub fn neighbors(&self, path: &str) -> BTreeSet<String> {
-        let mut near = self.forward.get(path).cloned().unwrap_or_default();
-        near.extend(self.back.get(path).cloned().unwrap_or_default());
-        near
-    }
-
-    /// Write the fingerprints and vectors to the vault's index file, whole, through a draft of
-    /// its own (two saves at once never share one) and a rename.
-    pub fn save(&self, vault: &Vault) -> std::io::Result<()> {
-        let mut lines = Vec::new();
-        for (path, print) in &self.prints {
-            lines.push(serde_json::to_string(&Line::File { path: path.clone(), print: print.clone() })?);
-        }
-        let mut ids: Vec<&String> = self.vectors.keys().collect();
-        ids.sort();
-        for id in ids {
-            lines.push(serde_json::to_string(&Line::Chunk { id: id.clone(), vector: self.vectors[id].clone() })?);
-        }
-        let path = vault.root().join(INDEX_FILE);
-        crate::atomic::write_private(&path, (lines.join("\n") + "\n").as_bytes())
-    }
-
-    /// The chunks that have no vector from `model` for their present text, at most `limit`:
-    /// what to embed, as `(chunk id, text)`.
-    pub fn unembedded(&self, model: &str, limit: usize) -> Vec<(String, String)> {
-        self.notes
-            .values()
-            .flat_map(|note| note.chunks.iter().map(move |chunk| (note, chunk)))
-            .filter(|(_, chunk)| {
-                !self.vectors.get(&chunk.id).is_some_and(|kept| kept.model == model && kept.sha == sha(&chunk.text))
-            })
-            .take(limit)
-            .map(|(note, chunk)| (chunk.id.clone(), embedding_text(note, chunk)))
-            .collect()
-    }
-
-    /// Keep `vector`, made by `model`, for the chunk `id` as it reads now.
-    pub fn set_vector(&mut self, id: &str, model: &str, vector: Vec<f32>) {
-        let text = self.notes.values().flat_map(|note| &note.chunks).find(|chunk| chunk.id == id).map(|c| sha(&c.text));
-        if let Some(sha) = text {
-            self.vectors.insert(id.to_string(), Vector { sha, model: model.to_string(), vector });
-        }
-    }
-
-    /// The best `limit` chunks for `query`, best first. `query_embedding` is the query's vector
-    /// and the model that made it; without one, words alone decide. One chunk per note is
-    /// shown, its best, so a long note does not crowd out the others.
-    pub fn search(&self, query: &str, limit: usize, query_embedding: Option<(&str, &[f32])>) -> Vec<VaultHit> {
-        let terms = Corpus::terms(query);
-        let chunks: Vec<(&Note, &Chunk)> =
-            self.notes.values().flat_map(|note| note.chunks.iter().map(move |chunk| (note, chunk))).collect();
-        let texts: Vec<String> = chunks.iter().map(|(note, chunk)| embedding_text(note, chunk)).collect();
-        let corpus = Corpus::new(texts.iter().map(String::as_str));
-        // As for memories, at the default blend: one solid keyword match is worth about half.
-        let blend = Blend::default();
-        // Each chunk's relevance, and each note's best chunk.
-        let mut best: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
-        for (index, (note, chunk)) in chunks.iter().enumerate() {
-            let lexical = blend.lexical(corpus.bm25(index, &terms));
-            let semantic = query_embedding.and_then(|(model, vector)| {
-                let kept = self.vectors.get(&chunk.id).filter(|kept| kept.model == model)?;
-                Some(blend.semantic(cosine(vector, &kept.vector)))
-            });
-            let relevance = blend.relevance(lexical, semantic);
-            let kept = best.entry(note.path.as_str()).or_insert((relevance, index));
-            if relevance > kept.0 {
-                *kept = (relevance, index);
-            }
-        }
-        let hit = |index: usize, score: f64, linked_from: Option<String>| {
-            let (note, chunk) = chunks[index];
-            VaultHit {
-                chunk: chunk.id.clone(),
-                path: note.path.clone(),
-                title: note.title.clone(),
-                heading: chunk.heading.clone(),
-                snippet: snippet(&chunk.text),
-                score,
-                linked_from,
-            }
-        };
-        let mut direct: Vec<(&str, f64, usize)> = best
-            .iter()
-            .filter(|(_, (relevance, _))| *relevance >= FLOOR)
-            .map(|(path, (r, i))| (*path, *r, *i))
-            .collect();
-        direct.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(b.0)));
-        let mut scores: BTreeMap<&str, (f64, usize, Option<String>)> =
-            direct.iter().map(|(path, relevance, index)| (*path, (*relevance, *index, None))).collect();
-        // One link out from the strongest hits: a linked note with some relevance of its own is
-        // lifted in proportion to the hit it is linked to; one with none still comes up, at a
-        // share of that hit's score, because the link itself says they belong together.
-        for (seed, seed_score, _) in direct.iter().take(SEEDS) {
-            for neighbor in self.neighbors(seed) {
-                let Some((path, (own, index))) = best.get_key_value(neighbor.as_str()) else { continue };
-                let lifted =
-                    if *own >= GRAPH_FLOOR { own * (1.0 + GRAPH_BOOST * seed_score) } else { GRAPH_SHARE * seed_score };
-                let lifted = lifted.max(GRAPH_SHARE * seed_score).min(1.0);
-                let via = (*own < FLOOR).then(|| seed.to_string());
-                match scores.get_mut(path) {
-                    Some(kept) if kept.0 >= lifted => {}
-                    Some(kept) => kept.0 = lifted,
-                    None => {
-                        scores.insert(path, (lifted, *index, via));
-                    }
-                }
-            }
-        }
-        let mut hits: Vec<VaultHit> =
-            scores.into_values().map(|(score, index, linked_from)| hit(index, score, linked_from)).collect();
-        hits.sort_by(|a, b| {
-            b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.path.cmp(&b.path))
-        });
-        hits.truncate(limit);
-        hits
     }
 }
 
@@ -490,6 +237,10 @@ fn embedding_text(note: &Note, chunk: &Chunk) -> String {
     }
     if !note.tags.is_empty() || !note.aliases.is_empty() {
         text.push_str(&format!(" ({})", note.tags.iter().chain(&note.aliases).cloned().collect::<Vec<_>>().join(", ")));
+    }
+    if !note.summary.is_empty() {
+        text.push('\n');
+        text.push_str(&note.summary);
     }
     text.push('\n');
     text.push_str(&chunk.text);
@@ -509,7 +260,7 @@ fn snippet(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::WriteMode;
+    use crate::vault::{Vault, WriteMode};
 
     fn vault() -> (tempfile::TempDir, Vault) {
         let dir = tempfile::tempdir().unwrap();
@@ -551,6 +302,43 @@ mod tests {
         assert_eq!(parse_note("x/plain.md", "No heading here.").title, "plain");
     }
 
+    /// Missing, corrupt and incompatible caches all reconstruct the same hits from Markdown.
+    #[test]
+    fn the_database_is_disposable() {
+        let (_dir, vault) = vault();
+        vault.write("custom/a.md", "---\ntitle: Alpaca\nsummary: wintergrass\n---\n", WriteMode::Replace).unwrap();
+        let file = vault.root().join(INDEX_FILE);
+        let hit = || VaultIndex::open(&vault).unwrap().search("wintergrass", 10, None).unwrap();
+        let expected = hit();
+        assert_eq!(expected[0].title, "Alpaca");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(hit(), expected);
+        rusqlite::Connection::open(&file).unwrap().execute_batch("PRAGMA user_version=42").unwrap();
+        assert_eq!(hit(), expected);
+        std::fs::write(&file, b"not a database").unwrap();
+        assert_eq!(hit(), expected);
+    }
+
+    /// A background result arriving after any frontmatter input changed cannot win.
+    #[test]
+    fn a_late_embedding_cannot_restore_an_old_generation() {
+        let (_dir, vault) = vault();
+        let path = "custom/a.md";
+        vault
+            .write(path, "---\ntitle: Before\nsummary: first\ntags: [old]\n---\nsame body", WriteMode::Replace)
+            .unwrap();
+        let mut index = VaultIndex::open(&vault).unwrap();
+        let old = index.unembedded("model", 1).unwrap().pop().unwrap();
+        vault
+            .write(path, "---\ntitle: After\nsummary: second\ntags: [modern]\n---\nsame body", WriteMode::Replace)
+            .unwrap();
+        index.note_written(&vault, path).unwrap();
+        let current = index.unembedded("model", 1).unwrap().pop().unwrap();
+        assert!(index.set_vector(&current, "model", &[1.0]).unwrap());
+        assert!(!index.set_vector(&old, "model", &[-1.0]).unwrap());
+        assert_eq!(index.search("modern", 1, None).unwrap()[0].title, "After");
+    }
+
     #[test]
     fn a_search_finds_chunks_by_words_and_brings_linked_notes_along() {
         let (_dir, vault) = vault();
@@ -562,9 +350,9 @@ mod tests {
         write("30-entities/srv-mini.md", "# srv-mini\nA Mac mini in the office, 10.0.0.5, runs Caddy.\n");
         write("20-playbooks/release.md", "# Release checklist\nFor [[atlas]]: tag, build, upload, verify.\n");
         write("30-entities/garden.md", "# Garden\nTomatoes are planted in May.\n");
-        let index = VaultIndex::open(&vault);
+        let index = VaultIndex::open(&vault).unwrap();
 
-        let hits = index.search("atlas marketing site deploy", 5, None);
+        let hits = index.search("atlas marketing site deploy", 5, None).unwrap();
         assert_eq!(hits[0].path, "30-entities/atlas.md");
         let paths: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
         // The server page says nothing about the site, and comes up because the site links to it;
@@ -574,34 +362,37 @@ mod tests {
         let server = hits.iter().find(|hit| hit.path == "30-entities/srv-mini.md").unwrap();
         assert_eq!(server.linked_from.as_deref(), Some("30-entities/atlas.md"));
         assert!(server.score < hits[0].score, "a linked note never outranks the hit that brought it");
-        assert!(index.search("quantum chromodynamics", 5, None).is_empty(), "nothing relevant, nothing linked");
-        assert_eq!(index.neighbors("30-entities/atlas.md").len(), 2);
+        assert!(
+            index.search("quantum chromodynamics", 5, None).unwrap().is_empty(),
+            "nothing relevant, nothing linked"
+        );
+        assert_eq!(index.neighbors("30-entities/atlas.md").unwrap().len(), 2);
     }
 
     #[test]
     fn the_index_follows_the_files_and_keeps_vectors_only_for_unchanged_text() {
         let (_dir, vault) = vault();
         vault.write("00-inbox/a.md", "# A\nFirst text.\n", WriteMode::Replace).unwrap();
-        let mut index = VaultIndex::open(&vault);
-        assert_eq!(index.unembedded("model-1", 10).len(), 1);
-        index.set_vector("00-inbox/a.md#a", "model-1", vec![1.0, 0.0]);
-        assert!(index.unembedded("model-1", 10).is_empty());
-        assert_eq!(index.unembedded("model-2", 10).len(), 1, "another model's vectors do not count");
-        index.save(&vault).unwrap();
+        let mut index = VaultIndex::open(&vault).unwrap();
+        assert_eq!(index.unembedded("model-1", 10).unwrap().len(), 1);
+        let pending = index.unembedded("model-1", 10).unwrap().pop().unwrap();
+        index.set_vector(&pending, "model-1", &[1.0, 0.0]).unwrap();
+        assert!(index.unembedded("model-1", 10).unwrap().is_empty());
+        assert_eq!(index.unembedded("model-2", 10).unwrap().len(), 1, "another model's vectors do not count");
 
         // Opened again, the vector is still there; a query vector from the same model ranks by it.
-        let again = VaultIndex::open(&vault);
-        assert!(again.unembedded("model-1", 10).is_empty());
-        let by_meaning = again.search("unrelated words", 5, Some(("model-1", &[1.0, 0.0])));
+        let again = VaultIndex::open(&vault).unwrap();
+        assert!(again.unembedded("model-1", 10).unwrap().is_empty());
+        let by_meaning = again.search("unrelated words", 5, Some(("model-1", &[1.0, 0.0]))).unwrap();
         assert_eq!(by_meaning.len(), 1, "found by its vector alone");
 
         // Changed text is embedded again; a removed note leaves the index.
         vault.write("00-inbox/a.md", "# A\nOther text.\n", WriteMode::Replace).unwrap();
-        index.note_written(&vault, "00-inbox/a.md");
-        assert_eq!(index.unembedded("model-1", 10).len(), 1);
+        index.note_written(&vault, "00-inbox/a.md").unwrap();
+        assert_eq!(index.unembedded("model-1", 10).unwrap().len(), 1);
         std::fs::remove_file(vault.root().join("00-inbox/a.md")).unwrap();
-        assert_eq!(index.refresh(&vault), 1);
-        assert!(index.notes().next().is_none());
+        assert_eq!(index.refresh(&vault).unwrap(), 1);
+        assert!(index.search("other", 5, None).unwrap().is_empty());
         // The index file is the vault's own: no tool path reaches it.
         assert!(vault.read(INDEX_FILE).is_err());
     }

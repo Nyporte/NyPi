@@ -7,6 +7,9 @@
 import Foundation
 
 enum Words {
+    static let lucia = "Lucia"
+    static let notificationsDisabled = "系统通知未开启"
+    static let enableNotifications = "开启系统通知…"
     // MARK: What this Mac is (the menu bar's summary)
 
     static let notSetUp = "尚未设置"

@@ -453,6 +453,7 @@ export const golden = {
           "chars": 812,
           "hasReportMd": true,
           "kind": "report",
+          "round": 0,
           "taskId": "t1",
           "title": "Clean the build"
         },
@@ -1892,6 +1893,21 @@ export const golden = {
       "kind": "evidence",
       "manifest": {
         "checkedAfter": null,
+        "entries": [],
+        "fileChanges": 0,
+        "lastChange": null,
+        "oversizedSessionBytes": 268435457,
+        "runSteps": 0
+      },
+      "report": "Session evidence unavailable.",
+      "uncheckedChange": false,
+      "unknownRefs": [],
+      "verifiedRefs": []
+    },
+    {
+      "kind": "evidence",
+      "manifest": {
+        "checkedAfter": null,
         "entries": [
           {
             "action": "command",
@@ -2263,6 +2279,7 @@ export const golden = {
       "chars": 812,
       "hasReportMd": true,
       "kind": "report",
+      "round": 0,
       "taskId": "t1",
       "title": "Clean the build"
     },

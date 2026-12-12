@@ -81,6 +81,7 @@ interface BoardState {
   endPlane(plane: Plane, id: string, cancelled?: boolean): void;
   /** A piece of `live` went missing: read it again whole (set by the stream, api/live.ts). */
   onGap: (live: PlaneLive) => void;
+  beginStream(): void;
   setConn(conn: Conn): void;
   setLocked(locked: boolean): void;
   setCsrf(csrf: string): void;
@@ -246,6 +247,10 @@ export const useBoard = create<BoardState>((set, get) => ({
   },
   resyncTraces() {
     set((state) => ({ traceSync: state.traceSync + 1 }));
+  },
+  beginStream() {
+    // Only flights heard on this connection can suppress a baseline or await a settling turn.
+    set({ conn: "live", workers: {}, chatLive: null, chatSettling: [], principalLive: null, flightTimes: new FlightTimes() });
   },
   setNow(fresh) {
     const s = get();

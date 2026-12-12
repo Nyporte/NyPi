@@ -12,8 +12,8 @@
 //! A copy is brought up to date by differences: an append-only `.jsonl` file by the bytes after
 //! the length the copy has (only when it is still the file the copy was made from: the same
 //! inode, ending where the copy ends in the same bytes, or a prefix with the copy's SHA-256), any
-//! other file whole when its length or SHA-256 differs, and files gone are deleted. The vault's
-//! index (`vault/.index.jsonl`) is rewritten whole, so it always goes whole. The copy applies a
+//! other file whole when its length or SHA-256 differs, and files gone are deleted. The rebuildable
+//! vault index and its SQLite sidecars stay on the machine. The copy applies a
 //! batch only when every file checks out.
 
 use anyhow::Context as _;
@@ -101,6 +101,15 @@ fn walk(root: &Path, at: &Path, source: bool, out: &mut Vec<Carried>) -> anyhow:
         let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF-8 state filename"))?;
         if source
             && ((at == root && NOT_CARRIED.contains(&name.as_str()))
+                || (at == root.join("vault")
+                    && matches!(
+                        name.as_str(),
+                        ".index.sqlite"
+                            | ".index.sqlite-wal"
+                            | ".index.sqlite-shm"
+                            | ".index.sqlite-journal"
+                            | ".index.jsonl"
+                    ))
                 || name.ends_with(".lock")
                 || name.ends_with(".tmp")
                 || name.ends_with(".sock"))
@@ -225,11 +234,9 @@ pub struct CachedFile {
 /// How much of a log's end is remembered, to tell an append from a file written anew.
 const FINGERPRINT: usize = 64;
 
-/// Whether a `.jsonl` file of the state only ever grows by appends. The vault's index is a log in
-/// form only: `VaultIndex::save` writes it whole, in sorted order, so a longer one is not an
-/// append to the shorter.
+/// Canonical JSONL files can transfer by tail after their prefix has been proved.
 fn append_only(path: &str) -> bool {
-    path.ends_with(".jsonl") && path.rsplit('/').next() != Some(nypi_vault::index::INDEX_FILE)
+    path.ends_with(".jsonl")
 }
 
 fn inode_of(meta: &std::fs::Metadata) -> u64 {
@@ -1080,8 +1087,7 @@ mod tests {
     }
 
     /// A log replaced by another file (a rename, as a whole-file write does) whose bytes at the
-    /// old end happen to match is not read as a tail of the old inode; and the vault's index,
-    /// rewritten whole by its saver, always goes whole even when it grew from the same start.
+    /// old end happen to match is not read as a tail of the old inode; and none of the disposable vault indexes enter the standby manifest.
     #[test]
     fn a_replaced_log_and_the_vault_index_are_never_taken_as_appends() {
         let (_home, paths) = hub_home();
@@ -1100,17 +1106,25 @@ mod tests {
         let replaced = format!("{{\"b\":\"{}\"}}\n{{\"more\":1}}\n", "z".repeat(80));
         assert_eq!(replaced.as_bytes()[old.len() - 64..old.len()], old.as_bytes()[old.len() - 64..]);
         nypi_vault::atomic::write(&paths.home.join("stores/y.jsonl"), replaced.as_bytes()).unwrap();
-        let index = "{\"path\":\"a.md\"}\n{\"path\":\"b.md\"}\n";
-        nypi_vault::atomic::write(&paths.home.join("vault/.index.jsonl"), index.as_bytes()).unwrap();
+        let indexes = [
+            "vault/.index.jsonl",
+            "vault/.index.sqlite",
+            "vault/.index.sqlite-wal",
+            "vault/.index.sqlite-shm",
+            "vault/.index.sqlite-journal",
+        ];
+        for file in indexes {
+            write(&paths, file, "derived only");
+        }
         let pieces = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
         let change =
             |path: &str| pieces.pieces.iter().find(|piece| piece.entry.path == path).unwrap().entry.change.clone();
         assert_eq!(change("stores/y.jsonl"), Change::Whole);
-        assert_eq!(change("vault/.index.jsonl"), Change::Whole, "the index is never appended to");
+        assert!(pieces.pieces.iter().all(|p| !indexes.contains(&p.entry.path.as_str())));
         assert_eq!(cache.tail_reads, 0);
         standby.apply(1, pieces).unwrap();
         assert_eq!(std::fs::read_to_string(node.standby().join("home/stores/y.jsonl")).unwrap(), replaced);
-        assert_eq!(std::fs::read_to_string(node.standby().join("home/vault/.index.jsonl")).unwrap(), index);
+        assert!(indexes.iter().all(|name| !node.standby().join("home").join(name).exists()));
     }
 
     /// Env files outside the hub's home land under `env/`, the settings name them there, the

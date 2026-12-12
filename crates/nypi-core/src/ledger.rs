@@ -6,7 +6,7 @@
 //! resumes it, until `RESTART_LIMIT` lost attempts end it as failed. Only the harness writes the
 //! ledger; the Inspector guard keeps the agent's tools away from it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -389,14 +389,121 @@ pub struct Ledger {
 
 /// Every task, by id, as the ledger's events leave them: a snapshot its readers share (decision
 /// D157), copied only when an event arrives while someone still holds the last one.
-#[derive(Default)]
-pub struct Tasks(Arc<BTreeMap<TaskId, TaskRecord>>);
+#[derive(Clone, Default)]
+pub struct Tasks(pub(crate) Arc<BTreeMap<TaskId, TaskRecord>>, pub(crate) Arc<TaskKeys>);
+
+/// Secondary keys maintained by the ledger fold at the same position as its task records.
+#[derive(Clone, Default)]
+pub(crate) struct TaskKeys {
+    open: BTreeSet<TaskId>,
+    goals: BTreeMap<String, BTreeSet<TaskId>>,
+    children: BTreeMap<TaskId, BTreeSet<TaskId>>,
+    workspace: BTreeMap<String, BTreeSet<TaskId>>,
+    pub(crate) by_activation: BTreeMap<String, BTreeSet<TaskId>>,
+    pub(crate) by_trace: BTreeMap<String, BTreeSet<TaskId>>,
+    pub(crate) legacy: BTreeSet<(i64, TaskId)>,
+    pub(crate) times: BTreeSet<(i64, TaskId)>,
+    pub(crate) pulses: BTreeMap<String, TaskId>,
+    pub(crate) sessions: BTreeMap<String, BTreeSet<(String, TaskId)>>,
+    rounds: BTreeMap<TaskId, Vec<(i64, u32)>>,
+}
+
+fn keyed<K: Ord + Clone, V: Ord + Clone>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, val: &V, add: bool) {
+    if add {
+        map.entry(key.clone()).or_default().insert(val.clone());
+    } else if let Some(set) = map.get_mut(key) {
+        set.remove(val);
+        if set.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+impl TaskKeys {
+    fn time(record: &TaskRecord) -> i64 {
+        [&record.created, &record.heartbeat_at]
+            .into_iter()
+            .filter_map(|s| crate::read_model::audit::ms_of(s))
+            .max()
+            .unwrap_or(0)
+    }
+    fn links(&mut self, r: &TaskRecord, add: bool) {
+        if let Some(goal) = &r.goal_id {
+            keyed(&mut self.goals, goal, &r.id, add);
+        }
+        if let Some(parent) = &r.parent {
+            keyed(&mut self.children, parent, &r.id, add);
+        }
+        if let Some(path) = &r.workspace {
+            keyed(&mut self.workspace, path, &r.id, add);
+        }
+        if let Some(act) = &r.spawned_by_activation {
+            keyed(&mut self.by_activation, act, &r.id, add);
+        }
+        if let Some(trace) = &r.trace_id {
+            keyed(&mut self.by_trace, trace, &r.id, add);
+        }
+        keyed(&mut self.sessions, &r.session_id, &(r.created.clone(), r.id.clone()), add);
+        for pulse in &r.pulses {
+            if add {
+                self.pulses.insert(pulse.0.clone(), r.id.clone());
+            } else {
+                self.pulses.remove(&pulse.0);
+            }
+        }
+    }
+}
 
 impl crate::jsonl::LogFold for Tasks {
-    /// Unreadable lines (a crash mid-write) are skipped.
     fn apply(&mut self, line: &str, _: u64) {
         if let Ok(event) = serde_json::from_str::<LedgerEvent>(line) {
+            let keys = Arc::make_mut(&mut self.1);
+            let id = event.task().clone();
+            let links = matches!(
+                event,
+                LedgerEvent::Created { .. }
+                    | LedgerEvent::Workspace { .. }
+                    | LedgerEvent::Campaign { .. }
+                    | LedgerEvent::Reopened { .. }
+                    | LedgerEvent::Resumed { .. }
+            );
+            if let Some(old) = self.0.get(&id) {
+                let time = (TaskKeys::time(old), id.clone());
+                keys.times.remove(&time);
+                if old.trace_id.is_none() {
+                    keys.legacy.remove(&time);
+                }
+                if links {
+                    keys.links(old, false);
+                }
+            }
+            match &event {
+                LedgerEvent::Reopened { at, round, .. } if self.0.contains_key(&id) => {
+                    if let Some(time) = crate::read_model::audit::ms_of(at) {
+                        keys.rounds.entry(id.clone()).or_default().push((time, *round));
+                    }
+                }
+                LedgerEvent::Created { .. } => {
+                    keys.rounds.remove(&id);
+                }
+                _ => {}
+            }
             apply(Arc::make_mut(&mut self.0), event);
+            if let Some(new) = self.0.get(&id) {
+                if new.state.is_terminal() {
+                    keys.open.remove(&id);
+                } else {
+                    keys.open.insert(id.clone());
+                }
+                let time = (TaskKeys::time(new), id);
+                if new.trace_id.is_none() {
+                    keys.legacy.insert(time.clone());
+                }
+                keys.times.insert(time);
+                if links {
+                    keys.links(new, true);
+                }
+            }
         }
     }
 }
@@ -635,6 +742,61 @@ impl Ledger {
     /// Recovery must prove whether a task exists before deciding to start work again.
     pub fn try_snapshot(&self) -> std::io::Result<Arc<BTreeMap<TaskId, TaskRecord>>> {
         self.tasks.read(|tasks| tasks.0.clone())
+    }
+
+    /// Index candidates for the work graph by standing and time. A review retains its exact task.
+    pub fn open_and_recent(
+        &self,
+        since: i64,
+        review: &std::collections::HashSet<String>,
+    ) -> BTreeMap<TaskId, TaskRecord> {
+        self.tasks.last_good(|s| {
+            s.1.open
+                .iter()
+                .cloned()
+                .chain(s.1.times.range((since, TaskId(String::new()))..).map(|(_, id)| id.clone()))
+                .chain(review.iter().cloned().map(TaskId))
+                .filter_map(|id| s.0.get(&id).map(|r| (id, r.clone())))
+                .collect()
+        })
+    }
+
+    /// Only tasks explicitly serving this goal contribute to its project location and count.
+    pub fn for_goal(&self, goal: &str) -> std::io::Result<Vec<TaskRecord>> {
+        self.tasks.read(|s| s.1.goals.get(goal).into_iter().flatten().filter_map(|id| s.0.get(id).cloned()).collect())
+    }
+
+    /// One story needs only its task, parent and children, all at the same ledger position.
+    pub fn family(&self, id: &TaskId) -> std::io::Result<BTreeMap<TaskId, TaskRecord>> {
+        self.tasks.read(|s| {
+            std::iter::once(id)
+                .chain(s.0.get(id).and_then(|r| r.parent.as_ref()))
+                .chain(s.1.children.get(id).into_iter().flatten())
+                .filter_map(|id| s.0.get(id).map(|r| (id.clone(), r.clone())))
+                .collect()
+        })
+    }
+
+    /// Tasks named by an older stimulus through its activation.
+    pub fn spawned_by(&self, activation: &str) -> Vec<TaskId> {
+        self.tasks.last_good(|s| s.1.by_activation.get(activation).into_iter().flatten().cloned().collect())
+    }
+
+    /// Workspace membership for archive maintenance; a workspace can belong to several tasks.
+    pub fn workspace_tasks(&self, path: &str) -> std::io::Result<Vec<TaskRecord>> {
+        self.tasks
+            .read(|s| s.1.workspace.get(path).into_iter().flatten().filter_map(|id| s.0.get(id).cloned()).collect())
+    }
+
+    /// Pre-D165 stimuli omitted the round. Reconstruct it from the ledger's reopen events.
+    pub fn round_at(&self, id: &TaskId, at: i64) -> u32 {
+        self.tasks.last_good(|s| {
+            s.1.rounds.get(id).into_iter().flatten().rev().find(|(time, _)| *time <= at).map_or(0, |(_, round)| *round)
+        })
+    }
+
+    pub(crate) fn indexed(&self) -> std::io::Result<Tasks> {
+        self.tasks.read(Clone::clone)
     }
 
     pub fn get(&self, id: &TaskId) -> Option<TaskRecord> {

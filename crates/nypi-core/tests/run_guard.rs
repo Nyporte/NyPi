@@ -225,7 +225,7 @@ async fn the_reflection_on_a_pool_task_is_harvested_by_the_conversation() {
     let started = pool.start(brief, PulseSource::module("test"), None).await.unwrap();
     let WorkerEvent::Settled { outcome, .. } = settled(&mut events).await else { unreachable!() };
     pool.settled(&started.task, &outcome);
-    pool.release(&started.task.0);
+    pool.release(&started.task.0, 0);
     let said = own.with(|runtime| Box::pin(runtime.wait_reflections(Duration::from_secs(10)))).await.unwrap();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 lesson(s)"), "{said:?}");

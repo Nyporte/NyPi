@@ -1355,7 +1355,7 @@ own worker; interfaces mark a task's records with its lane.
 - **A specialist may carry a task** (principle B2, decision D129). A brief's `specialist` names a native specialist
   (`start_task` offers the roster while the user has one): the task's runtime is then made from the specialist's
   profile (its model, else the conversation's; its tools, instructions, and experience), the task is the specialist's
-  in the ledger, and its settlement adds a line to the specialist's experience log. Specialists are never nested: a
+  in the ledger, and a clean round contributes specialist experience when its review accepts it. Specialists are never nested: a
   specialist's own runtime has no `delegate`.
 
 **Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
@@ -1536,8 +1536,7 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   the **Harness Evidence Manifest**, drawn from the task's session file (compacted messages too), which the worker
   cannot write: each `[tN]` the report and reply cite with its tool, arguments, ok or error, time, and 400 characters
   of what came back; references that match nothing; the latest run's file changes (`write`, `edit`) and commands
-  (`bash`); and whether a `read`, `grep`, `find`, `ls`, or `bash` ran after the last change, with a warning when a Done
-  has none. Brief, findings, report, and manifest are scrubbed before the note is built. The Principal reads any step
+  (`bash`); and whether a successful read of the changed file or a successful recognized test/check followed the edit in the same place. A session over 256 MiB carries its byte size as an explicit evidence limitation. Brief, findings, report, and manifest are scrubbed before the note is built. The Principal reads any step
   in full with `inspect_task_evidence { task_id, refs }`, from the session file the ledger names, scrubbed, at most
   8,000 characters a call.
 - **Records.** A settlement the Principal will review carries `review: "pending"` and its key; then `task_reviewed`
@@ -1904,16 +1903,24 @@ user keeps, in a fixed layout made when it opens:
 - **The index** splits each note along its `#`, `##`, and `###` headings into chunks of at most 1,200 characters,
   addressable as `path#heading-slug`; frontmatter gives `title`, `kind`, `tags`, `status`, `aliases`, `updated`; and
   `[[target]]` and `[[target|alias]]` links resolve by path, file name, title, or alias into a forward and a back graph.
-  A search scores chunks as memory does, keeps each note's best chunk, then follows links one hop from the five
+  A search combines FTS5 lexical scores with available same-model vectors, keeps each note's best chunk, then follows links one hop from the five
   strongest hits (a linked note with relevance of its own gains `1 + 0.6x` the hit's score; one with none comes up at
   0.35 of it, marked as linked), so a project brings its servers and playbooks. The notes are the truth;
-  `.index.jsonl` keeps only vectors (with model and text hash) and file fingerprints, so a chunk is embedded again only
-  when its text changed. A write through the tool is indexed before the call returns. A search never waits on
+  `vault/.index.sqlite` holds per-file fingerprints (mtime, ctime, size and SHA-256), heading chunks, FTS5 postings,
+  link targets and model-tagged vectors. Bundled SQLite runs in WAL mode in `nypi-vault`. Each embedding result
+  updates only the row matching the SHA-256 of the title, summary, tags, aliases, heading and body sent to the model.
+  Opening a missing, incompatible or corrupt cache rebuilds the lexical index from Markdown. Vectors refill
+  when an embedding source is available. Standby transfer omits the database and its sidecars (D165). A successful file write updates the index before returning. If the cache is unavailable, the write still succeeds and the next lookup reconciles it from Markdown. A search never waits on
   embedding (decision D113): it refreshes the index from the files, starts the embedding of what has no vector yet
   in the background (64 chunks in one request, one such job at a time), and waits at most 3 seconds for its query's
   vector before ranking by words alone; less when the harness says so in the call's context
   (`ToolContext::wait_at_most`, set by chat's lookups to 800 ms, decision D114), never from the model's arguments
   (decision D126). Memory's `recall` waits the same way.
+
+**Derived read models (D165).** JSONL folds index activation transitions and decisions by time and id, turns and
+tasks by trace, and ledger records by workspace, session, pulse and parent. A task detail reads its family;
+a trace hint follows the written trace keys. A historical record missing those keys uses its original linkage.
+Workspace reports resolve by task and round under the active workspace and its monthly archive.
 
 **The asset registry** (`assets.rs`, `~/.nypi/assets.jsonl`, tool `asset_manage` in `nypi_core::tools::assets`): accounts, servers, domains,
 subscriptions, identities, and deliverables Lucia looks after, each with a steward (user or agent), a non-secret
@@ -2028,7 +2035,7 @@ preamble), on one line and at most 160 characters, never by the text it was hand
 
 **Specialists** (decisions D24, D129, `specialist.rs`). Long-lived agent profiles in `~/.nypi/specialists/<name>/` or
 a trusted folder's `.nypi/specialists/<name>/` (the folder's wins): `profile.json` (description, domain, model,
-thinking, tools), `instructions.md`, and `experience.md`. Every finished run appends a line to the experience log, and
+thinking, tools), `instructions.md`, and `experience.md`. Clean task rounds append a lesson keyed by task and round after acceptance (direct delivery or the Principal’s review). Failed and sent-back rounds contribute no lesson, and
 the newest 40 entries are part of the next briefing. A specialist is a runtime with its name as `agentName`, so its own
 self-prompt layer, model (the runtime's that starts it without one), thinking level, and tools, with its instructions
 and experience appended. It asks the same approver as whoever started it and forwards its alerts, and has no
@@ -2825,7 +2832,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   while a stream follows it. It carries what waits (the inbox), the runtimes that report, the tree of tasks and the goals
   they serve, the devices, and the two planes (whether chat is in use; the Principal's stack, queue, decisions, and
   cost today; each one's flight in brief), and nothing that only one view shows: the Vault view opens the note
-  changed last from the list it reads itself (`/api/vault`, of each folder the 200 notes changed last), and Health
+  changed last from the list it reads itself (`/api/vault`, of each folder the 200 notes changed last; a query uses FTS5 across the full vault), and Health
   reads the day's spend (`/api/telemetry`). A look costs what
   changed: the day's alerts are kept by the board's `ReadCache` as the audit log's lines are read (§4.12), so a look
   at a log nothing was appended to reads none of it and goes over none of its records, and an alert written since is

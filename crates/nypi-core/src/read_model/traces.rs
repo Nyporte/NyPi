@@ -30,7 +30,7 @@ use super::usage::Usage;
 use crate::chat::TurnRecord;
 use crate::config::Paths;
 use crate::ledger::{Ledger, TaskId, TaskRecord, process_alive};
-use crate::principal::{self, ActivationLine, Decision, Settled, Trigger};
+use crate::principal::{self, Decision, Settled, Trigger};
 
 /// How long before its journal line a direct task's stimulus turn of a log before D121 may have
 /// been logged.
@@ -83,23 +83,17 @@ pub struct Delivery {
 
 /// What links, as the planes' logs stand: the turns and the activations that their signals
 /// became, the activation index, the ledger, the decision journal, and the direct deliveries
-/// among them. Kept in the reader's `ReadCache` as a view of those four logs (decision D157), so
-/// a look at logs nothing was appended to indexes none of it again; any of them appended to,
-/// replaced, or cut short, and it is made again from what they hold.
+/// among them. Each fold owns its secondary keys. A request borrows snapshots for its lifetime
+/// so a later append normally advances a unique copy of each table.
 pub struct Links {
     pub turns: Arc<Vec<TurnRecord>>,
-    pub turn_index: HashMap<String, usize>,
-    /// The turn whose signal became each activation.
-    pub signalled: HashMap<String, usize>,
-    /// A user's activation that joined one already running, and that one (decision D84).
-    pub joined: HashMap<String, String>,
-    pub lines: Arc<Vec<ActivationLine>>,
-    /// The ledger's shared snapshot: read, never copied.
+    keys: Arc<crate::chat::TurnKeys>,
+    activations: Arc<super::catalog::Activations>,
+    decisions: Arc<super::catalog::Decisions>,
     pub tasks: Arc<BTreeMap<TaskId, TaskRecord>>,
-    /// The journal's shared snapshot: read, never copied.
-    pub decisions: Arc<Vec<Decision>>,
-    /// Stimulus turns that carried a `direct` task's answer.
-    pub delivered: HashMap<usize, Delivery>,
+    task_keys: Arc<crate::ledger::TaskKeys>,
+    /// Only deliveries before explicit delivery ids need historical matching.
+    legacy: Arc<HashMap<usize, Delivery>>,
 }
 
 /// Everything the planes keep that links, for one answer: the links as kept, and what is read
@@ -108,7 +102,7 @@ pub struct Store<'p> {
     pub paths: &'p Paths,
     reads: &'p ReadCache,
     pub now: i64,
-    links: Arc<Links>,
+    links: Links,
     /// The stories asked for so far: one answer sees one state of each.
     acts: RefCell<HashMap<String, Option<Arc<Act>>>>,
     /// The activations whose process says they run now.
@@ -133,50 +127,52 @@ pub fn turn_start(turn: &TurnRecord) -> i64 {
     turn_end(turn) - turn.duration_ms as i64
 }
 
+impl std::ops::Deref for Links {
+    type Target = crate::chat::TurnKeys;
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
 impl Links {
     /// The links of `paths`' logs as they stand, each log recorded in `inputs` before it is read.
     fn read(paths: &Paths, inputs: &mut Inputs) -> std::io::Result<Links> {
         inputs.read(paths.chat_turns());
-        let turns = crate::chat::turn_log(paths).read(crate::chat::ChatLog::snapshot)?;
-        let turn_index = turns.iter().enumerate().map(|(index, turn)| (turn.turn_id.clone(), index)).collect();
-        let mut signalled = HashMap::new();
-        for (index, turn) in turns.iter().enumerate() {
-            for signal in &turn.signals_fired {
-                signalled.entry(signal.activation_id.clone()).or_insert(index);
-            }
-        }
+        let (turns, keys) = crate::chat::turn_log(paths).read(|log| (log.snapshot(), log.keys.clone()))?;
         inputs.read(paths.activations_index());
-        let lines = crate::jsonl::records::<ActivationLine>(&paths.activations_index())?;
-        let joined = lines
-            .iter()
-            .filter(|line| line.state == "joined" && line.kind == "userSignal" && !line.summary.is_empty())
-            .map(|line| (line.id.clone(), line.summary.clone()))
-            .collect();
+        let activations = super::catalog::activations(paths)?;
         inputs.read(paths.ledger());
-        let tasks = Ledger::new(paths.ledger()).try_snapshot()?;
+        let crate::ledger::Tasks(tasks, task_keys) = Ledger::new(paths.ledger()).indexed()?;
         inputs.read(paths.decisions());
-        let decisions = crate::jsonl::records::<Decision>(&paths.decisions())?;
-        let mut links =
-            Links { turns, turn_index, signalled, joined, lines, tasks, decisions, delivered: HashMap::new() };
-        links.link_deliveries();
-        links.match_legacy_deliveries();
-        Ok(links)
+        let decisions = super::catalog::decisions(paths)?;
+        Ok(Links { turns, keys, activations, decisions, tasks, task_keys, legacy: Arc::default() })
     }
 
-    /// Each `direct` task's answer marked as such (decision D121): its task by the stimulus's own
-    /// `task_ids`, its journal line by the delivery's id.
-    fn link_deliveries(&mut self) {
-        for (index, turn) in self.turns.iter().enumerate() {
-            let Some(stimulus) = turn.stimulus.as_ref().filter(|_| turn.origin == "principalStimulus") else {
-                continue;
-            };
-            let (Some(delivery), Some(task)) = (&stimulus.direct, stimulus.task_ids.first()) else { continue };
+    /// A modern delivery is a pair of indexed lookups regardless of journal length.
+    pub fn delivery(&self, index: usize) -> Option<Delivery> {
+        let turn = &self.turns[index];
+        if let Some(stim) = turn.stimulus.as_ref().filter(|_| turn.origin == "principalStimulus")
+            && let (Some(id), Some(task)) = (&stim.direct, stim.task_ids.first())
+        {
             let line = self
                 .decisions
-                .iter()
-                .position(|decision| decision.activation_id == *delivery && decision.disposition == "delivered_direct");
-            self.delivered.insert(index, Delivery { task: task.clone(), line });
+                .ids
+                .get(id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|pos| self.decisions.rows[*pos].disposition == "delivered_direct");
+            return Some(Delivery { task: task.clone(), line });
         }
+        self.legacy.get(&index).cloned()
+    }
+
+    pub fn decision(&self, pos: usize) -> &Decision {
+        &self.decisions.rows[pos]
+    }
+
+    pub fn decisions_of(&self, id: &str) -> impl DoubleEndedIterator<Item = &Decision> {
+        self.decisions.ids.get(id).into_iter().flatten().map(|pos| &self.decisions.rows[*pos])
     }
 
     /// Each `direct` task's answer of a log before D121, which said neither its trace nor that it
@@ -185,8 +181,10 @@ impl Links {
     /// newer stimulus is never taken for an older delivery. Every such line is matched, whatever
     /// window is asked for: no line written since D121 is one, so they are a closed set, and the
     /// links are kept for every window alike (decision D157).
-    fn match_legacy_deliveries(&mut self) {
-        for (line, decision) in self.decisions.iter().enumerate() {
+    fn match_legacy_deliveries(&self) -> HashMap<usize, Delivery> {
+        let mut matched = HashMap::new();
+        for &line in &self.decisions.legacy {
+            let decision = &self.decisions.rows[line];
             if decision.disposition != "delivered_direct" || decision.trace_id.is_some() {
                 continue;
             }
@@ -198,15 +196,16 @@ impl Links {
                 .and_then(|task| task.spawned_by_activation.clone())
                 .unwrap_or_else(|| decision.activation_id.clone());
             let turn = self
-                .turns
+                .keys
+                .legacy_stimuli
                 .iter()
-                .enumerate()
+                .map(|&pos| (pos, &self.turns[pos]))
                 .filter(|(index, turn)| {
                     let Some(stimulus) = &turn.stimulus else { return false };
                     turn.origin == "principalStimulus"
                         && turn.trace_id.is_none()
                         && stimulus.direct.is_none()
-                        && !self.delivered.contains_key(index)
+                        && !matched.contains_key(index)
                         && stimulus.activation == activation
                         && turn_end(turn) >= at - LEGACY_DELIVERY_SLACK_MS
                         && (stimulus.headline.is_empty() || decision.topic.contains(&stimulus.headline))
@@ -214,9 +213,10 @@ impl Links {
                 .min_by_key(|(_, turn)| turn_end(turn))
                 .map(|(index, _)| index);
             if let Some(turn) = turn {
-                self.delivered.insert(turn, Delivery { task: task.clone(), line: Some(line) });
+                matched.insert(turn, Delivery { task: task.clone(), line: Some(line) });
             }
         }
+        matched
     }
 }
 
@@ -224,11 +224,15 @@ impl<'p> Store<'p> {
     /// Everything that links: the links as `reads` keeps them for `paths`' logs as they stand,
     /// and the Principal's status read now.
     pub fn open(reads: &'p ReadCache, paths: &'p Paths, now: i64) -> std::io::Result<Store<'p>> {
-        let links = reads
-            .try_view(&paths.home, "trace-links", "", |inputs| {
-                Links::read(paths, inputs).map(|links| Some(Arc::new(links)))
-            })?
-            .expect("a successful links read supplies its view");
+        let mut stamps = Inputs::default();
+        let mut links = Links::read(paths, &mut stamps)?;
+        // Keep the legacy join, never a strong reference to all historical records between reads.
+        links.legacy = reads
+            .view(&paths.home, "trace-links", "", |inputs| {
+                inputs.read_before(&stamps);
+                Some(Arc::new(links.match_legacy_deliveries()))
+            })
+            .expect("the legacy join always produces a map");
         let saved = principal::saved_status(paths);
         let active = saved.as_ref().and_then(|saved| saved.status.active.as_ref().map(|view| view.id.clone()));
         let alive = saved.map(|saved| activations::held(&saved.status)).unwrap_or_default();
@@ -244,8 +248,37 @@ impl<'p> Store<'p> {
         act
     }
 
+    pub fn activation_row(&self, act: &Arc<Act>) -> activations::Row {
+        activations::row_indexed(act, &self.activations, &self.decisions, &self.alive)
+    }
+
+    /// Nearest historical duty review when an older pass did not name its activation.
+    pub fn idle_near(&self, at: i64, slack: i64) -> Option<&str> {
+        self.activations
+            .idle
+            .range(at - slack..=at + slack)
+            .min_by_key(|(t, _)| (*t - at).abs())
+            .and_then(|(_, ids)| ids.first())
+            .map(String::as_str)
+    }
+
     pub fn task(&self, id: &str) -> Option<&TaskRecord> {
         self.tasks.get(&TaskId(id.to_string()))
+    }
+
+    /// The first canonical transition carries the facts needed to follow most links.
+    fn first_line(&self, id: &str) -> Option<&principal::ActivationLine> {
+        self.activations.ids.get(id)?.first().map(|pos| &self.activations.lines[*pos])
+    }
+
+    /// Only a completed story has a stable revision. A rebuilt canonical index has a new generation.
+    pub fn closed_revision(&self, id: &str) -> Option<(Arc<()>, usize)> {
+        let pos = *self.activations.ids.get(id)?.last()?;
+        (self.activations.lines[pos].state == "finished").then(|| (self.activations.generation.clone(), pos))
+    }
+
+    fn activation_node(&self, id: &str) -> Option<Node> {
+        (self.first_line(id).is_some() || self.act(id).is_some()).then(|| Node::Act(id.to_owned()))
     }
 
     fn settled_task(&self, settled: &Settled) -> Option<Node> {
@@ -259,7 +292,10 @@ impl<'p> Store<'p> {
     pub fn written_trace(&self, node: &Node) -> Option<String> {
         match node {
             Node::Turn(index) => self.turns[*index].trace_id.clone(),
-            Node::Act(id) => self.act(id).and_then(|act| act.trace_id.clone()),
+            Node::Act(id) => self
+                .first_line(id)
+                .and_then(|l| l.trace_id.clone())
+                .or_else(|| self.act(id).and_then(|act| act.trace_id.clone())),
             Node::Task(id) => self.task(id).and_then(|task| task.trace_id.clone()),
         }
     }
@@ -279,13 +315,13 @@ impl<'p> Store<'p> {
             Node::Turn(index) => {
                 let turn = &self.turns[*index];
                 if turn.origin == "principalStimulus" {
-                    if let Some(delivery) = self.delivered.get(index)
+                    if let Some(delivery) = self.delivery(*index)
                         && self.task(&delivery.task).is_some()
                     {
                         return Some(Node::Task(delivery.task.clone()));
                     }
                     let id = &turn.stimulus.as_ref()?.activation;
-                    return self.act(id).map(|_| Node::Act(id.clone()));
+                    return self.activation_node(id);
                 }
                 // A lookup follows the reply that promised it (decision D114): one trace.
                 if let Some(parent) = turn.parent_turn_id.as_ref().and_then(|id| self.turn_index.get(id)) {
@@ -294,12 +330,28 @@ impl<'p> Store<'p> {
                 // A turn whose every signal joined an activation already running is part of
                 // that activation's work.
                 let signals = &turn.signals_fired;
-                let host = signals.first().and_then(|signal| self.joined.get(&signal.activation_id))?;
-                let all_joined = signals.iter().all(|signal| self.joined.contains_key(&signal.activation_id));
-                (all_joined && self.signalled.get(host) != Some(index) && self.act(host).is_some())
+                let host = signals.first().and_then(|signal| self.activations.joined.get(&signal.activation_id))?;
+                let all_joined =
+                    signals.iter().all(|signal| self.activations.joined.contains_key(&signal.activation_id));
+                (all_joined && self.signalled.get(host) != Some(index) && self.activation_node(host).is_some())
                     .then(|| Node::Act(host.clone()))
             }
             Node::Act(id) => {
+                if let Some(line) = self.first_line(id) {
+                    match line.kind.as_str() {
+                        "userSignal" => return self.signalled.get(id).copied().map(Node::Turn),
+                        "schedulePrompt" | "idle" | "inbound" => return None,
+                        "taskSettled" | "taskSettledBatch" if !line.reviewed_tasks.is_empty() => {
+                            return line
+                                .reviewed_tasks
+                                .iter()
+                                .find(|t| self.task(t).is_some())
+                                .cloned()
+                                .map(Node::Task);
+                        }
+                        _ => {}
+                    }
+                }
                 let act = self.act(id)?;
                 match act.trigger.as_ref()? {
                     Trigger::UserSignal { .. } => self.signalled.get(id).map(|index| Node::Turn(*index)),
@@ -316,7 +368,7 @@ impl<'p> Store<'p> {
                     return Some(Node::Task(parent.0.clone()));
                 }
                 let activation = task.spawned_by_activation.as_ref()?;
-                self.act(activation).map(|_| Node::Act(activation.clone()))
+                self.activation_node(activation)
             }
         }
     }
@@ -354,13 +406,17 @@ impl<'p> Store<'p> {
         if self.task(id).is_some() {
             return Some(Node::Task(id.to_string()));
         }
-        self.act(id).map(|_| Node::Act(id.to_string()))
+        self.activation_node(id)
     }
 
     pub fn start(&self, node: &Node) -> i64 {
         match node {
             Node::Turn(index) => turn_start(&self.turns[*index]),
-            Node::Act(id) => self.act(id).map_or(self.now, |act| act.created),
+            Node::Act(id) => self
+                .first_line(id)
+                .filter(|l| l.state == "created")
+                .and_then(|l| ms_of(&l.at))
+                .unwrap_or_else(|| self.act(id).map_or(self.now, |act| act.created)),
             Node::Task(id) => self.task(id).and_then(|task| ms_of(&task.created)).unwrap_or(self.now),
         }
     }
@@ -368,23 +424,17 @@ impl<'p> Store<'p> {
     /// Everything with something in it from `cutoff` on.
     pub fn nodes(&self, cutoff: i64) -> Vec<Node> {
         let mut nodes: Vec<Node> = Vec::new();
-        for (index, turn) in self.turns.iter().enumerate() {
-            if turn_end(turn) >= cutoff {
-                nodes.push(Node::Turn(index));
+        nodes.extend(self.keys.times.range(cutoff..).flat_map(|(_, v)| v).map(|i| Node::Turn(*i)));
+        let mut seen = HashSet::new();
+        for pos in self.activations.times.range(cutoff..).flat_map(|(_, v)| v) {
+            let id = &self.activations.lines[*pos].id;
+            if seen.insert(id) {
+                nodes.push(Node::Act(id.clone()));
             }
         }
-        let mut acts: HashSet<&str> = HashSet::new();
-        for line in self.lines.iter() {
-            if ms_of(&line.at).is_some_and(|at| at >= cutoff) && acts.insert(&line.id) {
-                nodes.push(Node::Act(line.id.clone()));
-            }
-        }
-        for task in self.tasks.values() {
-            let recent = [&task.created, &task.heartbeat_at].iter().any(|at| ms_of(at).is_some_and(|at| at >= cutoff));
-            if recent {
-                nodes.push(Node::Task(task.id.0.clone()));
-            }
-        }
+        nodes.extend(
+            self.task_keys.times.range((cutoff, TaskId(String::new()))..).map(|(_, id)| Node::Task(id.0.clone())),
+        );
         nodes
     }
 
@@ -393,7 +443,14 @@ impl<'p> Store<'p> {
         match root {
             Node::Turn(index) if self.turns[*index].origin == "userSay" => TraceOrigin::User,
             Node::Turn(_) => TraceOrigin::Direct,
-            Node::Act(id) => match self.act(id).map(|act| act.kind.clone()).unwrap_or_default().as_str() {
+            Node::Act(id) => match self
+                .first_line(id)
+                .map(|line| line.kind.clone())
+                .filter(|kind| !kind.is_empty())
+                .or_else(|| self.act(id).map(|act| act.kind.clone()))
+                .unwrap_or_default()
+                .as_str()
+            {
                 "userSignal" => TraceOrigin::User,
                 "schedulePrompt" => TraceOrigin::Schedule,
                 "inbound" => TraceOrigin::Webhook,
@@ -422,6 +479,19 @@ impl<'p> Store<'p> {
         let mut elsewhere: HashMap<String, Vec<String>> = HashMap::new();
         for node in nodes {
             let Node::Act(id) = node else { continue };
+            if let Some(line) = self.first_line(id) {
+                if !line.kind.is_empty() && line.kind != "taskSettledBatch" {
+                    continue;
+                }
+                if !line.reviewed_tasks.is_empty() {
+                    let mut tasks = line.reviewed_tasks.iter().filter(|t| self.task(t).is_some());
+                    tasks.next();
+                    for task in tasks {
+                        elsewhere.entry(task.clone()).or_default().push(id.clone());
+                    }
+                    continue;
+                }
+            }
             let Some(act) = self.act(id) else { continue };
             let Some(Trigger::TaskSettledBatch { tasks }) = &act.trigger else { continue };
             let host = self.parent(node);
@@ -449,8 +519,57 @@ pub struct Graph {
 impl Graph {
     /// Every node with something in it from `cutoff` on, and every node above one.
     pub fn new(store: &Store, cutoff: i64) -> Graph {
+        Self::from_nodes(store, store.nodes(cutoff))
+    }
+
+    /// Follow written trace keys directly. Older records lacking keys are considered only
+    /// within the requested window, where their canonical parent links can still join a trace.
+    pub fn for_ids(store: &Store, ids: impl IntoIterator<Item = String>, cutoff: i64) -> Self {
+        let mut queue = Vec::new();
+        let mut traces = HashSet::new();
+        for id in ids {
+            if let Some(node) = store.node_of(&id) {
+                let root = store.root_of(&node);
+                traces.insert(store.trace_id(&root));
+                traces.extend(store.written_trace(&node));
+                queue.extend([root, node]);
+            }
+        }
+        // A joined user signal can carry its original turn's trace into the host trace.
+        let mut pending: Vec<_> = traces.iter().cloned().collect();
+        while let Some(trace) = pending.pop() {
+            queue.extend(store.keys.traces.get(&trace).into_iter().flatten().copied().map(Node::Turn));
+            for act in store.activations.traces.get(&trace).into_iter().flatten() {
+                queue.push(Node::Act(act.clone()));
+                for joined in store.activations.hosted.get(act).into_iter().flatten() {
+                    if let Some(&pos) = store.signalled.get(joined) {
+                        queue.push(Node::Turn(pos));
+                        if let Some(trace) = &store.turns[pos].trace_id
+                            && traces.insert(trace.clone())
+                        {
+                            pending.push(trace.clone());
+                        }
+                    }
+                }
+            }
+            for task in store.task_keys.by_trace.get(&trace).into_iter().flatten() {
+                queue.push(Node::Task(task.0.clone()));
+                queue.extend(store.activations.reviews.get(&task.0).into_iter().flatten().cloned().map(Node::Act));
+                for pos in store.decisions.reviews.get(&task.0).into_iter().flatten() {
+                    queue.push(Node::Act(store.decisions.rows[*pos].activation_id.clone()));
+                }
+            }
+        }
+        queue.extend(store.keys.legacy.range(cutoff..).flat_map(|(_, v)| v).copied().map(Node::Turn));
+        queue.extend(store.activations.legacy.range(cutoff..).flat_map(|(_, v)| v).cloned().map(Node::Act));
+        queue.extend(
+            store.task_keys.legacy.range((cutoff, TaskId(String::new()))..).map(|(_, id)| Node::Task(id.0.clone())),
+        );
+        Self::from_nodes(store, queue)
+    }
+
+    fn from_nodes(store: &Store, mut queue: Vec<Node>) -> Self {
         let mut set: HashSet<Node> = HashSet::new();
-        let mut queue: Vec<Node> = store.nodes(cutoff);
         let mut parents: HashMap<Node, Option<Node>> = HashMap::new();
         while let Some(node) = queue.pop() {
             if !set.insert(node.clone()) {
@@ -516,39 +635,30 @@ pub struct Work {
 /// records written before they named one, by its cause, a pulse a run of the task hangs from (any
 /// of its rounds', and every pulse that pulse led to), or by its session when that is a child
 /// task's own.
-pub fn assign(audit: &AuditScan, tasks: &BTreeMap<TaskId, TaskRecord>) -> HashMap<String, Work> {
-    let mut by_pulse: HashMap<&str, &str> = HashMap::new();
-    for task in tasks.values() {
-        for pulse in &task.pulses {
-            by_pulse.insert(&pulse.0, &task.id.0);
+pub fn assign(audit: &AuditScan, store: &Store) -> HashMap<String, Work> {
+    // Only descendant pulses in this audit window need temporary entries.
+    let mut descendants = HashMap::new();
+    let owner = |id: &str| store.task_keys.pulses.get(id).map(|id| id.0.as_str());
+    for (id, cause) in &audit.pulses {
+        if owner(id).is_none()
+            && let Some(parent) = cause
+            && let Some(task) = owner(parent).or_else(|| descendants.get(parent.as_str()).copied())
+        {
+            descendants.insert(id.as_str(), task);
         }
-    }
-    for (id, causation) in &audit.pulses {
-        if by_pulse.contains_key(id.as_str()) {
-            continue;
-        }
-        if let Some(task) = causation.as_ref().and_then(|cause| by_pulse.get(cause.as_str())).copied() {
-            by_pulse.insert(id, task);
-        }
-    }
-    let mut by_session: HashMap<&str, Vec<&TaskRecord>> = HashMap::new();
-    for task in tasks.values() {
-        by_session.entry(task.session_id.as_str()).or_default().push(task);
-    }
-    for list in by_session.values_mut() {
-        list.sort_by(|a, b| a.created.cmp(&b.created));
     }
     let older = |origin: &Origin, at: i64| -> Option<String> {
-        let by_cause = by_pulse.get(origin.cause.as_str()).map(|task| task.to_string());
+        let by_cause =
+            owner(&origin.cause).or_else(|| descendants.get(origin.cause.as_str()).copied()).map(str::to_owned);
         // A delegated child runs in a session of its own, under its parent's pulses.
-        let own = by_cause.as_ref().and_then(|id| tasks.get(&TaskId(id.clone()))).map(|task| task.session_id.as_str());
+        let own = by_cause.as_ref().and_then(|id| store.task(id)).map(|task| task.session_id.as_str());
         if by_cause.is_some() && (own == Some(origin.session.as_str()) || origin.session.is_empty()) {
             return by_cause;
         }
-        let in_session = by_session.get(origin.session.as_str()).and_then(|list| {
-            list.iter().rev().find(|task| ms_of(&task.created).is_some_and(|created| created <= at + 60_000))
+        let in_session = store.task_keys.sessions.get(origin.session.as_str()).and_then(|list| {
+            list.iter().rev().find(|(created, _)| ms_of(created).is_some_and(|created| created <= at + 60_000))
         });
-        in_session.map(|task| task.id.0.clone()).or(by_cause)
+        in_session.map(|(_, id)| id.0.clone()).or(by_cause)
     };
     let task_of = |origin: &Origin, at: i64| origin.task.clone().or_else(|| older(origin, at));
     let mut work: HashMap<String, Work> = HashMap::new();
@@ -593,7 +703,7 @@ impl<'s, 'p> Outline<'s, 'p> {
     /// The graph, with the workers' spending from the audit log of its window.
     pub fn new(store: &'s Store<'p>, graph: &'s Graph, reads: &ReadCache, since: i64) -> std::io::Result<Self> {
         let audit = reads.audit_scan(&store.paths.audit(), store.now, since)?;
-        Ok(Outline { work: assign(&audit, &store.tasks), store, graph })
+        Ok(Outline { work: assign(&audit, store), store, graph })
     }
 
     /// The trace under `root`: a head line (its id, where it began, its planes, its spending)
@@ -654,7 +764,7 @@ impl<'s, 'p> Outline<'s, 'p> {
                         turn.stimulus.as_ref().map(|s| format!("(from the Principal) {}", one_line(&s.headline, 100)))
                     })
                     .unwrap_or_else(|| "(no words)".into());
-                let delivered = if self.store.delivered.contains_key(index) { ", delivered direct" } else { "" };
+                let delivered = if self.store.delivery(*index).is_some() { ", delivered direct" } else { "" };
                 let _ = write!(
                     text,
                     "\n{pad}- chat {} {} [{}{delivered}] {said}: first reply in {} ms, turn {} ms, {} read(s)",
@@ -687,7 +797,7 @@ impl<'s, 'p> Outline<'s, 'p> {
                     one_line(&act.topic, 100),
                     act.usage.cost
                 );
-                for decision in self.store.decisions.iter().filter(|d| d.activation_id == *id) {
+                for decision in self.store.decisions_of(id) {
                     let summary = one_line(&decision.summary, if deep { 400 } else { 140 });
                     let _ = write!(text, "\n{pad}  decided: {summary} [{}]", decision.disposition);
                 }
@@ -745,7 +855,7 @@ pub fn describe(
             let node = store.node_of(id).ok_or_else(|| format!("No chat turn, activation, or task {id} is logged."))?;
             let root = store.root_of(&node);
             let from = store.start(&root).min(since);
-            let graph = Graph::new(&store, from);
+            let graph = Graph::for_ids(&store, [id.to_owned()], from);
             Ok(Outline::new(&store, &graph, reads, from).map_err(|e| e.to_string())?.trace(&root, true))
         }
         None => {
@@ -873,11 +983,19 @@ mod tests {
         let reads = ReadCache::new();
         let store = Store::open(&reads, &home.paths, now).unwrap();
         let turn = |id: &str| store.turn_index[id];
-        assert_eq!(store.delivered[&turn("c-2")], Delivery { task: "t-1".into(), line: Some(0) }, "matched as before");
+        assert_eq!(
+            store.delivery(turn("c-2")).unwrap(),
+            Delivery { task: "t-1".into(), line: Some(0) },
+            "matched as before"
+        );
         assert_eq!(store.trace_of("c-2").as_deref(), Some("c-1"));
-        assert_eq!(store.delivered[&turn("c-4")], Delivery { task: "t-3".into(), line: Some(1) }, "linked by its ids");
+        assert_eq!(
+            store.delivery(turn("c-4")).unwrap(),
+            Delivery { task: "t-3".into(), line: Some(1) },
+            "linked by its ids"
+        );
         assert_eq!(store.parent(&Node::Turn(turn("c-4"))), Some(Node::Task("t-3".into())));
-        assert!(!store.delivered.contains_key(&turn("c-5")), "a newer stimulus is no older delivery");
+        assert!(store.delivery(turn("c-5")).is_none(), "a newer stimulus is no older delivery");
         assert_eq!(store.parent(&Node::Turn(turn("c-5"))), Some(Node::Act("a-1".into())));
         assert_eq!(store.parent(&Node::Task("t-9".into())), Some(Node::Turn(turn("c-3"))));
         for id in ["c-3", "a-3", "t-3", "c-4", "t-9"] {
@@ -891,6 +1009,25 @@ mod tests {
         let text = describe(&reads, &home.paths, Some("t-9"), now - 3_600_000, 1).unwrap();
         assert!(text.starts_with("### Trace c-3 (user;"), "{text}");
         assert!(text.contains("[principalStimulus, delivered direct]"), "{text}");
+    }
+
+    /// Even within the same day, an individual trace lookup follows only its indexed members.
+    #[test]
+    fn one_trace_lookup_skips_unrelated_recent_activations() {
+        let home = Home::new();
+        let at = home.ago(30);
+        for n in 0..1_000 {
+            let id = format!("a-{n}");
+            home.append(
+                &home.paths.activations_index(),
+                json!({"id":id,"traceId":id,"state":"created","kind":"idle","at":at}),
+            );
+        }
+        let reads = ReadCache::new();
+        let store = Store::open(&reads, &home.paths, home.now.timestamp_millis()).unwrap();
+        let graph = Graph::for_ids(&store, ["a-50".into()], 0);
+        assert_eq!(graph.roots, [Node::Act("a-50".into())]);
+        assert!(store.acts.borrow().is_empty(), "the index alone supplies the links and creation time");
     }
 
     /// A record is the task's it names, whatever its cause and session say, which a run of a later
@@ -929,8 +1066,9 @@ mod tests {
             call(50, "p-lost", "s", None),
         ];
         let audit = super::super::audit::scan(&records, 0);
-        let tasks = Ledger::new(home.paths.ledger()).load();
-        let work = assign(&audit, &tasks);
+        let reads = ReadCache::new();
+        let store = Store::open(&reads, &home.paths, 0).unwrap();
+        let work = assign(&audit, &store);
         assert_eq!((work["t-1"].usage.input_tokens, work["t-2"].usage.input_tokens), (4, 2));
     }
 }

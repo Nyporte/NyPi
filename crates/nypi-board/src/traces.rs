@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use nypi_board_proto::{
@@ -108,7 +109,7 @@ pub fn list(reads: &ReadCache, paths: &Paths, ask: &TraceQuery, live: &[PlaneLiv
     let store = Store::open(reads, paths, now)?;
     let audit = reads.audit_scan(&paths.audit(), now, cutoff)?;
     let unread = nypi_vault::secrets::SecretScrubber::default();
-    let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
+    let built = Built::new(reads, &store, &audit, &unread, Graph::new(&store, cutoff), live, false);
     let mut traces: Vec<(TraceSummary, String)> = built
         .traces()
         .into_iter()
@@ -146,7 +147,8 @@ pub fn summaries_of(
     let store = Store::open(reads, paths, now)?;
     let audit = reads.audit_scan(&paths.audit(), now, cutoff)?;
     let unread = nypi_vault::secrets::SecretScrubber::default();
-    let built = Built::new(reads, &store, &audit, &unread, cutoff, live, false);
+    let built =
+        Built::new(reads, &store, &audit, &unread, Graph::for_ids(&store, ids.iter().cloned(), cutoff), live, false);
     let mut roots: Vec<Node> = Vec::new();
     for id in ids {
         if let Some(node) = store.node_of(id) {
@@ -192,7 +194,10 @@ pub fn detail(
     let records = reads.load_window(&paths.audit(), days, &rfc(from), nypi_core::read_model::audit::parse)?;
     let audit = nypi_core::read_model::audit::scan(&records, from);
     let known = Known { records: &records, from, tasks: &store.tasks, inputs: &inputs };
-    let built = Built { known: Some(known), ..Built::new(reads, &store, &audit, secrets, from, live, true) };
+    let built = Built {
+        known: Some(known),
+        ..Built::new(reads, &store, &audit, secrets, Graph::for_ids(&store, [id.to_string()], from), live, true)
+    };
     let stored = root.and_then(|root| built.trace(&root));
     let trace = stored.or_else(|| built.live_traces().into_iter().find(|trace| trace.summary.id == id));
     Ok(trace.map(|trace| TraceDetail { summary: trace.summary, spans: trace.spans }))
@@ -216,6 +221,10 @@ pub(super) struct Roots<'p>(Store<'p>);
 impl<'p> Roots<'p> {
     pub(super) fn open(reads: &'p ReadCache, paths: &'p Paths) -> std::io::Result<Roots<'p>> {
         Ok(Roots(Store::open(reads, paths, Utc::now().timestamp_millis())?))
+    }
+
+    pub(super) fn idle_near(&self, at: i64, slack: i64) -> Option<String> {
+        self.0.idle_near(at, slack).and_then(|id| self.of_activation(id))
     }
 
     pub(super) fn of_task(&self, id: &str) -> Option<String> {
@@ -298,10 +307,22 @@ struct Trace {
 }
 
 /// A span with its times as they are, before they are made relative to the trace's start.
+#[derive(Clone)]
 struct Draft {
     start: i64,
     end: i64,
     span: TraceSpan,
+}
+
+/// A finished activation's compact list rows contain no raw event payloads. Changes in
+/// its journal position, the journal generation or its parent invalidate the projection.
+#[derive(Clone)]
+struct ClosedRows {
+    generation: Arc<()>,
+    position: usize,
+    activation: Draft,
+    steps: Vec<Draft>,
+    sent_back: Vec<String>,
 }
 
 /// Whether a flight is under way: one that ended is kept a moment with its step idle.
@@ -358,6 +379,8 @@ struct Built<'s, 'p> {
     flying_tasks: HashSet<String>,
     flying_calls: HashSet<String>,
     live: Vec<PlaneLive>,
+    closed: Arc<Mutex<HashMap<String, ClosedRows>>>,
+    sent_back: RefCell<HashMap<String, Vec<String>>>,
     /// Done tasks that changed a file nothing checked afterwards.
     unchecked: RefCell<HashMap<String, bool>>,
 }
@@ -368,12 +391,11 @@ impl<'s, 'p> Built<'s, 'p> {
         store: &'s Store<'p>,
         audit: &'s AuditScan,
         secrets: &'s nypi_vault::secrets::SecretScrubber,
-        cutoff: i64,
+        graph: Graph,
         live: &[PlaneLive],
         full: bool,
     ) -> Self {
-        let graph = Graph::new(store, cutoff);
-        let work = assign(audit, &store.tasks);
+        let work = assign(audit, store);
         let workers = live.iter().filter(|flight| flight.plane == Plane::Worker);
         let mut flying_calls = HashSet::new();
         let mut flying_tasks = HashSet::new();
@@ -396,6 +418,13 @@ impl<'s, 'p> Built<'s, 'p> {
             flying_tasks,
             flying_calls,
             live: live.to_vec(),
+            // One projection per UTC day bounds retention across months of daemon uptime.
+            closed: reads
+                .view(&store.paths.home, "closed-activation-spans", &(store.now / 86_400_000).to_string(), |_| {
+                    Some(Arc::new(Mutex::new(HashMap::new())))
+                })
+                .expect("always initialized"),
+            sent_back: RefCell::default(),
             unchecked: RefCell::default(),
         }
     }
@@ -486,8 +515,8 @@ impl<'s, 'p> Built<'s, 'p> {
         // What the node itself adds: its span, and the steps of its own (tools, model calls).
         let (own, mut steps) = match node {
             Node::Turn(index) => self.turn_span(*index, parent, depth),
-            Node::Act(id) => match self.store.act(id) {
-                Some(act) => self.act_span(&act, parent, depth),
+            Node::Act(id) => match self.activation_rows(id, parent, depth) {
+                Some(rows) => rows,
                 None => return,
             },
             Node::Task(id) => match self.store.task(id) {
@@ -514,7 +543,7 @@ impl<'s, 'p> Built<'s, 'p> {
                 Next::Node(child) => {
                     // A direct task's answer sits under its task through a span of its own.
                     if let Node::Turn(index) = child
-                        && let Some(delivery) = self.store.delivered.get(index)
+                        && let Some(delivery) = self.store.delivery(*index)
                     {
                         let delivery = self.delivery_span(*index, delivery.line, &own_id, depth + 1);
                         let delivery_id = delivery.span.id.clone();
@@ -675,6 +704,61 @@ impl<'s, 'p> Built<'s, 'p> {
         vec![Draft { start: from, end: now, span }]
     }
 
+    /// List requests reuse the closed activation even after unrelated canonical logs grow.
+    /// A detail still reads its full source. Audit retries arrive independently of the story.
+    fn activation_rows(&self, id: &str, parent: Option<&str>, depth: u32) -> Option<(Draft, Vec<Draft>)> {
+        let revision = (!self.full).then(|| self.store.closed_revision(id)).flatten();
+        let cached = revision.as_ref().and_then(|(epoch, pos)| {
+            self.closed
+                .lock()
+                .unwrap()
+                .get(id)
+                .filter(|r| {
+                    Arc::ptr_eq(epoch, &r.generation)
+                        && r.position == *pos
+                        && r.activation.span.parent_id.as_deref() == parent
+                        && r.activation.span.depth == depth
+                })
+                .cloned()
+        });
+        let (own, mut steps, sent_back) = if let Some(rows) = cached {
+            (rows.activation, rows.steps, rows.sent_back)
+        } else {
+            let act = self.store.act(id)?;
+            let (own, steps) = self.act_span(&act, parent, depth);
+            let sent_back = act.sent_back();
+            if act.finished.is_some()
+                && let Some((generation, position)) = revision
+            {
+                self.closed.lock().unwrap().insert(
+                    id.to_owned(),
+                    ClosedRows {
+                        generation,
+                        position,
+                        activation: own.clone(),
+                        steps: steps.clone(),
+                        sent_back: sent_back.clone(),
+                    },
+                );
+            }
+            (own, steps, sent_back)
+        };
+        if !sent_back.is_empty() {
+            self.sent_back.borrow_mut().insert(id.to_owned(), sent_back);
+        }
+        let span_id = &own.span.id;
+        for (n, note) in self
+            .audit
+            .harness
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.plane == "principal" && note.activation.as_deref() == Some(id))
+        {
+            steps.extend(self.harness_span(note, &format!("{span_id}/h{n}"), span_id, depth + 1));
+        }
+        Some((own, steps))
+    }
+
     fn act_span(&self, act: &Act, parent: Option<&str>, depth: u32) -> (Draft, Vec<Draft>) {
         let running = self.act_running(act);
         let end = act.finished.unwrap_or(if running { self.store.now } else { act.last });
@@ -807,12 +891,6 @@ impl<'s, 'p> Built<'s, 'p> {
                     steps.push(Draft { start, end: at, span });
                 }
                 _ => {}
-            }
-        }
-        // The Principal's own retries, from the audit log.
-        for (n, note) in self.audit.harness.iter().enumerate() {
-            if note.plane == "principal" && note.activation.as_deref() == Some(act.id.as_str()) {
-                steps.extend(self.harness_span(note, &format!("{id}/h{n}"), &id, depth + 1));
             }
         }
         // What it is doing now has no event yet: a row for it, open to now, so the waterfall shows
@@ -950,10 +1028,8 @@ impl<'s, 'p> Built<'s, 'p> {
             if self.full {
                 let summary = self
                     .store
-                    .decisions
-                    .iter()
-                    .rev()
-                    .find(|decision| decision.activation_id == *review)
+                    .decisions_of(review)
+                    .next_back()
                     .map(|decision| decision.summary.clone())
                     .unwrap_or_default();
                 span.detail = SpanPayload::Review { accepted, summary };
@@ -1065,7 +1141,7 @@ impl<'s, 'p> Built<'s, 'p> {
 
     fn delivery_span(&self, turn: usize, line: Option<usize>, parent: &str, depth: u32) -> Draft {
         let turn = &self.store.turns[turn];
-        let decided = line.and_then(|line| ms_of(&self.store.decisions[line].at));
+        let decided = line.and_then(|line| ms_of(&self.store.decision(line).at));
         let at = decided.unwrap_or(turn_start(turn)).min(turn_start(turn));
         let stimulus = turn.stimulus.clone().unwrap_or_default();
         let mut span = self.span(
@@ -1123,9 +1199,11 @@ impl<'s, 'p> Built<'s, 'p> {
                 SpanKind::Turn => summary.turn_ids.extend(span.ref_id.clone()),
                 SpanKind::Activation => {
                     summary.activations_count += 1;
-                    if let Some(act) = span.ref_id.as_deref().and_then(|id| self.store.act(id)) {
-                        for task in act.sent_back() {
-                            *sent_back.entry(task).or_default() += 1;
+                    if let Some(id) = &span.ref_id
+                        && let Some(tasks) = self.sent_back.borrow().get(id)
+                    {
+                        for task in tasks {
+                            *sent_back.entry(task.clone()).or_default() += 1;
                         }
                     }
                 }

@@ -511,10 +511,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
                 let secrets = board.secrets();
                 answer(&board, read_planes(&board, move |paths| planes::vault_note(paths, &path, &secrets)).await)
             }
-            None => answer(
-                &board,
-                read_planes(&board, |paths| planes::vault_view(paths, &Ledger::new(paths.ledger()).snapshot())).await,
-            ),
+            None => answer(&board, read_planes(&board, planes::vault_view).await),
         },
         (&Method::GET, _) if path.starts_with("/api/activation/") => {
             let id = decode_path(&path["/api/activation/".len()..]);
@@ -561,6 +558,29 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::POST, "/api/action") => act(&board, request).await,
         (&Method::POST, "/api/attachments") => upload(&board, request, &query).await,
         (&Method::GET, "/api/attachment") => attachment(&board, &query).await,
+        (&Method::GET, _) if path.starts_with("/api/task/") && path.ends_with("/report") => {
+            let id = decode_path(path.trim_start_matches("/api/task/").trim_end_matches("/report"));
+            let round = param(&query, "round");
+            let secrets = board.secrets();
+            answer(
+                &board,
+                read_planes(&board, move |paths| {
+                    let ledger = Ledger::new(paths.ledger()).try_snapshot()?;
+                    let missing = || ReadError::NotFound("no report for this task round".into());
+                    let task = ledger.get(&nypi_core::ledger::TaskId(id)).ok_or_else(missing)?;
+                    let round = round
+                        .as_deref()
+                        .map(str::parse::<u32>)
+                        .transpose()
+                        .map_err(|_| ReadError::Refused("invalid round".into()))?
+                        .unwrap_or(task.round);
+                    let vault = nypi_vault::vault::Vault::open_existing(&paths.vault())?;
+                    let path = nypi_core::evidence::report_path(&vault, task, round)?.ok_or_else(missing)?;
+                    planes::vault_note(paths, &path, &secrets)
+                })
+                .await,
+            )
+        }
         (&Method::GET, _) if path.starts_with("/api/task/") => {
             let id = decode_path(&path["/api/task/".len()..]);
             found(&board, story(&board, id).await, "no such task")
@@ -632,6 +652,11 @@ async fn brain(board: &Arc<Board>, part: &str, query: &str) -> Response<Body> {
             board,
             read_through(board, move |_, paths, settings| super::brain::summary(paths, settings, now)).await,
         ),
+        "vault" => {
+            let query = param(query, "q").unwrap_or_default();
+            let reads = board.reads.clone();
+            answer(board, read_planes(board, move |paths| planes::search_vault(&reads, paths, &query)).await)
+        }
         "memories" => {
             let ask = super::brain::MemoryQuery::from_query(query);
             answer(board, read_planes(board, move |paths| super::brain::memories(paths, &ask)).await)
@@ -1132,8 +1157,9 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         let mut now = match page_only {
             true => None,
             false => {
-                super::now_current(&board).await;
-                Some(board.now.subscribe())
+                let receiver = board.now.subscribe();
+                super::refresh_now(&board).await;
+                Some(receiver)
             }
         };
         if let Some(now) = now.as_mut() {
@@ -1165,7 +1191,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 return;
             }
         }
-        let mut story_due: Option<tokio::time::Instant> = None;
+        let mut story_due = ask.task.as_ref().map(|_| tokio::time::Instant::now());
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
         // The planes' logs are read when a hint names them (`planes_due`), and looked at now and

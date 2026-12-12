@@ -107,7 +107,7 @@ fn alert(record: &Value) -> Option<(String, &str, &str)> {
 }
 
 /// Tasks ended longer ago than this are not in the tree.
-const GRAPH_RECENT_MINUTES: i64 = 60;
+pub(super) const GRAPH_RECENT_MINUTES: i64 = 60;
 const GRAPH_SHOWN: usize = 40;
 
 /// The tree of what is being worked on: every open task and what ended within the hour, each
@@ -118,16 +118,22 @@ const GRAPH_SHOWN: usize = 40;
 pub fn graph(
     tasks: &BTreeMap<TaskId, TaskRecord>,
     now: DateTime<Utc>,
+    pending: &std::collections::HashSet<String>,
     alive: impl Fn(u32) -> bool,
     running: impl Fn(&str) -> Option<String>,
 ) -> Vec<TaskNode> {
     let recent = |task: &TaskRecord| {
         parse_time(&task.heartbeat_at).is_some_and(|at| (now - at).num_minutes() < GRAPH_RECENT_MINUTES)
     };
-    let shown = |task: &TaskRecord| match task.standing(&alive) {
-        Standing::Recorded(state) if state.is_terminal() => recent(task),
-        _ => true,
-    };
+    // Select settled history before building the tree. A hidden parent never hides an open child.
+    let mut ended: Vec<_> = tasks
+        .values()
+        .filter(|task| task.state.is_terminal() && !pending.contains(&task.id.0) && recent(task))
+        .collect();
+    ended.sort_by(|a, b| b.heartbeat_at.cmp(&a.heartbeat_at).then(a.id.cmp(&b.id)));
+    let history: std::collections::HashSet<_> = ended.into_iter().take(GRAPH_SHOWN).map(|task| &task.id).collect();
+    let shown =
+        |task: &TaskRecord| !task.state.is_terminal() || pending.contains(&task.id.0) || history.contains(&task.id);
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
         goal: task.title(),
@@ -158,9 +164,6 @@ pub fn graph(
     let mut tree = Vec::new();
     let mut open: Vec<(&TaskRecord, u32)> = roots.into_iter().rev().map(|task| (task, 0)).collect();
     while let Some((task, depth)) = open.pop() {
-        if tree.len() == GRAPH_SHOWN {
-            break;
-        }
         tree.push(node(task, depth));
         if let Some(under) = children.get(&task.id) {
             let mut under = under.clone();
@@ -523,7 +526,7 @@ mod tests {
             task("t-done-just-now", TaskState::Done, None, "s1"),
         ];
         let tasks: BTreeMap<TaskId, TaskRecord> = all.into_iter().map(|task| (task.id.clone(), task)).collect();
-        let tree = graph(&tasks, now, |_| false, |_| None);
+        let tree = graph(&tasks, now, &Default::default(), |_| false, |_| None);
         let mut shown: Vec<(&str, TaskStanding)> = tree.iter().map(|node| (node.id.as_str(), node.state)).collect();
         shown.sort_by_key(|(id, _)| *id);
         assert_eq!(
@@ -536,6 +539,24 @@ mod tests {
                 ("t-waiting", TaskStanding::Waiting),
             ]
         );
+    }
+
+    /// Settled bursts cannot displace waiting, blocked or parked tasks.
+    #[test]
+    fn a_burst_only_evicts_settled_history() {
+        let now = DateTime::parse_from_rfc3339("2026-11-05T10:20:00+00:00").unwrap().with_timezone(&Utc);
+        let mut tasks: BTreeMap<_, _> =
+            (0..50).map(|n| task(&format!("t-{n}"), TaskState::Done, None, "s")).map(|r| (r.id.clone(), r)).collect();
+        for (id, state) in
+            [("waiting", TaskState::Waiting), ("blocked", TaskState::BlockedOnUser), ("parked", TaskState::Done)]
+        {
+            let mut r = task(id, state, None, "s");
+            r.heartbeat_at = "2026-10-01T00:00:00Z".into();
+            tasks.insert(r.id.clone(), r);
+        }
+        let tree = graph(&tasks, now, &HashSet::from(["parked".into()]), |_| false, |_| None);
+        assert_eq!(tree.len(), GRAPH_SHOWN + 3);
+        assert!(["blocked", "waiting", "parked"].iter().all(|id| tree.iter().any(|r| r.id == *id)));
     }
 
     /// Historical user turns have no target metadata. Preserve D146 when reading those
@@ -632,7 +653,7 @@ mod tests {
         orphan.heartbeat_at = at(2);
         let tasks: BTreeMap<TaskId, TaskRecord> =
             [parent, child, done, old, orphan].into_iter().map(|task| (task.id.clone(), task)).collect();
-        let tree = graph(&tasks, now, |_| true, |id| (id == "t-child").then(|| "p2".to_string()));
+        let tree = graph(&tasks, now, &Default::default(), |_| true, |id| (id == "t-child").then(|| "p2".to_string()));
         let shape: Vec<(&str, u32)> = tree.iter().map(|node| (node.id.as_str(), node.depth)).collect();
         // Newest first, a task under the one it works for; what ended long ago is gone, and a
         // task whose parent is gone stands on its own.

@@ -34,28 +34,13 @@ pub const CALL_CHARS: usize = 4000;
 pub const OUTPUT_CHARS: usize = 2000;
 /// Tools that change files.
 const FILE_CHANGES: [&str; 2] = ["write", "edit"];
-/// Tools that look at what is there. `bash` is both: it changes files and it runs the checks.
-const CHECKS: [&str; 5] = ["read", "grep", "find", "ls", "bash"];
 /// What a call of a coding agent over ACP is, by the protocol's own `kind` (decision D109):
 /// whatever the agent names its tools, a change is a change and a command is a command.
 const ACP_CHANGES: [&str; 3] = ["edit", "delete", "move"];
-const ACP_CHECKS: [&str; 2] = ["read", "search"];
-
 /// What a coding agent's call through NyPi's fabric did, by the fabric tool the hub carried out
 /// (decision D110): an agent reports such a call as kind `other`.
 const FABRIC_CHANGES: [&str; 2] = ["nypi_write", "nypi_edit"];
 const FABRIC_COMMANDS: [&str; 2] = ["nypi_bash", "nypi_on_device"];
-const FABRIC_CHECKS: [&str; 8] = [
-    "nypi_read",
-    "nypi_grep",
-    "nypi_find",
-    "nypi_ls",
-    "nypi_devices",
-    "nypi_vault_search",
-    "nypi_vault_read",
-    "nypi_http_request",
-];
-
 /// Whether a step changes files.
 fn changes_files(step: &Step) -> bool {
     FILE_CHANGES.contains(&step.tool.as_str())
@@ -70,11 +55,24 @@ fn runs_commands(step: &Step) -> bool {
         || step.fabric.as_deref().is_some_and(|tool| FABRIC_COMMANDS.contains(&tool))
 }
 
-/// Whether a step looks at what is there.
-fn checks(step: &Step) -> bool {
-    CHECKS.contains(&step.tool.as_str())
-        || step.kind.as_deref().is_some_and(|kind| ACP_CHECKS.contains(&kind) || kind == "execute")
-        || step.fabric.as_deref().is_some_and(|tool| FABRIC_CHECKS.contains(&tool) || FABRIC_COMMANDS.contains(&tool))
+/// Verification refers to the same device and folder. An unrelated read or shell success
+/// provides no evidence about an edit.
+fn checks(step: &Step, change: &Step) -> bool {
+    if step.is_error
+        || step.device != change.device
+        || step.arguments.get("device") != change.arguments.get("device")
+        || step.arguments.get("folder") != change.arguments.get("folder")
+        || step.arguments.get("cwd") != change.arguments.get("cwd")
+    {
+        return false;
+    }
+    match step.action() {
+        Action::Read => {
+            step.arguments["path"].as_str().is_some_and(|path| Some(path) == change.arguments["path"].as_str())
+        }
+        Action::Command => step.command().is_some_and(|command| crate::inspector::is_check_command(&command)),
+        _ => false,
+    }
 }
 
 /// One tool call of a task's session, by the reference its result was given.
@@ -234,12 +232,13 @@ pub fn session_steps(session: &Path) -> Vec<Step> {
 /// The steps of a session file, taken line by line, so no more of it is in memory than a message
 /// and what its steps keep: each text cut to `keep` characters when given.
 fn read_steps(session: &Path, anchor: &str, keep: Option<usize>) -> Option<TaskSteps> {
-    if std::fs::metadata(session).ok()?.len() > MAX_SESSION_BYTES {
-        return None;
+    let bytes = std::fs::metadata(session).ok()?.len();
+    if bytes > MAX_SESSION_BYTES {
+        return Some(TaskSteps { steps: Vec::new(), run_start: 0, oversized_bytes: Some(bytes) });
     }
     let mut reader = StepReader { keep, ..StepReader::default() };
     crate::session::read_messages(session, |message| reader.take(&message, anchor)).ok()?;
-    Some(TaskSteps { steps: reader.steps, run_start: reader.run_start })
+    Some(TaskSteps { steps: reader.steps, run_start: reader.run_start, oversized_bytes: None })
 }
 
 /// The steps of a session as its messages are read, in the order written, compacted ones included.
@@ -324,6 +323,8 @@ fn leading_reference(text: &str) -> Option<(String, &str)> {
 /// A task's steps, and where its latest run began among them (the prompt of that run, when
 /// it is found; the start of the session otherwise).
 pub struct TaskSteps {
+    /// Actual file size when the evidence reader declined a session above its bound.
+    pub oversized_bytes: Option<u64>,
     pub steps: Vec<Step>,
     pub run_start: usize,
 }
@@ -376,6 +377,7 @@ pub fn unchecked_change(reads: &ReadCache, task: &TaskRecord) -> bool {
 /// What the harness found behind a report.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Manifest {
+    pub oversized_bytes: Option<u64>,
     /// The cited steps, in the order first cited.
     pub cited: Vec<Step>,
     /// References that match no step of the task's session.
@@ -436,6 +438,10 @@ impl Manifest {
             "## Harness Evidence Manifest".to_string(),
             "(Drawn by the harness from the task's session; the worker did not write this.)".to_string(),
         ];
+        if let Some(bytes) = self.oversized_bytes {
+            lines.push(format!("Session too large to verify ({bytes} bytes, limit {MAX_SESSION_BYTES})."));
+            return lines.join("\n");
+        }
         if self.cited.is_empty() && self.unknown.is_empty() {
             lines.push(format!(
                 "- The report cites no tool result, although the latest run has {} step(s).",
@@ -462,8 +468,7 @@ impl Manifest {
                 lines.push(format!("Checked after the last file change ({change}): {check}"))
             }
             (Some(change), None) if done => lines.push(format!(
-                "WARNING: the task changed a file ({change}) and reported Done with no check after it (no read, grep, \
-                 find, ls, or bash ran afterwards)."
+                "WARNING: the task changed a file ({change}) and reported Done with no check after it (no successful check or read of the changed file)."
             )),
             (Some(change), None) => lines.push(format!("Nothing checked the last file change ({change}).")),
             (None, _) => {}
@@ -474,7 +479,10 @@ impl Manifest {
 
 /// The manifest behind `cited_in` (the report and the final reply), for `steps`.
 pub fn manifest(steps: &TaskSteps, cited_in: &str) -> Manifest {
-    let mut manifest = Manifest::default();
+    let mut manifest = Manifest { oversized_bytes: steps.oversized_bytes, ..Manifest::default() };
+    if manifest.oversized_bytes.is_some() {
+        return manifest;
+    }
     let mut seen = Vec::new();
     for reference in crate::citations::references(cited_in) {
         if reference.contains(':') || seen.contains(&reference) {
@@ -502,9 +510,37 @@ pub fn manifest(steps: &TaskSteps, cited_in: &str) -> Manifest {
         }
     }
     if let Some(at) = last_change_at {
-        manifest.checked_after = run[at + 1..].iter().find(|step| checks(step)).map(|step| Mark::of(step));
+        manifest.checked_after = run[at + 1..].iter().find(|step| checks(step, run[at])).map(|step| Mark::of(step));
     }
     manifest
+}
+
+/// A report belongs to the task and round that produced it. If an earlier draft already used
+/// the round's name, the pool chose the next numeric suffix when it set the final report aside.
+pub fn report_path(
+    vault: &nypi_vault::vault::Vault,
+    task: &TaskRecord,
+    round: u32,
+) -> Result<Option<String>, nypi_vault::vault::VaultError> {
+    let Some(workspace) = task.workspace.as_ref().filter(|_| round <= task.round) else { return Ok(None) };
+    if round == task.round {
+        return vault.stored_path(&format!("{workspace}/{REPORT_FILE}")).map(Some);
+    }
+    let first = vault.stored_path(&format!("{workspace}/report.round-{round}.md"))?;
+    let Some((dir, _)) = first.rsplit_once('/') else { return Ok(None) };
+    let prefix = format!("{dir}/report.round-{round}-");
+    let entries = match vault.list(dir) {
+        Err(nypi_vault::vault::VaultError::NotFound(_)) => return Ok(None),
+        result => result?,
+    };
+    let last = entries
+        .into_iter()
+        .filter_map(|e| {
+            let number = e.path.strip_prefix(&prefix)?.strip_suffix(".md")?.parse::<u32>().ok()?;
+            Some((number, e.path))
+        })
+        .max_by_key(|(n, _)| *n);
+    Ok(Some(last.map_or(first, |(_, path)| path)))
 }
 
 /// A settled task as the Principal reviews it: the brief as it reads now, the worker's report
@@ -531,7 +567,10 @@ pub fn dossier(
 ) -> Dossier {
     let read = |name: &str| {
         let (vault, workspace) = (vault?, workspace?);
-        vault.read(&format!("{workspace}/{name}")).ok().filter(|text| !text.trim().is_empty())
+        vault
+            .read(&vault.vault().stored_path(&format!("{workspace}/{name}")).ok()?)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
     };
     let report = read(REPORT_FILE);
     let cited_in = format!("{}\n{answer}", report.as_deref().unwrap_or_default());
@@ -677,7 +716,7 @@ mod tests {
     fn steps(messages: Vec<Message>) -> TaskSteps {
         let mut reader = StepReader::default();
         messages.iter().for_each(|message| reader.take(message, ""));
-        TaskSteps { steps: reader.steps, run_start: reader.run_start }
+        TaskSteps { steps: reader.steps, run_start: reader.run_start, oversized_bytes: None }
     }
 
     #[test]
@@ -700,6 +739,17 @@ mod tests {
         );
         assert!(shown.contains("[t9] matches no tool result") && shown.contains("WARNING"), "{shown}");
 
+        // A failed test, a successful unrelated command and a different file prove nothing.
+        for (tool, arguments, failed) in [
+            ("bash", json!({"command":"cargo test"}), true),
+            ("bash", json!({"command":"pwd"}), false),
+            ("read", json!({"path":"other.rs"}), false),
+        ] {
+            let mut unchecked = session.clone();
+            unchecked.push(call("c3", tool, arguments));
+            unchecked.push(result("c3", tool, "[t3] output", failed));
+            assert!(super::manifest(&steps(unchecked), "").unchecked_change());
+        }
         let mut checked = session;
         checked.push(call("c3", "bash", json!({ "command": "cargo test" })));
         checked.push(result("c3", "bash", "[t3] test result: ok", false));
@@ -810,6 +860,6 @@ mod tests {
         assert_eq!(session_steps(&session)[0].arguments["content"].as_str().unwrap().len(), 3 * INSPECT_CHARS);
 
         std::fs::File::options().append(true).open(&session).unwrap().set_len(MAX_SESSION_BYTES + 1).unwrap();
-        assert!(task_steps(&reads, &paths, &id).is_none(), "too large to read");
+        assert_eq!(task_steps(&reads, &paths, &id).unwrap().oversized_bytes, Some(MAX_SESSION_BYTES + 1));
     }
 }

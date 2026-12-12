@@ -116,6 +116,10 @@ impl Tool for StimulateChat {
                     .collect()
             })
             .unwrap_or_default();
+        let (task_ids, task_rounds) = {
+            let work = current.work.lock().unwrap();
+            (work.ledger_tasks.clone(), work.task_rounds.clone())
+        };
         let stimulus = Stimulus {
             activation: current.id.clone(),
             kind: text("kind").unwrap_or_else(|| "update".into()),
@@ -124,7 +128,8 @@ impl Tool for StimulateChat {
             ask_user: text("ask_user"),
             vault_ref: text("vault_ref"),
             // The tasks it reviewed or started, by their ledger ids (decision D114).
-            task_ids: current.work.lock().unwrap().ledger_tasks.clone(),
+            task_ids,
+            task_rounds,
             artifacts,
             trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
             direct: None,
@@ -448,6 +453,7 @@ impl Tool for TaskTool {
                                 work.started.push(format!("{} ({name})", begun.task));
                                 if !work.ledger_tasks.contains(&begun.task.0) {
                                     work.ledger_tasks.push(begun.task.0.clone());
+                                    work.task_rounds.insert(begun.task.0.clone(), 0);
                                 }
                             }
                             let workspace = begun
@@ -539,6 +545,7 @@ impl Tool for TaskTool {
                         Ok((round, _)) => {
                             touched(&task);
                             let mut work = current.work.lock().unwrap();
+                            work.task_rounds.entry(task.clone()).or_insert(round.saturating_sub(1));
                             if !work.ledger_tasks.contains(&task) {
                                 work.ledger_tasks.push(task.clone());
                             }

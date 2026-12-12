@@ -144,6 +144,7 @@ func inboxEntries(_ now: [String: Any]) -> [InboxEntry] {
 
 /// One turn of the conversation (`nypi_board_proto::ChatTurn`), as far as the app reads it.
 struct ChatTurnEntry {
+    let at: Date?
     let id: String
     let reply: String
     /// Lucia spoke on her own: a stimulus from the Principal, not an answer to the user.
@@ -155,6 +156,7 @@ struct ChatTurnEntry {
         guard let id = turn["turnId"] as? String, let reply = turn["replyText"] as? String,
               let origin = turn["origin"] as? String, let skipped = turn["skipped"] as? Bool else { return nil }
         self.id = id
+        self.at = (turn["at"] as? String).flatMap(parseDate)
         self.reply = reply
         proactive = origin == "principalStimulus"
         self.skipped = skipped
@@ -170,4 +172,47 @@ func chatTurns(_ view: [String: Any]) -> [ChatTurnEntry] {
 /// event and a `ChatView` both hold them under `turns`.
 func changedTurns(_ event: [String: Any]) -> [ChatTurnEntry] {
     chatTurns(event)
+}
+
+func parseDate(_ text: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = formatter.date(from: text) { return date }
+    formatter.formatOptions = [.withInternetDateTime]
+    // chrono writes up to nine digits of a second, which the formatter does not read: cut them.
+    if let dot = text.firstIndex(of: "."), let zone = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
+        return formatter.date(from: String(text[..<dot]) + String(text[zone...]))
+    }
+    return formatter.date(from: text)
+}
+
+/// A bounded receipt window and time watermark keep old unanswered turns quiet on reconnect.
+struct TurnReceipts: Equatable {
+    private var initialized: Bool
+    private var recent: [String]
+    private var newest: Date
+
+    init(saved: [String: Any]?) {
+        initialized = saved != nil
+        recent = saved?["ids"] as? [String] ?? []
+        newest = saved?["newest"] as? Date ?? .distantPast
+    }
+
+    var saved: [String: Any] { ["ids": recent, "newest": newest] }
+
+    mutating func observe(_ turns: [ChatTurnEntry]) -> [ChatTurnEntry] {
+        let prior = newest
+        var known = Set(recent)
+        var fresh = [ChatTurnEntry]()
+        for turn in turns where turn.proactive && !turn.skipped && !turn.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let at = turn.at, at < prior { continue }
+            guard known.insert(turn.id).inserted else { continue }
+            if let at = turn.at { newest = max(newest, at) }
+            recent.append(turn.id)
+            if initialized { fresh.append(turn) }
+        }
+        recent = Array(recent.suffix(512))
+        initialized = true
+        return fresh
+    }
 }

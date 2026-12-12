@@ -96,14 +96,14 @@ function TaskPreview({ taskId, focus }: { taskId: string; focus: "report" | "evi
   );
 }
 
-function NotePreview({ path, label }: { path: string; label: string }) {
-  const { data, error, reload } = useApi<VaultNoteText>(`/api/vault?path=${encodeURIComponent(path)}`);
+function NotePreview({ path, label, reportUrl }: { path: string; label: string; reportUrl?: string }) {
+  const { data, error, reload } = useApi<VaultNoteText>(reportUrl ?? `/api/vault?path=${encodeURIComponent(path)}`);
   return (
     <div>
-      <Head label="Vault · 笔记" title={label.trim() || basename(path)}>
-        <span className="truncate font-mono">{path}</span>
+      <Head label={reportUrl ? "执行报告" : "Vault · 笔记"} title={label.trim() || basename(path)}>
+        <span className="truncate font-mono">{data?.path ?? path}</span>
         <span className="flex-1" />
-        <OpenLink to={`/brain?tab=vault&path=${encodeURIComponent(path)}`}>在 Vault 中打开</OpenLink>
+        {(data?.path || path) && <OpenLink to={`/brain?tab=vault&path=${encodeURIComponent(data?.path ?? path)}`}>在 Vault 中打开</OpenLink>}
       </Head>
       <div className="mt-4">
         {error ? (
@@ -162,6 +162,11 @@ function ArtifactPreview({ attachment }: { attachment: Extract<TurnAttachment, {
 export function AttachmentPreview({ turn, attachment }: { turn: ChatTurn; attachment: TurnAttachment }) {
   switch (attachment.kind) {
     case "report":
+      if (attachment.round !== undefined) {
+        const url = `/api/task/${encodeURIComponent(attachment.taskId)}/report?round=${attachment.round}`;
+        return <NotePreview key={url} path="" label={attachment.title} reportUrl={url} />;
+      }
+      return <TaskPreview taskId={attachment.taskId} focus="report" />;
     case "evidence":
       return <TaskPreview key={attachment.taskId} taskId={attachment.taskId} focus={attachment.kind} />;
     case "vaultNote":

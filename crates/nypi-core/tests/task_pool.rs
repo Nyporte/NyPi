@@ -861,7 +861,7 @@ async fn a_task_that_settles_at_once_is_reviewed_and_frees_its_slot() {
                 if let WorkerEvent::Settled { task: Some(task), outcome, .. } = event {
                     let review = pool.settled(&task, &outcome);
                     if let Some(review) = &review {
-                        pool.release(&review.task.0);
+                        pool.release(&review.task.0, review.round);
                     }
                     let _ = reviewed_tx.send((task, review.is_some()));
                 }

@@ -300,6 +300,7 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 61. Addressable decisions and end-to-end input focus (D162). Answer or dismiss one question by turn id. Preserve each input’s device, folder and attachments through Chat and task dispatch. | A4, A5, B6 | done |
 | 62. Transport replay safety, shared task capacity, session-scoped ACP faults, Codex app-server and harness health (D163). | A4, A5, B6 | done |
 | 63. Fail-closed state sync, verified and recoverable hub moves, macOS process identity and background harness discovery (D164). | A3, A4, A7, B6 | done |
+| 64. Rebuildable vault search, indexed trace and workspace lookups, reconnect baselines, goal-grouped open work, archived round reports, evidence and accepted specialist lessons (D165). | A1, A4, A5, B6 | done |
 
 ## Open items
 

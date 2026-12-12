@@ -107,6 +107,7 @@ pub(super) struct Touched {
     /// The ledger tasks (`t-...`) it reviewed or started, which what it has chat tell the user
     /// names (decision D114).
     pub(super) ledger_tasks: Vec<String>,
+    pub(super) task_rounds: std::collections::BTreeMap<String, u32>,
 }
 
 impl Touched {
@@ -195,6 +196,7 @@ impl Activation {
         for settled in wake.trigger.settled_tasks() {
             let mut work = work.lock().unwrap();
             work.tasks.push(settled.task.clone());
+            work.task_rounds.insert(settled.ledger_id().into(), settled.round);
             if !work.ledger_tasks.iter().any(|known| known == settled.ledger_id()) {
                 work.ledger_tasks.push(settled.ledger_id().to_string());
             }
@@ -530,7 +532,7 @@ impl Runner {
         let headline = settled.brief.name();
         // The trace the task was started in, else the delivery's own (decision D121).
         let trace_id = settled.brief.trace_id.clone().unwrap_or_else(|| id.to_string());
-        self.parts.pool.release(&settled.task);
+        self.parts.pool.accept_round(&settled.task, settled.round);
         (self.parts.stimulate)(Stimulus {
             activation: settled.brief.spawned_by_activation.clone().unwrap_or_else(|| id.to_string()),
             kind: "result".into(),
@@ -539,6 +541,7 @@ impl Runner {
             ask_user: None,
             vault_ref,
             task_ids: vec![settled.ledger_id().to_string()],
+            task_rounds: [(settled.ledger_id().to_owned(), settled.round)].into(),
             artifacts: Vec::new(),
             trace_id: Some(trace_id.clone()),
             direct: Some(id.to_string()),
@@ -717,6 +720,7 @@ impl Runner {
                         // was of, and the board finds their reports by it (decision D114).
                         let mut work = first.work.lock().unwrap();
                         work.tasks.push(other.task.clone());
+                        work.task_rounds.insert(other.ledger_id().into(), other.round);
                         if !work.ledger_tasks.iter().any(|known| known == other.ledger_id()) {
                             work.ledger_tasks.push(other.ledger_id().to_string());
                         }
@@ -1488,7 +1492,7 @@ impl Runner {
         // round's. Every task it had not handled yet is reviewed again or told as it stands, never
         // taken as accepted (decision D131).
         let (sent_back, unhandled): (Vec<Settled>, Vec<Settled>) =
-            settled.into_iter().partition(|settled| self.parts.pool.is_working(&settled.task));
+            settled.into_iter().partition(|settled| self.parts.pool.continued_after(&settled.task, settled.round));
         let said = stimulated || concluded;
         let settled = match failed.as_deref() {
             Some(error) if !unhandled.is_empty() && !stimulated => {
@@ -1503,9 +1507,11 @@ impl Runner {
         // explicitly (holding its result to tell together with others, say) is not passed on to
         // the user as the worker's raw report either.
         for settled in settled {
-            let sent_back = self.parts.pool.is_working(&settled.task);
-            if !sent_back {
-                self.parts.pool.release(&settled.task);
+            let sent_back = self.parts.pool.continued_after(&settled.task, settled.round);
+            if !sent_back && failed.is_none() {
+                self.parts.pool.accept_round(&settled.task, settled.round);
+            } else if !sent_back {
+                self.parts.pool.release(&settled.task, settled.round);
             }
             let round = if sent_back { settled.round + 1 } else { settled.round };
             (self.parts.reviewed)(&settled, !sent_back, said, round);
@@ -1607,13 +1613,14 @@ impl Runner {
             ask_user: None,
             vault_ref: None,
             task_ids,
+            task_rounds: tasks.iter().map(|s| (s.ledger_id().to_owned(), s.round)).collect(),
             artifacts: Vec::new(),
             trace_id: Some(activation.trace_id.clone()),
             direct: None,
             choices: Vec::new(),
         });
         for settled in tasks {
-            self.parts.pool.release(&settled.task);
+            self.parts.pool.release(&settled.task, settled.round);
             (self.parts.reviewed)(&settled, true, true, settled.round);
         }
     }

@@ -19,6 +19,7 @@
 pub mod activations;
 pub mod audit;
 pub mod cache;
+mod catalog;
 pub mod economics;
 pub mod pulses;
 pub mod story;

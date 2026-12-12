@@ -8,14 +8,14 @@
 //! spent it. Where a log says nothing of spending (before D107), or is gone, the decision
 //! journal's line of the activation stands in.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use super::audit::ms_of;
 use super::cache::{FileStamp, ReadCache};
 use super::usage::Usage;
 use crate::config::Paths;
-use crate::principal::{self, ActivationEvent, ActivationLine, Decision, DecisionJournal, Trigger};
+use crate::principal::{self, ActivationEvent, ActivationLine, Decision, Trigger};
 
 /// One model call of an activation's.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,31 +257,18 @@ pub fn try_act(reads: &ReadCache, paths: &Paths, id: &str) -> std::io::Result<Op
 /// The activations with anything in them from `since` on, oldest first: those the index names
 /// from then on, and those begun before and never ended whose log was written to since.
 pub fn since(reads: &ReadCache, paths: &Paths, since: i64) -> Vec<Arc<Act>> {
-    let lines = principal::activation_index(paths);
-    let mut order: Vec<&str> = Vec::new();
-    // Whether the index names it since, and whether it says it ended.
-    let mut known: HashMap<&str, (bool, bool)> = HashMap::new();
-    for line in lines.iter() {
-        let entry = known.entry(&line.id).or_insert_with(|| {
-            order.push(&line.id);
-            (false, false)
-        });
-        entry.0 |= ms_of(&line.at).is_some_and(|at| at >= since);
-        entry.1 |= ended(&line.state);
-    }
+    let Ok(index) = super::catalog::activations(paths) else { return Vec::new() };
+    let mut named: HashSet<_> =
+        index.times.range(since..).flat_map(|(_, positions)| positions).map(|pos| &index.lines[*pos].id).collect();
     let written = |id: &str| {
         FileStamp::of(&paths.activation_log(id))
             .and_then(|stamp| stamp.modified().duration_since(std::time::UNIX_EPOCH).ok())
             .is_some_and(|at| at.as_millis() as i64 >= since)
     };
-    order
-        .into_iter()
-        .filter(|id| {
-            let (named, over) = known[id];
-            named || (!over && written(id))
-        })
-        .filter_map(|id| act(reads, paths, id))
-        .collect()
+    named.extend(index.open.iter().filter(|id| written(id)));
+    let mut ids: Vec<_> = named.into_iter().collect();
+    ids.sort_by_key(|id| index.ids[*id][0]);
+    ids.into_iter().filter_map(|id| act(reads, paths, id)).collect()
 }
 
 fn ended(state: &str) -> bool {
@@ -295,53 +282,99 @@ pub struct Spent {
     pub call: Call,
 }
 
-/// The Principal's model calls from `since` to before `until`, as its activations' logs say them;
-/// the journal's line of one whose log is gone, or says nothing of what it spent, is one call.
-pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spent> {
-    let inside = |at: i64| at >= since && at < until;
-    let mut out = Vec::new();
-    let mut take = |activation: &str, calls: &[Call]| {
-        out.extend(
-            calls
-                .iter()
-                .filter(|call| inside(call.at))
-                .map(|call| Spent { activation: activation.to_string(), call: call.clone() }),
-        );
+/// Completed calls indexed by time, owned by the reader. The generation changes when the
+/// underlying cursor resets, including replacement with a log of the same length.
+#[derive(Default)]
+struct Spending {
+    floor: i64,
+    activations: Arc<()>,
+    decisions: Arc<()>,
+    positions: (usize, usize),
+    times: BTreeMap<(i64, String, usize), Call>,
+    by_id: HashMap<String, Vec<(i64, String, usize)>>,
+}
+
+/// Read one activation's canonical calls, falling back to its first decision with spending
+/// when its story is absent or predates per-turn usage.
+fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catalog::Decisions) -> Vec<Call> {
+    let logged = act(reads, paths, id);
+    if let Some(act) = &logged
+        && act.usage != Usage::default()
+    {
+        return act.calls.clone();
+    }
+    let decision = decisions
+        .ids
+        .get(id)
+        .into_iter()
+        .flatten()
+        .map(|pos| &decisions.rows[*pos])
+        .find(|d| (!d.model.is_empty() || d.cost > 0.0 || d.tokens > 0) && ms_of(&d.at).is_some());
+    let Some(d) = decision else { return Vec::new() };
+    let whole = Call {
+        at: ms_of(&d.at).unwrap_or_default(),
+        model: d.model.clone(),
+        usage: usage_of(d),
+        latency_ms: (d.duration_ms > 0).then_some(d.duration_ms),
+        error: d.disposition == "error",
     };
-    let mut counted: HashSet<String> = HashSet::new();
-    for act in self::since(reads, paths, since) {
-        if act.usage != Usage::default() {
-            counted.insert(act.id.clone());
-            take(&act.id, &act.calls);
-        }
+    let mut calls = logged.map(|a| a.calls.clone()).unwrap_or_default();
+    match calls.last_mut() {
+        Some(last) => *last = Call { error: last.error, latency_ms: last.latency_ms, ..whole },
+        None => calls.push(whole),
     }
-    for decision in DecisionJournal::new(paths).snapshot().iter() {
-        let spending = !decision.model.is_empty() || decision.cost > 0.0 || decision.tokens > 0;
-        let Some(at) = ms_of(&decision.at).filter(|at| inside(*at) && spending) else { continue };
-        if !counted.insert(decision.activation_id.clone()) {
-            continue;
-        }
-        let logged = act(reads, paths, &decision.activation_id);
-        if let Some(act) = logged.as_ref().filter(|act| act.usage != Usage::default()) {
-            take(&act.id, &act.calls);
-            continue;
-        }
-        let whole = Call {
-            at,
-            model: decision.model.clone(),
-            usage: usage_of(decision),
-            latency_ms: (decision.duration_ms > 0).then_some(decision.duration_ms),
-            error: decision.disposition == "error",
+    calls
+}
+
+/// Historical stories are read once for a window. On subsequent looks only new journal
+/// positions and stories still open can change the indexed calls.
+pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spent> {
+    if since >= until {
+        return Vec::new();
+    }
+    let shared = reads
+        .view(&paths.home, "principal-calls", "", |_| Some(Arc::new(Mutex::new(Spending::default()))))
+        .expect("always initialized");
+    let mut kept = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (Ok(acts), Ok(decisions)) = (super::catalog::activations(paths), super::catalog::decisions(paths)) else {
+        return Vec::new();
+    };
+    let mut changed = HashSet::new();
+    if since < kept.floor
+        || !Arc::ptr_eq(&kept.activations, &acts.generation)
+        || !Arc::ptr_eq(&kept.decisions, &decisions.generation)
+    {
+        *kept = Spending {
+            floor: since,
+            activations: acts.generation.clone(),
+            decisions: decisions.generation.clone(),
+            ..Default::default()
         };
-        // Its calls are counted from its log where there is one, with the journal's spending.
-        let mut calls = logged.map(|act| act.calls.clone()).unwrap_or_default();
-        match calls.last_mut() {
-            Some(last) => *last = Call { error: last.error, latency_ms: last.latency_ms, ..whole },
-            None => calls.push(whole),
-        }
-        take(&decision.activation_id, &calls);
+        changed.extend(acts.times.range(since..).flat_map(|(_, ids)| ids).map(|pos| &acts.lines[*pos].id));
+        changed.extend(
+            decisions.times.range(since..).flat_map(|(_, ids)| ids).map(|pos| &decisions.rows[*pos].activation_id),
+        );
+    } else {
+        changed.extend(acts.lines[kept.positions.0..].iter().map(|line| &line.id));
+        changed.extend(decisions.rows[kept.positions.1..].iter().map(|line| &line.activation_id));
     }
-    out
+    changed.extend(&acts.open);
+    for id in changed {
+        for key in kept.by_id.remove(id).into_iter().flatten() {
+            kept.times.remove(&key);
+        }
+        let floor = kept.floor;
+        for (n, call) in calls_of(reads, paths, id, &decisions).into_iter().enumerate().filter(|(_, c)| c.at >= floor) {
+            let key = (call.at, id.clone(), n);
+            kept.by_id.entry(id.clone()).or_default().push(key.clone());
+            kept.times.insert(key, call);
+        }
+    }
+    kept.positions = (acts.lines.len(), decisions.rows.len());
+    kept.times
+        .range((since, String::new(), 0)..(until, String::new(), 0))
+        .map(|((_, id, _), call)| Spent { activation: id.clone(), call: call.clone() })
+        .collect()
 }
 
 fn usage_of(decision: &Decision) -> Usage {
@@ -441,6 +474,57 @@ pub fn row_of(act: &Arc<Act>, lines: &[ActivationLine], decisions: &[Decision], 
     row
 }
 
+/// Only the positions of this activation are visited, even in a multi-year journal.
+pub fn indexed_row(paths: &Paths, act: &Arc<Act>, alive: &HashSet<String>) -> std::io::Result<Row> {
+    let lines = super::catalog::activations(paths)?;
+    let decisions = super::catalog::decisions(paths)?;
+    Ok(row_indexed(act, &lines, &decisions, alive))
+}
+
+pub(super) fn row_indexed(
+    act: &Arc<Act>,
+    lines: &super::catalog::Activations,
+    decisions: &super::catalog::Decisions,
+    alive: &HashSet<String>,
+) -> Row {
+    let mut row = Row::new(&act.id);
+    for pos in lines.ids.get(&act.id).into_iter().flatten() {
+        row.line(&lines.lines[*pos]);
+    }
+    for pos in decisions.ids.get(&act.id).into_iter().flatten() {
+        row.decision(&decisions.rows[*pos]);
+    }
+    row.settle(|| Some(act.clone()), alive);
+    row
+}
+
+/// A review still awaiting its verdict keeps its tasks visible, including a held batch.
+pub fn awaiting_review(reads: &ReadCache, paths: &Paths) -> HashSet<String> {
+    let Ok(index) = super::catalog::activations(paths) else { return HashSet::new() };
+    let mut tasks = HashSet::new();
+    for host in &index.open {
+        // A coalesced sibling's own activation has already ended, but its verdict is the host's.
+        for id in std::iter::once(host).chain(index.hosted.get(host).into_iter().flatten()) {
+            let first = &index.lines[index.ids[id][0]];
+            if !matches!(first.kind.as_str(), "taskSettled" | "taskSettledBatch") {
+                continue;
+            }
+            if !first.reviewed_tasks.is_empty() {
+                tasks.extend(first.reviewed_tasks.iter().cloned());
+            } else if let Some(act) = act(reads, paths, id) {
+                // Rows written before D165 keep the task identity in the canonical trigger.
+                tasks.extend(act.trigger.iter().flat_map(Trigger::settled_tasks).map(|s| s.ledger_id().to_owned()));
+            }
+        }
+    }
+    tasks
+}
+
+/// Count decisions within the displayed time window from the time index.
+pub fn decisions_since(paths: &Paths, since: i64) -> usize {
+    super::catalog::decisions(paths).map_or(0, |d| d.times.range(since..).map(|(_, rows)| rows.len()).sum())
+}
+
 /// The activations the Principal's process says it holds now (running, set aside, or queued).
 pub fn alive(paths: &Paths) -> HashSet<String> {
     principal::saved_status(paths).map(|saved| held(&saved.status)).unwrap_or_default()
@@ -455,11 +539,13 @@ pub fn held(status: &principal::PrincipalStatus) -> HashSet<String> {
 /// each, and whether it sent the task back (a review of a batch sends back some of its tasks and
 /// accepts the rest).
 pub fn reviews(reads: &ReadCache, paths: &Paths, task: &str) -> Vec<(Decision, bool)> {
-    DecisionJournal::new(paths)
-        .snapshot()
-        .iter()
-        .filter(|decision| matches!(decision.trigger_kind.as_str(), "taskSettled" | "taskSettledBatch"))
-        .filter(|decision| decision.tasks_touched.iter().any(|touched| touched == task))
+    let Ok(index) = super::catalog::decisions(paths) else { return Vec::new() };
+    index
+        .reviews
+        .get(task)
+        .into_iter()
+        .flatten()
+        .map(|pos| &index.rows[*pos])
         .map(|decision| {
             let sent_back = act(reads, paths, &decision.activation_id).is_some_and(|act| act.sent_back_task(task));
             (decision.clone(), sent_back)
@@ -535,6 +621,26 @@ mod tests {
         }
     }
 
+    /// Both dossiers in a coalesced review stay open until the host reaches its verdict.
+    #[test]
+    fn a_joined_sibling_is_actionable_until_the_batch_finishes() {
+        let home = Home::new();
+        let line = |id, state, summary, tasks: &[&str]| {
+            crate::jsonl::append(
+                &home.paths.activations_index(),
+                &json!({"id":id,"at":home.ago(0),"kind":"taskSettled","state":state,
+                    "summary":summary,"reviewedTasks":tasks}),
+            )
+            .unwrap();
+        };
+        line("host", "created", "", &["t-1"]);
+        line("child", "created", "", &["t-2"]);
+        line("child", "joined", "host", &[]);
+        assert_eq!(awaiting_review(&home.reads, &home.paths), ["t-1".to_owned(), "t-2".to_owned()].into());
+        line("host", "finished", "", &[]);
+        assert!(awaiting_review(&home.reads, &home.paths).is_empty());
+    }
+
     /// The Principal's spending is its model calls', each when it was made: an activation still
     /// running or cut off counts, one that went over midnight counts on both sides of it, and a
     /// journal line adds nothing to what its log already says (decision D135).
@@ -559,7 +665,7 @@ mod tests {
         home.said("a-2", 10, 5, 1.0);
         assert_eq!(home.spent(40, -1), (1, 5, 1.0));
         let lines = principal::activation_index(&home.paths);
-        let decisions = DecisionJournal::new(&home.paths).snapshot();
+        let decisions = crate::principal::DecisionJournal::new(&home.paths).snapshot();
         let row = |id: &str| {
             let act = act(&home.reads, &home.paths, id).unwrap();
             row_of(&act, &lines, &decisions, &alive(&home.paths))

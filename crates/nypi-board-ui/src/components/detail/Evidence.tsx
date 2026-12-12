@@ -159,6 +159,9 @@ function ManifestBody({ manifest, unknownRefs }: { manifest: EvidenceManifest; u
       return next;
     });
 
+  // No check counts are known for a session the harness could not inspect.
+  if (manifest.oversizedSessionBytes) return <p className="p-4 text-sm text-warn">会话文件超过 256 MiB，未能核验（{manifest.oversizedSessionBytes} 字节）。</p>;
+
   return (
     <>
       <div className="space-y-1.5 border-b px-4 py-2.5 text-2xs">

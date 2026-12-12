@@ -128,8 +128,17 @@ export function Vault() {
     setParams(next);
   };
 
-  const f = filter.trim().toLowerCase();
-  const matches = data ? data.folders.reduce((n, folder) => n + folder.notes.filter((x) => !f || x.path.toLowerCase().includes(f)).length, 0) : 0;
+  const [query, setQuery] = useState("");
+  // Coalesce keystrokes before reconciling external Markdown edits for a search.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(filter.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [filter]);
+  const f = filter.trim() ? query : "";
+  // A search reads all vault folders, including notes outside the recent browse list.
+  const search = useApi<VaultFolder[]>(f ? `/api/brain/vault?q=${encodeURIComponent(f)}` : null);
+  const folders = f ? search.data : data?.folders;
+  const listError = f ? search.error : error;
   const showsList = wide || !(path || missing);
   // The list comes back where it was; a note opened by link (not by a click in the list) is
   // brought into view in it, once.
@@ -149,25 +158,25 @@ export function Vault() {
       <div className="px-4 pb-3 pt-4">
         <label className="relative block">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="筛选笔记" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="筛选笔记" />
+          <input className="field h-8 pl-8 text-sm touch:text-base" placeholder="搜索整个 Vault" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="搜索整个 Vault" />
         </label>
       </div>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-2 pb-6" onScroll={(e) => keepScroll("vault", e.currentTarget.scrollTop)}>
-        {!data ? (
-          error ? (
+        {!folders ? (
+          listError ? (
             <div className="px-2">
-              <ErrorNote compact error={error} onRetry={reload} />
+              <ErrorNote compact error={listError} onRetry={f ? search.reload : reload} />
             </div>
           ) : (
             <Skeleton lines={10} className="px-2" />
           )
-        ) : f && matches === 0 ? (
+        ) : f && folders.length === 0 ? (
           <Empty compact icon={<Search />} title="没有匹配的笔记">
-            Vault 中没有名称或文件夹包含“{filter.trim()}”的笔记。
+            没有找到与“{filter.trim()}”相关的笔记。
           </Empty>
         ) : (
-          data.folders.map((folder) => {
-            const notes = folder.notes.filter((n) => !f || n.path.toLowerCase().includes(f));
+          folders.map((folder) => {
+            const notes = folder.notes;
             if (!notes.length && (f || !folder.notes.length)) return null;
             return (
               <div key={folder.name} className="mb-4">

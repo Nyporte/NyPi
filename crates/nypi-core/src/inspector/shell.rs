@@ -113,6 +113,31 @@ pub(super) fn read(command: &str) -> Reading {
     reading
 }
 
+/// A successful standalone test/check invocation. A compound command's exit status can belong
+/// to a different program, so its success cannot establish that the check passed.
+pub(crate) fn is_check_command(command: &str) -> bool {
+    if command.contains(['|', ';', '&', '\n', '$', '`', '>', '<', '(', ')', '!']) {
+        return false;
+    }
+    let reading = read(command);
+    let [run] = reading.runs.as_slice() else { return false };
+    let args: Vec<_> = run.words.iter().skip(1).map(String::as_str).collect();
+    reading.whole
+        && run.certain
+        && match (run.program(), args.as_slice()) {
+            ("cargo", ["test" | "check" | "clippy", ..])
+            | ("go", ["test" | "vet", ..])
+            | ("make", ["test" | "check", ..])
+            | ("npm" | "pnpm" | "yarn", ["test", ..])
+            | ("npm" | "pnpm" | "yarn", ["run", "test" | "typecheck" | "lint" | "check", ..])
+            | ("python" | "python3", ["-m", "pytest" | "unittest", ..])
+            | ("pytest" | "check.sh", _) => !args
+                .iter()
+                .any(|a| matches!(*a, "--help" | "-h" | "--version" | "--list" | "--collect-only" | "--no-run")),
+            _ => false,
+        }
+}
+
 /// Programs that run the program named after their own options.
 const WRAPPERS: [&str; 22] = [
     "sudo",

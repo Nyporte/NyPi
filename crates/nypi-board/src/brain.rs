@@ -94,7 +94,7 @@ pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Result
         memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).snapshot()?.len() as u32,
         portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).try_load()?.len() as u32,
         reflections: reflection_files(paths).len() as u32,
-        reviews_today: PassLog::new(paths.dmn_passes()).try_today(now)?.0 as u32,
+        reviews_today: PassLog::new(paths.dmn_passes()).recent_day(now, 0)?.0 as u32,
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).try_list()?.len() as u32,
     })
 }
@@ -238,34 +238,17 @@ pub fn review(
     settings: &Settings,
     now: DateTime<Utc>,
 ) -> Result<ReviewView, ReadError> {
-    let mut passes = nypi_vault::jsonl::records::<nypi_core::review_log::Pass>(&paths.dmn_passes())?.as_ref().clone();
-    let midnight = now.with_timezone(&chrono::Local).date_naive();
-    let is_today = |at: &str| {
-        DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.with_timezone(&chrono::Local).date_naive() == midnight)
-    };
-    // Every kind counts: an older engine's pass was a review of the day too.
-    let used_today = passes.iter().filter(|pass| is_today(&pass.at)).count() as u32;
-    let cost_today = passes.iter().filter(|pass| is_today(&pass.at)).map(|pass| pass.cost).sum();
-    passes.reverse();
-    passes.truncate(PASSES_SHOWN);
+    let (count, cost_today, passes) = PassLog::new(paths.dmn_passes()).recent_day(now, PASSES_SHOWN)?;
+    let used_today = count as u32;
     let roots = Roots::open(reads, paths)?;
-    let lines = nypi_vault::jsonl::records::<nypi_core::principal::ActivationLine>(&paths.activations_index())?;
-    let idle: Vec<(i64, &str)> = lines
-        .iter()
-        .filter(|line| line.kind == "idle" && line.state == "created")
-        .filter_map(|line| ms_of(&line.at).map(|at| (at, line.id.as_str())))
-        .collect();
     let passes = passes
         .into_iter()
         .map(|pass| {
             let at = ms_of(&pass.at).unwrap_or_default();
             let named = pass.activation.as_deref().and_then(|id| roots.of_activation(id));
-            let trace_id = named.or_else(|| pass.task.as_deref().and_then(|task| roots.of_task(task))).or_else(|| {
-                idle.iter()
-                    .filter(|(created, _)| (created - at).abs() <= PASS_SLACK_MS)
-                    .min_by_key(|(created, _)| (created - at).abs())
-                    .and_then(|(_, id)| roots.of_activation(id))
-            });
+            let trace_id = named
+                .or_else(|| pass.task.as_deref().and_then(|task| roots.of_task(task)))
+                .or_else(|| roots.idle_near(at, PASS_SLACK_MS));
             ReviewPass {
                 why: why(pass.why),
                 outcome: outcome(pass.outcome),

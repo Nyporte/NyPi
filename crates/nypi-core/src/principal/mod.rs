@@ -526,6 +526,9 @@ pub struct Stimulus {
     /// reports and evidence open beneath chat's message.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_ids: Vec<String>,
+    /// Rounds whose reports the Principal attached. Older turns have only task ids.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub task_rounds: std::collections::BTreeMap<String, u32>,
     /// Notes, files, and links the Principal attached.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,

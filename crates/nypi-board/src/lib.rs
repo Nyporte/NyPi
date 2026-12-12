@@ -101,6 +101,7 @@ pub struct Board {
     hub: Hub,
     acknowledged: Mutex<VecDeque<String>>,
     now: watch::Sender<Arc<Now>>,
+    now_refresh: tokio::sync::Mutex<()>,
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
     /// with the store (decision D87): the home's one, shared with the hub it runs in.
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
@@ -164,6 +165,7 @@ impl Board {
             hosted: desk.is_some(),
             hub: Hub::new(scrubber.clone(), desk),
             acknowledged: Mutex::new(acknowledged),
+            now_refresh: Default::default(),
             now: watch::Sender::new(Arc::new(Now::default())),
             scrubber,
             settings: Mutex::default(),
@@ -221,7 +223,7 @@ impl Board {
     /// The home screen as it is now. It is made again at every hint and every look while a stream
     /// follows it, so it reads only what a client draws (decision D147).
     fn compute_now(&self) -> Now {
-        let tasks = Ledger::new(self.paths.ledger()).snapshot();
+        let ledger = Ledger::new(self.paths.ledger());
         let now = chrono::Utc::now();
         // The day's alerts as the board's `ReadCache` keeps them: each was taken from the audit
         // log as its line was read, so a look that finds nothing appended reads none of it again.
@@ -247,7 +249,12 @@ impl Board {
         let unread = unread
             .map(|error| settings_alert(&self.paths, &error))
             .filter(|alert| !acknowledged.contains(&alert.key()));
-        let graph = records::graph(&tasks, now, ledger::process_alive, |task| self.hub.running(task));
+        let pending = nypi_core::read_model::activations::awaiting_review(&self.reads, &self.paths);
+        let tasks = ledger.open_and_recent(
+            (now - chrono::Duration::minutes(records::GRAPH_RECENT_MINUTES)).timestamp_millis(),
+            &pending,
+        );
+        let graph = records::graph(&tasks, now, &pending, ledger::process_alive, |task| self.hub.running(task));
         Now {
             inbox: {
                 let decisions =
@@ -282,7 +289,7 @@ impl Board {
             processes,
             // The whole hub at a look (decision D80): the tree of tasks and the devices, read
             // from where the hub keeps them.
-            campaigns: planes::campaigns(&self.paths, &graph, &tasks),
+            campaigns: planes::campaigns(&self.paths, &graph, &ledger),
             planes: {
                 let mut planes = planes::planes(&self.reads, &self.paths, &settings, now);
                 // Which flight runs and at what step, not what it wrote (decision D120): the
@@ -626,12 +633,23 @@ pub fn print_link(paths: &Paths) -> anyhow::Result<i32> {
 /// nothing keeps it current then (`publish_now`, decision D132).
 async fn now_current(board: &Arc<Board>) -> Arc<Now> {
     if board.now.receiver_count() == 0 {
-        let reader = board.clone();
-        if let Ok(now) = tokio::task::spawn_blocking(move || reader.compute_now()).await {
-            board.now.send_replace(Arc::new(now));
-        }
+        refresh_now(board).await;
     }
     board.now.borrow().clone()
+}
+
+/// Serialize baseline builds and publications so an older read cannot replace a newer one.
+async fn refresh_now(board: &Arc<Board>) {
+    let _guard = board.now_refresh.lock().await;
+    let worker = board.clone();
+    let Ok(now) = tokio::task::spawn_blocking(move || worker.compute_now()).await else { return };
+    board.now.send_if_modified(|current| {
+        if **current == now {
+            return false;
+        }
+        *current = Arc::new(now);
+        true
+    });
 }
 
 /// Keep the home screen current, take what the hub's runtimes report (inside the hub), and
@@ -714,15 +732,7 @@ async fn publish_now(board: Arc<Board>) {
         }
         tokio::time::sleep(SETTLE).await;
         while changes.try_recv().is_ok() {}
-        let worker = board.clone();
-        let Ok(now) = tokio::task::spawn_blocking(move || worker.compute_now()).await else { continue };
-        board.now.send_if_modified(|current| {
-            if **current == now {
-                return false;
-            }
-            *current = Arc::new(now);
-            true
-        });
+        refresh_now(&board).await;
     }
 }
 

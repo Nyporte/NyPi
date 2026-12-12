@@ -1156,6 +1156,7 @@
           "kind": "report",
           "taskId": "t1",
           "title": "Clean the build",
+          "round": 0,
           "hasReportMd": true,
           "chars": 812
         },
@@ -1175,6 +1176,7 @@
       "kind": "report",
       "taskId": "t1",
       "title": "Clean the build",
+      "round": 0,
       "hasReportMd": true,
       "chars": 812
     },
@@ -1358,6 +1360,21 @@
       },
       "rounds": 1,
       "steps": []
+    },
+    {
+      "kind": "evidence",
+      "report": "Session evidence unavailable.",
+      "verifiedRefs": [],
+      "unknownRefs": [],
+      "uncheckedChange": false,
+      "manifest": {
+        "oversizedSessionBytes": 268435457,
+        "entries": [],
+        "runSteps": 0,
+        "fileChanges": 0,
+        "lastChange": null,
+        "checkedAfter": null
+      }
     },
     {
       "kind": "evidence",

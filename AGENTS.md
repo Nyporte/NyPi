@@ -431,6 +431,11 @@ before changing what a rule protects. Code is named only where a change must go 
 
 ## Storage and processes
 
+- **Derived indexes (D165).** Keep canonical Markdown, JSON and JSONL readable on their own. Maintain the vault's
+  SQLite WAL/FTS5 cache in `nypi-vault`, exclude its files from standby sync, and accept vectors only against the
+  digest of their complete input. Index causal and workspace keys as journal cursors advance.
+- **Daily work (D165).** Cap settled history alone. Resolve reports by task and round through archive moves. Promote
+  clean specialist rounds after acceptance. Reconnect from current snapshots and retain bounded notification receipts.
 - **Logs go through `nypi-vault`** (D126, D150): append with `jsonl::append` or `append_all`, under the file's one
   write lock (`append_unsynced` for the audit log); decide a change from what a log holds with `Folded::append_with`;
   fold with the state's own `LogFold`; read lines with `jsonl::records`. Never give a store a write lock of its own,

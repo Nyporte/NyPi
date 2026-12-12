@@ -113,14 +113,28 @@ impl Specialist {
     /// Append one line about a finished run; the next run reads it. Scrubbed before it is cut,
     /// and written whole under the file's lock, so two runs that end together both leave theirs
     /// (decision D133).
-    pub fn record_experience(&self, task: &TaskId, status: &RunStatus, scrubber: &LiveScrubber) -> std::io::Result<()> {
+    pub fn record_experience(
+        &self,
+        task: &TaskId,
+        round: u32,
+        status: &RunStatus,
+        scrubber: &LiveScrubber,
+    ) -> std::io::Result<()> {
+        if status.kind != crate::status::StatusKind::Done {
+            return Ok(());
+        }
         let date = chrono::Local::now().format("%Y-%m-%d");
         let text = scrubber.scrub(&status.text);
         let summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
         let derived = if status.synthesized { " (status derived by NyPi)" } else { "" };
-        let line = format!("- {date} {}: {summary}{derived} [task {task}]\n", status.kind.label());
+        let key = format!("[task {task} round {round}]");
+        let line = format!("- {date} {}: {summary}{derived} {key}\n", status.kind.label());
         nypi_vault::atomic::update(&self.experience_path(), true, |before| {
             let mut log = before.unwrap_or_else(|| format!("# Experience of {}\n\n", self.name).into_bytes());
+            // Replaying an accepted review is idempotent under the same whole-file lock.
+            if String::from_utf8_lossy(&log).lines().any(|line| line.ends_with(&key)) {
+                return Ok((None, ()));
+            }
             if !log.ends_with(b"\n") {
                 log.push(b'\n');
             }
@@ -251,14 +265,16 @@ mod tests {
             nypi_vault::secrets::Handle::parse("cred://x/y").unwrap(),
             nypi_vault::secrets::Secret::new("topsecret-value"),
         )]));
-        analyst.record_experience(&TaskId("t-1".into()), &status, &scrubber).unwrap();
-        assert!(analyst.briefing().contains("checked the numbers [task t-1]"));
+        analyst.record_experience(&TaskId("t-1".into()), 0, &status, &scrubber).unwrap();
+        assert!(analyst.briefing().contains("checked the numbers [task t-1 round 0]"));
         // Runs that end together each leave their line, with no secret in it (decision D133).
         std::thread::scope(|scope| {
             for n in 0..8 {
                 let (analyst, scrubber, mut status) = (&analyst, &scrubber, status.clone());
                 status.text = format!("used topsecret-value {n}");
-                scope.spawn(move || analyst.record_experience(&TaskId(format!("t-a{n}")), &status, scrubber).unwrap());
+                scope.spawn(move || {
+                    analyst.record_experience(&TaskId(format!("t-a{n}")), 0, &status, scrubber).unwrap()
+                });
             }
         });
         let log = std::fs::read_to_string(analyst.experience_path()).unwrap();

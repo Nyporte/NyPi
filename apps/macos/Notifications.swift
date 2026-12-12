@@ -52,8 +52,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// must not make every item that waits on the user be posted again.
     private var missingSince: [String: Date] = [:]
     static let goneAfter: TimeInterval = 10
-    /// The conversation's turns seen since the stream started; None until the first look.
-    private var seenTurns: Set<String>?
+    /// A bounded receipt list survives sleep, hub restarts and relaunches. Absence means first launch.
+    private var receipts = TurnReceipts(saved: UserDefaults.standard.dictionary(forKey: "recentNotificationTurns"))
+    private(set) var bannersDisabled = false
+
+    func refreshPermission() {
+        center?.getNotificationSettings { [weak self] settings in
+            let disabled = settings.authorizationStatus == .denied || settings.alertSetting == .disabled
+                || (settings.authorizationStatus == .authorized && settings.alertStyle == .none)
+            DispatchQueue.main.async { self?.bannersDisabled = disabled }
+        }
+    }
 
     override init() {
         // Notifications need a bundle; a bare executable (a build check) runs without them.
@@ -88,12 +97,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             ],
             intentIdentifiers: [], options: [])
         center.setNotificationCategories([approval, join, joinBrowser])
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in self?.refreshPermission() }
     }
 
-    /// A new stream: its first look at the conversation is a baseline, not news.
+    /// A new stream starts its own grace period for vanished inbox items.
     func streamStarted() {
-        seenTurns = nil
         missingSince = [:]
     }
 
@@ -177,18 +185,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func turns(_ turns: [ChatTurnEntry]) {
-        guard var seen = seenTurns else {
-            seenTurns = Set(turns.map(\.id))
-            return
+        let before = receipts
+        let fresh = receipts.observe(turns)
+        if receipts != before { defaults.set(receipts.saved, forKey: "recentNotificationTurns") }
+        guard !userIsLooking() else { return }
+        for turn in fresh {
+            post(key: "turn:\(turn.id)", title: Words.lucia, body: turn.reply, info: ["path": "/?turn=\(queryPart(turn.id))"])
         }
-        let looking = userIsLooking()
-        for turn in turns {
-            guard seen.insert(turn.id).inserted else { continue }
-            let reply = turn.reply.trimmingCharacters(in: .whitespacesAndNewlines)
-            if looking || !turn.proactive || turn.skipped || reply.isEmpty { continue }
-            post(key: "turn:\(turn.id)", title: "Lucia", body: reply, info: ["path": "/?turn=\(queryPart(turn.id))"])
-        }
-        seenTurns = seen
     }
 
     private func postApproval(id: String, tool: String, summary: String, reason: String, task: String?, key: String) {
@@ -282,16 +285,4 @@ func queryPart(_ value: String) -> String {
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-._~")
     return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-}
-
-func parseDate(_ text: String) -> Date? {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = formatter.date(from: text) { return date }
-    formatter.formatOptions = [.withInternetDateTime]
-    // chrono writes up to nine digits of a second, which the formatter does not read: cut them.
-    if let dot = text.firstIndex(of: "."), let zone = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
-        return formatter.date(from: String(text[..<dot]) + String(text[zone...]))
-    }
-    return formatter.date(from: text)
 }

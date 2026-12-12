@@ -40,6 +40,8 @@ function enqueue(event: LiveEvent): void {
 
 /** The reads under way that bring flights again whole, by what they read. */
 const resyncing = new Set<string>();
+// Delayed HTTP reads belong to the stream generation that requested them.
+let generation = 0;
 
 /** Read `live` again whole after a piece of it went missing, one read at a time for each source.
  * The held flight stays as it stood meanwhile (true, only behind): the pieces after the gap are not
@@ -56,6 +58,7 @@ export function recoverFlight(live: PlaneLive): void {
   }
   const source = live.plane === "worker" ? `/api/task/${enc(live.taskId!)}` : "/api/now";
   if (resyncing.has(source)) return;
+  const started = generation;
   resyncing.add(source);
   window.setTimeout(() => {
     const read: Promise<(PlaneLive | null | undefined)[]> =
@@ -64,11 +67,12 @@ export function recoverFlight(live: PlaneLive): void {
         : get<Now>(source).then((now) => [now.planes?.chat.live, now.planes?.principal.live]);
     void read
       .then((flights) => {
+        if (started !== generation) return;
         for (const flight of flights) if (flight) useBoard.getState().takePlane(flight);
       })
       .catch(() => {})
       .finally(() => {
-        resyncing.delete(source);
+        if (started === generation) resyncing.delete(source);
       });
   }, 300);
 }
@@ -159,7 +163,11 @@ export function openRootStream(around?: Surroundings): () => void {
     opened.onopen = () => {
       if (source !== opened) return;
       backoff = 1000;
-      useBoard.getState().setConn("live");
+      // Events queued before sleep belong to the old connection. The server now sends every live slot.
+      queued = [];
+      generation++;
+      resyncing.clear();
+      useBoard.getState().beginStream();
       // The stream sends the home screen, the flights, and the conversation as it opens: a
       // reconnect needs no second read racing it. The traces it does not send whole: what shows
       // them reads them once more, since changes may have gone by while it was away.

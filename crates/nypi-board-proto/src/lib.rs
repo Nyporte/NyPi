@@ -337,6 +337,10 @@ pub struct TaskDetail {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceManifest {
+    /// The session exceeded the evidence size bound; no step was inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub oversized_session_bytes: Option<u64>,
     /// The cited steps, in the order first cited.
     pub entries: Vec<EvidenceEntry>,
     /// Tool results of the task's latest run, and how many of them changed files.
