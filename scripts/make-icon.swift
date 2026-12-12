@@ -6,9 +6,9 @@
 // writes NyPi.app's AppIcon.icns and its menu-bar icons (template PNGs at 1x and 2x, and the attention
 // variant with the spark-coloured dot) into <folder> instead; scripts/build-macos-app.sh uses it.
 //
-// The mark is a lens catching the light: a ring round the orange spark, with three short
-// sticks of shine off its upper right (straight up, at 45°, and level), set clear of the ring.
-// One cream line weight and one orange spark, flat, on the cobalt tile.
+// The mark (G4 · Lucia Beacon) is a softly bowed rounded-diamond frame open on its northeast edge,
+// cradling the warm orange spark at its centre: one flat cream cushion contour and one orange spark,
+// on the cobalt tile.
 import AppKit
 
 /// Geometry on Apple's 1024 icon grid, in a 160-unit tile space (y down) for readability.
@@ -16,58 +16,117 @@ enum Mark {
     static let tile = (x: 100.0, y: 100.0, size: 824.0)
     static let unit = 824.0 / 160.0
     static let tileRadius = 36.0
-    static let stroke = 15.0
-    static let dotRadius = 10.0
-    /// The ring's radius (to the middle of its line).
-    static let ringRadius = 26.0
-    /// The sticks: their directions (degrees, y down, 0 = right), and where each starts and ends,
-    /// measured from the ring's centre to the middle of the line. A stick's round end starts
-    /// `inner - stroke/2` out, a clear 5 units beyond the ring's outer edge, so none touches it.
-    static let (stickAngles, inner, outer) = ([-90.0, -45.0, 0.0], 46.0, 50.5)
 
-    static func rad(_ d: Double) -> Double { d * .pi / 180 }
+    // G4 exact proportions (P3 +2.1 watch-cushion bow, P6 streamlined cut, +23% airy golden scale)
+    static let scale = 1.23
+    static let strokeScale = 1.17
+    static let sparkBoost = 1.03
 
-    /// The glyph's bounds round the ring's centre, in tile units, with the line's width.
-    static let localBounds: CGRect = {
-        let h = stroke / 2, r = ringRadius + h
-        var box = CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)
-        for a in stickAngles {
-            for d in [inner, outer] {
-                let (x, y) = (d * cos(rad(a)), d * sin(rad(a)))
-                box = box.union(CGRect(x: x - h, y: y - h, width: 2 * h, height: 2 * h))
+    static let sOut = 36.8 * scale
+    static let thickness = 14.6 * strokeScale
+    static let sIn = sOut - thickness
+    static let crOut = 21.2 * scale
+    static let crIn = max(4.0, crOut - 11.0 * strokeScale)
+    static let gap = 8.0 * scale
+    static let bow = 2.1 * scale
+    static let sparkUnits = 10.3 * scale * sparkBoost
+
+    static let centre = CGPoint(x: tile.x + tile.size / 2, y: tile.y + tile.size / 2)
+
+    /// Sampled closed contour points of the cushion-bowed open diamond in 1024 canvas coordinates (y down).
+    static let framePoints: [CGPoint] = {
+        let g = gap / 2
+        let rCutOut = min(thickness * (8.2 / 14.6), max(1.0, sOut - crOut - g))
+        let rCutIn = min(thickness - rCutOut - 0.02, max(1.0, sIn - crIn - g))
+
+        var base: [CGPoint] = []
+        func addLine(from a: CGPoint, to b: CGPoint) {
+            let d = hypot(b.x - a.x, b.y - a.y)
+            guard d > 1e-5 else { return }
+            let n = max(3, Int(ceil(d / 2.2)))
+            for i in 1...n {
+                let t = Double(i) / Double(n)
+                base.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
             }
         }
-        return box
+        func addArc(center c: CGPoint, radius r: Double, start a0: Double, end a1: Double) {
+            let span = abs(a1 - a0)
+            let n = max(8, Int(ceil(span * r / 2.2)))
+            for i in 1...n {
+                let t = Double(i) / Double(n)
+                let a = a0 + (a1 - a0) * t
+                base.append(CGPoint(x: c.x + r * cos(a), y: c.y + r * sin(a)))
+            }
+        }
+
+        let yMeet = -sOut + rCutOut
+        base.append(CGPoint(x: g, y: yMeet))
+
+        // Outer boundary clockwise around the 4 sides + cut outer fillets
+        addArc(center: CGPoint(x: g + rCutOut, y: -sOut + rCutOut), radius: rCutOut, start: -.pi, end: -.pi / 2)
+        addLine(from: CGPoint(x: g + rCutOut, y: -sOut), to: CGPoint(x: sOut - crOut, y: -sOut))
+        addArc(center: CGPoint(x: sOut - crOut, y: -sOut + crOut), radius: crOut, start: -.pi / 2, end: 0)
+        addLine(from: CGPoint(x: sOut, y: -sOut + crOut), to: CGPoint(x: sOut, y: sOut - crOut))
+        addArc(center: CGPoint(x: sOut - crOut, y: sOut - crOut), radius: crOut, start: 0, end: .pi / 2)
+        addLine(from: CGPoint(x: sOut - crOut, y: sOut), to: CGPoint(x: -sOut + crOut, y: sOut))
+        addArc(center: CGPoint(x: -sOut + crOut, y: sOut - crOut), radius: crOut, start: .pi / 2, end: .pi)
+        addLine(from: CGPoint(x: -sOut, y: sOut - crOut), to: CGPoint(x: -sOut, y: -sOut + crOut))
+        addArc(center: CGPoint(x: -sOut + crOut, y: -sOut + crOut), radius: crOut, start: .pi, end: 1.5 * .pi)
+        addLine(from: CGPoint(x: -sOut + crOut, y: -sOut), to: CGPoint(x: -g - rCutOut, y: -sOut))
+
+        // Left cut face (outer -> inner)
+        addArc(center: CGPoint(x: -g - rCutOut, y: -sOut + rCutOut), radius: rCutOut, start: -.pi / 2, end: 0)
+        addLine(from: CGPoint(x: -g, y: -sOut + rCutOut), to: CGPoint(x: -g, y: -sIn - rCutIn))
+        addArc(center: CGPoint(x: -g - rCutIn, y: -sIn - rCutIn), radius: rCutIn, start: 0, end: .pi / 2)
+
+        // Inner boundary counter-clockwise around the 4 sides
+        addLine(from: CGPoint(x: -g - rCutIn, y: -sIn), to: CGPoint(x: -sIn + crIn, y: -sIn))
+        addArc(center: CGPoint(x: -sIn + crIn, y: -sIn + crIn), radius: crIn, start: 1.5 * .pi, end: .pi)
+        addLine(from: CGPoint(x: -sIn, y: -sIn + crIn), to: CGPoint(x: -sIn, y: sIn - crIn))
+        addArc(center: CGPoint(x: -sIn + crIn, y: sIn - crIn), radius: crIn, start: .pi, end: .pi / 2)
+        addLine(from: CGPoint(x: -sIn + crIn, y: sIn), to: CGPoint(x: sIn - crIn, y: sIn))
+        addArc(center: CGPoint(x: sIn - crIn, y: sIn - crIn), radius: crIn, start: .pi / 2, end: 0)
+        addLine(from: CGPoint(x: sIn, y: sIn - crIn), to: CGPoint(x: sIn, y: -sIn + crIn))
+        addArc(center: CGPoint(x: sIn - crIn, y: -sIn + crIn), radius: crIn, start: 0, end: -.pi / 2)
+        addLine(from: CGPoint(x: sIn - crIn, y: -sIn), to: CGPoint(x: g + rCutIn, y: -sIn))
+
+        // Right cut face (inner -> start)
+        addArc(center: CGPoint(x: g + rCutIn, y: -sIn - rCutIn), radius: rCutIn, start: .pi / 2, end: .pi)
+        addLine(from: CGPoint(x: g, y: -sIn - rCutIn), to: CGPoint(x: g, y: yMeet))
+
+        // Apply symmetric watch-cushion entasis `r' = r + bow * cos^2(2*theta)` and rotate +45° into canvas coordinates.
+        let c45 = cos(Double.pi / 4), s45 = sin(Double.pi / 4)
+        return base.map { pt in
+            let r = hypot(pt.x, pt.y)
+            let warped: CGPoint
+            if r > 1e-5 {
+                let c2 = cos(2 * atan2(pt.y, pt.x))
+                let s = (r + bow * c2 * c2) / r
+                warped = CGPoint(x: pt.x * s, y: pt.y * s)
+            } else {
+                warped = pt
+            }
+            let rx = warped.x * c45 - warped.y * s45
+            let ry = warped.x * s45 + warped.y * c45
+            return CGPoint(x: centre.x + rx * unit, y: centre.y + ry * unit)
+        }
     }()
 
-    /// The ring's centre on the canvas, placed so the whole glyph is centred on the tile.
-    static let centre = CGPoint(x: tile.x + unit * (80 - localBounds.midX), y: tile.y + unit * (80 - localBounds.midY))
-
-    static func point(_ angle: Double, _ distance: Double) -> CGPoint {
-        CGPoint(x: centre.x + unit * distance * cos(rad(angle)), y: centre.y + unit * distance * sin(rad(angle)))
-    }
-
-    /// Each stick's two ends on the canvas.
-    static var sticks: [(CGPoint, CGPoint)] { stickAngles.map { (point($0, inner), point($0, outer)) } }
-
-    /// The ring and the sticks, to be stroked `strokeWidth` wide with round ends.
+    /// The open cushion-diamond frame path on the 1024 canvas.
     static var glyph: CGPath {
         let p = CGMutablePath()
-        p.addEllipse(in: CGRect(x: centre.x - ringRadius * unit, y: centre.y - ringRadius * unit,
-                                width: 2 * ringRadius * unit, height: 2 * ringRadius * unit))
-        for (a, b) in sticks { p.move(to: a); p.addLine(to: b) }
+        for (i, pt) in framePoints.enumerated() {
+            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+        }
+        p.closeSubpath()
         return p
     }
 
-    static var strokeWidth: Double { stroke * unit }
-    static var sparkRadius: Double { dotRadius * unit }
+    static var sparkRadius: Double { sparkUnits * unit }
     static var spark: CGPoint { centre }
 
-    /// The glyph's bounds on the canvas.
-    static var glyphBounds: CGRect {
-        CGRect(x: centre.x + unit * localBounds.minX, y: centre.y + unit * localBounds.minY,
-               width: unit * localBounds.width, height: unit * localBounds.height)
-    }
+    /// The glyph's bounds on the 1024 canvas.
+    static var glyphBounds: CGRect { glyph.boundingBoxOfPath }
 }
 
 enum Palette {
@@ -86,16 +145,19 @@ enum Palette {
 
 // MARK: - SVG
 
-func f(_ v: Double) -> String { String(format: "%.2f", v) }
+func f(_ v: Double) -> String { String(format: "%.1f", v) }
 
-/// The ring and the sticks in `color`, and the spark.
+/// The filled cushion-diamond frame in `color`, and the central orange spark.
 func glyphSVG(color: String, indent: String) -> String {
-    let line = "fill=\"none\" stroke=\"\(color)\" stroke-width=\"\(f(Mark.strokeWidth))\" stroke-linecap=\"round\""
-    let c = Mark.centre
-    let ring = "<circle cx=\"\(f(c.x))\" cy=\"\(f(c.y))\" r=\"\(f(Mark.ringRadius * Mark.unit))\" \(line)/>"
-    let sticks = Mark.sticks.map { "M\(f($0.0.x)) \(f($0.0.y)) L\(f($0.1.x)) \(f($0.1.y))" }.joined(separator: " ")
+    var cmds: [String] = []
+    cmds.reserveCapacity(Mark.framePoints.count + 1)
+    for (i, pt) in Mark.framePoints.enumerated() {
+        cmds.append("\(i == 0 ? "M" : "L")\(f(pt.x)) \(f(pt.y))")
+    }
+    cmds.append("Z")
+    let frame = "<path d=\"\(cmds.joined(separator: " "))\" fill=\"\(color)\"/>"
     let spark = "<circle cx=\"\(f(Mark.spark.x))\" cy=\"\(f(Mark.spark.y))\" r=\"\(f(Mark.sparkRadius))\" fill=\"\(Palette.spark)\"/>"
-    return [ring, "<path d=\"\(sticks)\" \(line)/>", spark].joined(separator: "\n" + indent)
+    return [frame, spark].joined(separator: "\n" + indent)
 }
 
 let tileGradient = """
@@ -196,13 +258,11 @@ func image(_ pixels: Int, _ style: Style) -> CGImage {
 
     ctx.saveGState()
     if style.shadows { shadow(8, 18, Palette.cg("#08124D", 0.4)) }
-    // One layer, so the ring, the sticks and the spark cast a single shadow.
+    // One layer, so the frame and the spark cast a single shadow.
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     ctx.addPath(Mark.glyph)
-    ctx.setStrokeColor(Palette.cg(Palette.cream))
-    ctx.setLineWidth(Mark.strokeWidth)
-    ctx.setLineCap(.round)
-    ctx.strokePath()
+    ctx.setFillColor(Palette.cg(Palette.cream))
+    ctx.fillPath()
 
     let d = Mark.sparkRadius
     ctx.setFillColor(Palette.cg(Palette.spark))
@@ -215,17 +275,17 @@ func image(_ pixels: Int, _ style: Style) -> CGImage {
 
 // MARK: - The macOS app (decision D103)
 
-/// The attention dot of the menu-bar icon, as fractions of its square (y down): it takes the
-/// place of the level stick, whose whole length the clearance cut removes while stopping short of
-/// the ring. NyPi.app draws the dot again in the spark's colour at this place
-/// (apps/macos/StatusItem.swift), so the two must agree.
+/// The attention dot of the menu-bar icon, as fractions of its square (y down): it lights up
+/// the central spark itself in the spark's colour while the surrounding frame stays monochrome.
+/// `MenuBarIconAttention` leaves the centre transparent so `apps/macos/StatusItem.swift` tints
+/// only the outer frame and paints the orange spark cleanly with no fringe; both must agree.
 enum Badge {
-    static let (x, y, radius, clearance) = (0.87, 0.626, 0.13, 0.15)
+    static let (x, y, radius) = (0.5, 0.5, 0.125)
 }
 
-/// The menu-bar glyph: the ring, the sticks and the spark in black on transparent, for a template image that
-/// macOS tints for a light or a dark menu bar. With `badge`, a gap is cut round the attention dot
-/// and the dot is drawn in the spark's colour.
+/// The menu-bar glyph: the open cushion-diamond frame and spark in black on transparent, for a
+/// template image that macOS tints for a light or a dark menu bar. With `badge`, the centre spark
+/// is left transparent for `StatusItem.swift` to paint in the spark's colour.
 func menuBarIcon(_ pixels: Int, badge: Bool) -> Data {
     let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -240,22 +300,13 @@ func menuBarIcon(_ pixels: Int, badge: Bool) -> Data {
     ctx.scaleBy(x: k, y: k)
     ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
     ctx.addPath(Mark.glyph)
-    ctx.setStrokeColor(.black)
-    ctx.setLineWidth(Mark.strokeWidth)
-    ctx.setLineCap(.round)
-    ctx.strokePath()
     ctx.setFillColor(.black)
-    let d = Mark.sparkRadius * 1.25
-    ctx.fillEllipse(in: CGRect(x: Mark.spark.x - d, y: Mark.spark.y - d, width: d * 2, height: d * 2))
-    // Back to pixels, y down.
+    ctx.fillPath()
     ctx.restoreGState()
-    if badge {
+    if !badge {
         let (cx, cy) = (Badge.x * size, Badge.y * size)
-        let clear = Badge.clearance * size, dot = Badge.radius * size
-        ctx.setBlendMode(.clear)
-        ctx.fillEllipse(in: CGRect(x: cx - clear, y: cy - clear, width: clear * 2, height: clear * 2))
-        ctx.setBlendMode(.normal)
-        ctx.setFillColor(Palette.cg(Palette.spark))
+        let dot = Badge.radius * size
+        ctx.setFillColor(.black)
         ctx.fillEllipse(in: CGRect(x: cx - dot, y: cy - dot, width: dot * 2, height: dot * 2))
     }
     return NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!

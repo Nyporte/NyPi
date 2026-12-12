@@ -24,9 +24,10 @@ final class StatusItem: NSObject, NSMenuDelegate {
     private var bannersDisabled = false
     private var attention = false
 
-    /// The attention dot, as fractions of the icon's square (y down), where the mark's level stick
-    /// is; scripts/make-icon.swift cuts that stick away for it at the same place.
-    private static let badge = (x: 0.87, y: 0.626, radius: 0.13)
+    /// The attention dot, as fractions of the icon's square (y down): it lights up the central
+    /// spark of the mark; scripts/make-icon.swift leaves that centre transparent in
+    /// MenuBarIconAttention so the spark paints cleanly with no fringe.
+    private static let badge = (x: 0.5, y: 0.5, radius: 0.125)
 
     init(actions: StatusActions) {
         self.actions = actions
