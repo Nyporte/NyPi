@@ -39,6 +39,7 @@ async fn machine(hub: &Paths, address: &str, name: &str, trust: Trust) -> (tempf
     let joined = pairing::join(&paths, &ways, name, Some(&code), &format!("i-{name}"), |_| {}).await.unwrap();
     nypi_mesh::instance::Instance {
         mode: nypi_mesh::instance::Mode::Node,
+        release: None,
         name: joined.name,
         instance_id: format!("i-{name}"),
         epoch: joined.epoch,

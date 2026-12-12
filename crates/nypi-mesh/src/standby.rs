@@ -1,8 +1,8 @@
 //! Standby copies and moves over a machine's link (decision D95). After the welcome on a
 //! `standby` or `move` link, the node says what its copy has (`have`); the hub sends batches,
 //! each a header line, then one line and its bytes per file, and the node answers `applied` with
-//! its manifest, or `rejected`, after which the hub sends what differs from an empty copy. A
-//! move ends with the hub's `released` (this machine is the hub now) or `abandoned`.
+//! its manifest, or `rejected`, after which the next link advertises the bytes still on disk. A
+//! prepared move awaits the hub's durable release or an explicit abort, including across reconnects.
 //!
 //! The hub sends a batch every `hub.standbyMinutes`, or a minute after a decision of the
 //! Principal when one came sooner. Over a relayed link a batch goes at most every 30 minutes, at
@@ -17,7 +17,9 @@ use tokio::time::Instant;
 use nypi_vault::home::Paths;
 
 use crate::MeshSettings;
-use crate::state::{Entry, Manifest, Piece};
+use crate::instance::{Instance, Release};
+use crate::pairing::{Purpose, Way};
+use crate::state::{Batch, Entry, Manifest, Piece};
 
 /// The longest message line: a manifest of many files.
 const MAX_LINE: usize = 32 << 20;
@@ -48,17 +50,27 @@ pub enum Said {
     Batch {
         epoch: u64,
         count: usize,
-        last: bool,
+        digest: String,
+        #[serde(default)]
+        release: Option<Release>,
     },
     Applied {
         manifest: Manifest,
+    },
+    /// The target checked every byte and durably recorded which release it awaits.
+    Prepared {
+        release: Release,
+    },
+    /// Recovery asks only about an existing move, never starts another.
+    Confirm {
+        release: Release,
     },
     Rejected {
         reason: String,
     },
     /// Hub to node, in a move: the old hub stepped down; this machine is the hub at `epoch`.
     Released {
-        epoch: u64,
+        release: Release,
     },
     /// Hub to node, in a move: the move did not happen.
     Abandoned {
@@ -84,11 +96,12 @@ pub async fn hear<R: AsyncBufRead + Unpin>(read: &mut R) -> std::io::Result<Said
 pub async fn send_batch<W: AsyncWrite + Unpin>(
     write: &mut W,
     epoch: u64,
-    last: bool,
-    pieces: Vec<Piece>,
+    release: Option<Release>,
+    batch: Batch,
     rate: u64,
 ) -> std::io::Result<()> {
-    say(write, &Said::Batch { epoch, count: pieces.len(), last }).await?;
+    let Batch { pieces, digest } = batch;
+    say(write, &Said::Batch { epoch, count: pieces.len(), release, digest }).await?;
     let started = Instant::now();
     let mut sent = 0u64;
     for piece in pieces {
@@ -202,72 +215,242 @@ pub fn rate(relayed: bool, kbps: u64) -> u64 {
 /// ends.
 pub async fn keep_copy(paths: &Paths, mut linked: crate::pairing::Linked) -> std::io::Result<()> {
     let standby = crate::state::Standby::at(paths);
-    say(&mut linked.write, &Said::Have { manifest: standby.manifest(), direct: Vec::new() }).await?;
+    say(&mut linked.write, &Said::Have { manifest: standby.manifest()?, direct: Vec::new() }).await?;
     loop {
-        let Said::Batch { epoch, count, .. } = hear(&mut linked.read).await? else { continue };
+        let (epoch, count, digest) = match hear(&mut linked.read).await? {
+            Said::Batch { epoch, count, digest, release: None } => (epoch, count, digest),
+            Said::Rejected { reason } => return Err(std::io::Error::other(reason)),
+            _ => return Err(std::io::Error::other("expected a standby batch")),
+        };
         let pieces = read_batch(&mut linked.read, count).await?;
-        let reply = apply(paths, epoch, pieces).await;
+        let paths = paths.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let _held = copy_lock(&paths)?;
+            if Pending::load(&paths)?.is_some() || Instance::load(&paths).is_none_or(|i| i.is_hub()) {
+                anyhow::bail!("the copy is held for promotion");
+            }
+            let standby = crate::state::Standby::at(&paths);
+            Ok(match standby.apply(epoch, Batch { digest, pieces }) {
+                Ok(manifest) => Said::Applied { manifest },
+                Err(reason) => {
+                    standby.reconcile()?;
+                    Said::Rejected { reason }
+                }
+            })
+        })
+        .await?
+        .map_err(std::io::Error::other)?;
         say(&mut linked.write, &reply).await?;
     }
 }
 
-async fn apply(paths: &Paths, epoch: u64, pieces: Vec<Piece>) -> Said {
-    let paths = paths.clone();
-    let applied = tokio::task::spawn_blocking(move || {
-        let standby = crate::state::Standby::at(&paths);
-        let applied = standby.apply(epoch, pieces);
-        if applied.is_err() {
-            // The hub sends what differs from an empty copy next time.
-            standby.forget();
+/// The node service and the user's move command share one standby directory.
+type CopyLock = std::sync::Arc<nypi_vault::round_lock::RoundLock>;
+
+fn copy_lock(paths: &Paths) -> anyhow::Result<CopyLock> {
+    nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/standby.lock"))
+        .map(std::sync::Arc::new)
+        .ok_or_else(|| anyhow::anyhow!("another operation holds the standby copy"))
+}
+
+/// A verified final batch survives a broken link or a restarted target. Keep the route that
+/// actually reached the retiring machine even after other nodes hear the new hub's addresses.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    release: Release,
+    hub: String,
+    ways: Vec<Way>,
+    confirmed: bool,
+}
+
+impl Pending {
+    fn load(paths: &Paths) -> anyhow::Result<Option<Self>> {
+        match std::fs::read(paths.standby().join("pending.json")) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        applied
-    })
-    .await;
-    match applied {
-        Ok(Ok(manifest)) => Said::Applied { manifest },
-        Ok(Err(reason)) => Said::Rejected { reason },
-        Err(error) => Said::Rejected { reason: error.to_string() },
+    }
+
+    fn save(&self, paths: &Paths) -> anyhow::Result<()> {
+        nypi_vault::atomic::write_private(&paths.standby().join("pending.json"), &serde_json::to_vec(self)?)?;
+        std::fs::File::open(paths.standby())?.sync_all()?;
+        std::fs::File::open(&paths.home)?.sync_all()?;
+        Ok(())
+    }
+
+    fn check(&self, paths: &Paths) -> anyhow::Result<()> {
+        let own = Instance::load(paths).ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
+        anyhow::ensure!(
+            !own.is_hub()
+                && own.trust == crate::pairing::Trust::Personal
+                && own.hub_fingerprint == self.hub
+                && own.epoch <= self.release.target_epoch
+                && self.release.retiring_epoch.checked_add(1) == Some(self.release.target_epoch)
+                && own.instance_id == self.release.target_instance
+                && nypi_node::identity::Identity::load_or_create(&paths.device_key())?.fingerprint()
+                    == self.release.target_peer,
+            "release does not name this personal node and epoch"
+        );
+        Ok(())
+    }
+
+    /// Only a pinned reply for this exact transaction can resolve a prepared move.
+    async fn finish(
+        mut self,
+        paths: &Paths,
+        settings: &MeshSettings,
+        mut reply: Option<Said>,
+        held: CopyLock,
+    ) -> anyhow::Result<Instance> {
+        // A crash after the final role rename can leave a spent copy beside the active home.
+        if self.confirmed
+            && let Some(own) = Instance::load_checked(paths)?.filter(|i| {
+                i.is_hub()
+                    && i.epoch == self.release.target_epoch
+                    && i.instance_id == self.release.target_instance
+                    && i.hub_fingerprint == self.hub
+            })
+        {
+            std::fs::File::open(&paths.home)?.sync_all()?;
+            crate::state::Standby::at(paths).forget();
+            return Ok(own);
+        }
+        self.check(paths)?;
+        while !self.confirmed {
+            match reply.take() {
+                Some(Said::Released { release }) if release == self.release => {
+                    self.confirmed = true;
+                    self.save(paths)?;
+                    break;
+                }
+                Some(Said::Abandoned { reason }) => {
+                    std::fs::remove_file(paths.standby().join("pending.json"))?;
+                    anyhow::bail!("move abandoned: {reason}");
+                }
+                Some(_) => anyhow::bail!("unexpected answer to the release query"),
+                None => {}
+            }
+            for way in &self.ways {
+                let query = async {
+                    let mut link = crate::pairing::link(
+                        paths,
+                        &self.hub,
+                        std::slice::from_ref(way),
+                        Purpose::Move,
+                        self.release.retiring_epoch,
+                    )
+                    .await?;
+                    say(&mut link.write, &Said::Confirm { release: self.release.clone() }).await?;
+                    Ok::<_, anyhow::Error>(hear(&mut link.read).await?)
+                };
+                if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(20), query).await {
+                    reply = Some(answer);
+                    break;
+                }
+            }
+            if reply.is_none() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let (paths, settings) = (paths.clone(), settings.clone());
+        tokio::task::spawn_blocking(move || {
+            // A cancelled caller cannot unlock the copy while its blocking install still runs.
+            let _held = held;
+            crate::state::promote(&paths, &settings, self.release.target_epoch, &self.release.digest)
+        })
+        .await?
     }
 }
 
-/// `nypi hub here`: this personal node takes the hub's place (decision D95). It sends what its
-/// copy has and its own direct addresses, applies the hub's last difference, and, once the old
-/// hub has stepped down and said `released`, makes the copy its live home at the new epoch.
-/// Until then nothing here changes but the standby copy.
+/// A restarted node continues a prepared move before accepting another standby batch.
+pub(crate) async fn resume_pending(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<()> {
+    if Pending::load(paths)?.is_some() {
+        let held = copy_lock(paths)?;
+        if let Some(pending) = Pending::load(paths)? {
+            pending.finish(paths, settings, None, held).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Request the last difference. Only a verified copy acknowledged with Prepared may cause
+/// the hub to retire. Once prepared, silence triggers a query rather than authorizing promotion.
 pub async fn take_over(
     paths: &Paths,
     settings: &MeshSettings,
     reach: &crate::reach::Reach,
     direct: Vec<String>,
-) -> anyhow::Result<crate::instance::Instance> {
-    let instance = crate::instance::Instance::load(paths).filter(|instance| !instance.is_hub());
-    let Some(instance) = instance else { anyhow::bail!("this machine is not a node of a hub") };
+) -> anyhow::Result<Instance> {
+    let held = copy_lock(paths)?;
+    if let Some(pending) = Pending::load(paths)? {
+        return pending.finish(paths, settings, None, held).await;
+    }
+    let instance = Instance::load(paths).ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
     anyhow::ensure!(
-        instance.trust == crate::pairing::Trust::Personal,
-        "this machine was admitted as exec-only: the hub's state never moves to it"
+        !instance.is_hub() && instance.trust == crate::pairing::Trust::Personal,
+        "a move requires a personal node"
     );
-    let mut linked = crate::reach::connect(paths, settings, crate::pairing::Purpose::Move, reach).await?;
+    let mut linked = crate::reach::connect(paths, settings, Purpose::Move, reach).await?;
     let standby = crate::state::Standby::at(paths);
-    say(&mut linked.write, &Said::Have { manifest: standby.manifest(), direct }).await?;
-    loop {
-        let heard = match hear(&mut linked.read).await {
-            Ok(heard) => heard,
-            Err(_) => anyhow::bail!("the hub went away before the move was done; nothing changed here"),
-        };
-        match heard {
-            Said::Batch { epoch, count, .. } => {
-                let pieces = read_batch(&mut linked.read, count).await?;
-                let reply = apply(paths, epoch, pieces).await;
-                say(&mut linked.write, &reply).await?;
-            }
-            Said::Released { epoch } => {
-                let (paths, own) = (paths.clone(), settings.clone());
-                return tokio::task::spawn_blocking(move || crate::state::promote(&paths, &own, epoch)).await?;
-            }
-            Said::Abandoned { reason } => anyhow::bail!("the move did not happen: {reason}"),
-            _ => {}
+    say(&mut linked.write, &Said::Have { manifest: standby.manifest()?, direct }).await?;
+    let (epoch, count, digest, release) = match hear(&mut linked.read).await? {
+        Said::Batch { epoch, count, digest, release: Some(release) } => (epoch, count, digest, release),
+        Said::Abandoned { reason } => anyhow::bail!("move abandoned: {reason}"),
+        _ => anyhow::bail!("the hub did not offer a verifiable final batch"),
+    };
+    let mut ways = vec![linked.way.clone()];
+    for way in crate::instance::ways(&instance, settings) {
+        if !ways.contains(&way) {
+            ways.push(way);
         }
     }
+    let pending = Pending { hub: instance.hub_fingerprint, ways, release, confirmed: false };
+    pending.check(paths)?;
+    anyhow::ensure!(
+        pending.release.digest == digest && pending.release.retiring_epoch == epoch && linked.epoch == epoch,
+        "release differs from the final batch"
+    );
+    let pieces = read_batch(&mut linked.read, count).await?;
+    let applying = held.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let _held = applying;
+        let checked = standby
+            .apply(epoch, Batch { pieces, digest: digest.clone() })
+            .map_err(anyhow::Error::msg)
+            .and_then(|_| standby.verify(&digest));
+        if checked.is_err() {
+            standby.reconcile()?;
+        }
+        checked
+    })
+    .await?;
+    if let Err(error) = verified {
+        say(&mut linked.write, &Said::Rejected { reason: error.to_string() }).await?;
+        return Err(error);
+    }
+    pending.save(paths)?;
+    let sent = say(&mut linked.write, &Said::Prepared { release: pending.release.clone() }).await;
+    let answer = if sent.is_ok() {
+        tokio::time::timeout(Duration::from_secs(30), hear(&mut linked.read)).await.ok().and_then(Result::ok)
+    } else {
+        None
+    };
+    drop(linked);
+    pending.finish(paths, settings, answer, held).await
+}
+
+/// A receipt may leave the machine only after the node role and its matching commit record
+/// are both durable. A sync failure after the rename leaves the machine retired.
+pub fn confirm_durable(paths: &Paths, release: &Release) -> anyhow::Result<()> {
+    std::fs::File::open(&paths.home)?.sync_all()?;
+    anyhow::ensure!(
+        Instance::load(paths).is_some_and(|instance| !instance.is_hub()
+            && instance.epoch == release.target_epoch
+            && instance.release.as_ref() == Some(release)),
+        "this machine has no matching committed release"
+    );
+    Ok(())
 }
 
 /// When this machine last heard from its hub, as a node keeps it.
@@ -317,12 +500,20 @@ pub async fn force_refused(paths: &Paths, settings: &MeshSettings, reach: &crate
 /// machine's own, whose env files follow the hub's.
 pub fn force(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<crate::instance::Instance> {
     let known = crate::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
-    crate::state::promote(paths, settings, known + 1)
+    let _held = copy_lock(paths)?;
+    anyhow::ensure!(Pending::load(paths)?.is_none(), "a planned handover awaits its committed release");
+    let digest = crate::state::Standby::at(paths).manifest()?.digest;
+    crate::state::promote(
+        paths,
+        settings,
+        known.checked_add(1).ok_or_else(|| anyhow::anyhow!("epoch exhausted"))?,
+        &digest,
+    )
 }
 
 /// How old this machine's standby copy is, for `nypi status`.
 pub fn copy_age(paths: &Paths) -> Option<chrono::Duration> {
-    let at = crate::state::Standby::at(paths).manifest().at;
+    let at = crate::state::Standby::at(paths).manifest().ok()?.at;
     chrono::DateTime::parse_from_rfc3339(&at).ok().map(|at| chrono::Utc::now() - at.with_timezone(&chrono::Utc))
 }
 
@@ -365,7 +556,7 @@ mod tests {
         };
         let (mut write, read) = tokio::io::duplex(1 << 20);
         let started = Instant::now();
-        send_batch(&mut write, 1, false, vec![piece], 40_000).await.unwrap();
+        send_batch(&mut write, 1, None, Batch { digest: String::new(), pieces: vec![piece] }, 40_000).await.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(450), "{:?}", started.elapsed());
         let mut read = tokio::io::BufReader::new(read);
         let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
@@ -409,7 +600,15 @@ mod tests {
         // A file of more than one chunk arrives whole, and the next one after it.
         let (mut write, read) = tokio::io::duplex(1 << 12);
         let sending = tokio::spawn(async move {
-            send_batch(&mut write, 1, false, vec![piece(3 * CHUNK as usize + 1), piece(5)], 0).await.unwrap();
+            send_batch(
+                &mut write,
+                1,
+                None,
+                Batch { digest: String::new(), pieces: vec![piece(3 * CHUNK as usize + 1), piece(5)] },
+                0,
+            )
+            .await
+            .unwrap();
         });
         let mut read = tokio::io::BufReader::new(read);
         let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
@@ -430,14 +629,18 @@ mod tests {
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
         assert!(refused.to_string().contains("more files"), "{refused}");
 
-        send_batch(&mut write, 1, false, vec![piece(600), piece(600)], 0).await.unwrap();
+        send_batch(&mut write, 1, None, Batch { digest: String::new(), pieces: vec![piece(600), piece(600)] }, 0)
+            .await
+            .unwrap();
         let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
         let refused = read_batch_within(&mut read, count, 10, 1_000).await.err().expect("refused");
         assert!(refused.to_string().contains("larger than a copy takes"), "{refused}");
 
         let (mut write, read) = tokio::io::duplex(1 << 20);
         let mut read = tokio::io::BufReader::new(read);
-        send_batch(&mut write, 1, false, vec![piece(600), piece(300)], 0).await.unwrap();
+        send_batch(&mut write, 1, None, Batch { digest: String::new(), pieces: vec![piece(600), piece(300)] }, 0)
+            .await
+            .unwrap();
         let Said::Batch { count, .. } = hear(&mut read).await.unwrap() else { panic!("no batch") };
         assert!(read_batch_within(&mut read, count, 1, 1_000).await.is_err(), "two files, one allowed");
     }

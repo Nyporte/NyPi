@@ -89,6 +89,19 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     let record = status_file(paths);
     let started = nypi_core::process_status::now_stamp();
     let told_away = std::sync::atomic::AtomicBool::new(false);
+    // Once the new hub accepts this node at the committed epoch, it has been promoted.
+    let reached = tokio_util::sync::CancellationToken::new();
+    let receipts = async {
+        if let Some(release) = instance.release.clone().filter(|r| r.target_epoch == instance.epoch) {
+            tokio::select! {
+                result = nypi_hub::daemon::serve_release(paths, release, &settings.hub.listen, settings.entry()) => {
+                    if let Err(error) = result { eprintln!("handover confirmation: {error}"); }
+                }
+                _ = reached.cancelled() => {}
+            }
+        }
+        std::future::pending::<()>().await
+    };
     let said = |serving: &Serving, why: Option<&str>| {
         let status = NodeStatus {
             pid: std::process::id(),
@@ -107,6 +120,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         let _ = record.write(&NodeStatus { running, ..status.clone() });
         match (serving.connected, why) {
             (true, _) => {
+                reached.cancel();
                 told_away.store(false, std::sync::atomic::Ordering::Relaxed);
                 println!("Linked to the hub, {} ({}).", status.path, serving.address);
             }
@@ -127,6 +141,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     tokio::select! {
         _ = serve_node(paths, node, &reach, RETRY_DIRECT, nypi_hub::mesh::reader(paths), said) => {}
         _ = count_calls => {}
+        _ = receipts => {}
         _ = stopped() => {}
     }
     record.remove_own();

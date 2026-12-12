@@ -11,7 +11,7 @@
 //! A pid alone does not name a process: after a crash or a reboot another program may have it.
 //! Every record is written with when the system says its process began (`processStart`), and a
 //! record is of a running process only while the process with its pid began then (decision D133,
-//! `Process`). A record without it (written by an older NyPi, or by NyPi.app) names a running
+//! `Process`). A record without it (written by an older NyPi or NyPi.app) names a running
 //! process only while that pid is a NyPi program's. Nothing is signalled on a pid alone.
 
 use std::marker::PhantomData;

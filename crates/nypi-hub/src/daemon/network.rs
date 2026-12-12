@@ -246,7 +246,7 @@ async fn tell_of_browsers(paths: Paths, primary: Arc<PrimaryStream>, notifier: A
 
 /// A direct listener on `address`. An IPv6 one takes IPv6 only, so `0.0.0.0` and `[::]` on one
 /// port can both be open.
-fn listen(address: &str) -> std::io::Result<tokio::net::TcpListener> {
+pub(super) fn listen(address: &str) -> std::io::Result<tokio::net::TcpListener> {
     let at: std::net::SocketAddr = address.parse().map_err(std::io::Error::other)?;
     let socket = socket2::Socket::new(socket2::Domain::for_address(at), socket2::Type::STREAM, None)?;
     if at.is_ipv6() {

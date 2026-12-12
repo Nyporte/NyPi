@@ -707,7 +707,7 @@ pub type LinkStream = tokio_rustls::client::TlsStream<Box<dyn Io>>;
 
 /// A way to the hub (decision D94): one of its direct addresses, with TLS straight over TCP, or
 /// the entry, where the same TLS runs inside a WebSocket the relay passes on unread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Way {
     Direct(String),
     Relayed(String),
@@ -865,10 +865,15 @@ pub async fn join(
 /// The hello of a machine that knows the hub at epoch `known`, with the hub's proof of it when this
 /// machine was given one.
 fn known_hello(paths: &Paths, purpose: Purpose, known: u64) -> Hello {
-    let proof = crate::instance::Instance::load(paths)
-        .and_then(|instance| instance.epoch_proof)
-        .filter(|proof| proof.epoch == known);
-    Hello { purpose, epoch: known, proof, ..Default::default() }
+    let own = crate::instance::Instance::load(paths);
+    // A move names the target even when the legacy peer register has only its device key.
+    let instance_id = own
+        .as_ref()
+        .filter(|_| purpose == Purpose::Move)
+        .map(|instance| instance.instance_id.clone())
+        .unwrap_or_default();
+    let proof = own.and_then(|instance| instance.epoch_proof).filter(|proof| proof.epoch == known);
+    Hello { purpose, epoch: known, proof, instance_id, ..Default::default() }
 }
 
 /// On an admitted machine: link to its hub for `purpose`, trying `ways` in order. Only the hub

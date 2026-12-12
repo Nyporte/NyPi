@@ -93,7 +93,7 @@ struct NyPiHome {
     /// file is read again each time, and a 401 makes the app read it again at once.
     var board: BoardAddress? {
         guard let serving = json(run.appendingPathComponent("board.json")),
-              let port = serving["port"] as? Int, let pid = serving["pid"] as? Int, alive(pid),
+              let port = serving["port"] as? Int, liveProcess(serving),
               let token = try? String(contentsOf: run.appendingPathComponent("board.token"), encoding: .utf8)
         else { return nil }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -119,7 +119,7 @@ struct NyPiHome {
     /// (decision D126). The file's time is not the round's: a copy or a restore changes it.
     var supervisorAlive: Bool {
         guard let beat = json(run.appendingPathComponent("supervisor.json")),
-              let pid = beat["pid"] as? Int, alive(pid),
+              liveProcess(beat),
               let stamp = beat["lastRound"] as? String, let round = NyPiHome.instant(stamp)
         else { return false }
         return Date().timeIntervalSince(round) < NyPiHome.supervisorStale
@@ -140,7 +140,9 @@ struct NyPiHome {
 
     /// Write `run/app.json` (owner-only): the app runs, with this pid.
     func writeAppStatus(version: String) {
+        guard let identity = processIdentity(getpid()) else { return }
         let status: [String: Any] = [
+            "processStart": identity.start,
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
             "started": ISO8601DateFormatter().string(from: Date()),
             "version": version,
@@ -214,11 +216,28 @@ struct HandedNotice {
     let at: String?
 }
 
-/// Whether a process with this pid runs that is this user's: NyPi's always are (EPERM means
-/// another user's process got the pid since).
-func alive(_ pid: Int) -> Bool {
-    guard let pid = pid_t(exactly: pid), pid > 0 else { return false }
-    return kill(pid, 0) == 0
+/// Darwin exposes the same start timeval through KERN_PROC_PID and Rust's PROC_PIDTBSDINFO.
+private func processIdentity(_ pid: pid_t) -> (start: String, name: String)? {
+    var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    var info = kinfo_proc()
+    var size = MemoryLayout.size(ofValue: info)
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size == MemoryLayout.size(ofValue: info),
+          info.kp_proc.p_stat != SZOMB else { return nil }
+    let time = info.kp_proc.p_un.__p_starttime
+    let name = withUnsafeBytes(of: info.kp_proc.p_comm) {
+        String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+    return (String(format: "%lld.%06d", Int64(time.tv_sec), Int32(time.tv_usec)), name)
+}
+
+/// Old NyPi records identify a live NyPi program by name. A present start must match exactly.
+private func liveProcess(_ record: [String: Any]) -> Bool {
+    guard let number = record["pid"] as? Int, let pid = pid_t(exactly: number), pid > 0,
+          kill(pid, 0) == 0, let identity = processIdentity(pid) else { return false }
+    if let recorded = record["processStart"] {
+        return (recorded as? String) == identity.start
+    }
+    return pid == getpid() || identity.name.lowercased().hasPrefix("nypi")
 }
 
 /// The app's version, from its Info.plist.

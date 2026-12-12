@@ -203,17 +203,21 @@ fn bundled_codex() -> Option<PathBuf> {
 
 /// The program a setting names: a path as it is, else a name found on `PATH`.
 pub fn resolve_binary(binary: &str) -> Option<PathBuf> {
-    let binary = binary.trim();
+    resolve_in(binary, std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref())
+}
+
+/// An explicit path chooses that file alone. Bare names keep the login PATH's precedence.
+fn resolve_in(binary: &str, path: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> Option<PathBuf> {
     if binary.is_empty() {
         return None;
     }
     let given = crate::config::expand_home(binary);
-    if given.components().count() > 1 {
+    if binary.contains(std::path::MAIN_SEPARATOR) {
         return executable(&given).then_some(given);
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(nypi_vault::home::local_bin_dirs(home))
         .map(|dir| dir.join(binary))
         .find(|candidate| executable(candidate))
         .or_else(|| (binary == "codex").then(bundled_codex).flatten())
@@ -222,6 +226,23 @@ pub fn resolve_binary(binary: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GUI launch sees the user's install even without PATH, while an explicit path stays explicit.
+    #[test]
+    fn lookup_uses_local_bin_after_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        for bin in [local.as_path(), dir.path()] {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), bin.join("harness")).unwrap();
+        }
+        assert_eq!(resolve_in("harness", None, Some(dir.path())), Some(local.join("harness")));
+        assert_eq!(
+            resolve_in("harness", Some(dir.path().as_os_str()), Some(dir.path())),
+            Some(dir.path().join("harness"))
+        );
+        assert_eq!(resolve_in("./absent/harness", None, Some(dir.path())), None);
+    }
 
     #[test]
     fn flags_that_skip_every_question_are_never_passed() {

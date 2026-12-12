@@ -9,7 +9,7 @@
 //! with a hub (`devices/hub.json`) becomes a node of that hub, and a machine with a hub key that
 //! ran a daemon becomes the hub.
 
-use nypi_node::identity::{Identity, write_private};
+use nypi_node::identity::Identity;
 use nypi_vault::home::Paths;
 use serde::{Deserialize, Serialize};
 
@@ -33,11 +33,27 @@ impl Mode {
     }
 }
 
+/// The move committed by a retiring hub. The random id distinguishes a later attempt at
+/// the same epoch and digest. Only its named peer and instance may finish this move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub id: String,
+    pub retiring_epoch: u64,
+    pub target_epoch: u64,
+    pub target_peer: String,
+    pub target_instance: String,
+    pub digest: String,
+}
+
 /// `instance.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Instance {
     pub mode: Mode,
+    /// Written in the same rename as node mode. Absent on an active hub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
     /// What the hub calls this machine.
     pub name: String,
     /// Tells this machine apart from another of the same name; made once.
@@ -59,25 +75,36 @@ pub struct Instance {
     pub down: bool,
 }
 
+/// Serialize node address updates against the final role change across the CLI and node service.
+pub(crate) fn role_lock(paths: &Paths) -> Option<nypi_vault::round_lock::RoundLock> {
+    nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/instance.lock"))
+}
+
 impl Instance {
     /// This machine's instance, moving a home set up before D93 to it first. None for a machine
     /// that is neither (it has not run `nypi hub up` or `nypi node up`).
     pub fn load(paths: &Paths) -> Option<Instance> {
-        if let Some(instance) = Self::read(paths) {
-            return Some(instance);
-        }
-        migrate(paths)
+        Self::load_checked(paths).ok().flatten()
     }
 
-    fn read(paths: &Paths) -> Option<Instance> {
-        serde_json::from_str(&std::fs::read_to_string(paths.instance()).ok()?).ok()
+    /// Only an absent role record can be a legacy home. A corrupt or unreadable one must
+    /// never recreate a hub from the key its retired node still holds.
+    pub fn load_checked(paths: &Paths) -> std::io::Result<Option<Instance>> {
+        match std::fs::read(paths.instance()) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(migrate(paths)),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         if let Some(dir) = paths.instance().parent() {
             std::fs::create_dir_all(dir)?;
         }
-        write_private(&paths.instance(), &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+        nypi_vault::atomic::write_private(
+            &paths.instance(),
+            &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
+        )
     }
 
     pub fn is_hub(&self) -> bool {
@@ -88,6 +115,7 @@ impl Instance {
     pub fn new_hub(paths: &Paths, name: &str) -> std::io::Result<Instance> {
         let key = Identity::load_or_create(&paths.hub_key())?;
         Ok(Instance {
+            release: None,
             mode: Mode::Hub,
             name: name.to_string(),
             instance_id: new_id(),
@@ -151,6 +179,7 @@ fn migrate(paths: &Paths) -> Option<Instance> {
         let fingerprint = hub["fingerprint"].as_str()?.to_ascii_lowercase();
         let trust = if old["interface"].is_object() { Trust::Personal } else { Trust::ExecOnly };
         let instance = Instance {
+            release: None,
             mode: Mode::Node,
             name: hub["name"].as_str().map(plain_name).unwrap_or_else(machine_name),
             instance_id: new_id(),

@@ -27,5 +27,5 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 swiftc -swift-version 5 -sdk "$(xcrun --show-sdk-path)" -o "$work/check-macos-contract" \
-    "$root/apps/macos/BoardWire.swift" "$root/scripts/macos-contract/main.swift"
+    "$root/apps/macos/BoardWire.swift" "$root/apps/macos/Home.swift" "$root/scripts/macos-contract/main.swift"
 "$work/check-macos-contract" "$root/crates/nypi-board-proto/contract/golden.json"

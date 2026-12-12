@@ -80,7 +80,11 @@ flowchart LR
 - **只信固定的 Hub 公钥**（D94）：mDNS、地址列表与中继都只是线索，TLS 握手出示固定的公钥才算数；同钥多个 Hub 取最高
   任期（epoch）。
 - **任何时刻只有一个 Hub**（D95）：`personal` 节点保留一份热备，可以接管或迁移；低任期的 Hub 见到同钥更高任期即让位，
-  状态另存到 `diverged/`，不做合并。
+  状态另存到 `diverged/`，不做合并。源文件读取失败会取消整批同步。迁移前，目标节点核对全部文件的路径、长度与
+  SHA-256；旧 Hub 将指定目标、任期和清单摘要随节点身份一并落盘。确认帧丢失时，目标通过直连或中继查询该记录，再次
+  核对副本后接管（D164）。
+- **后台进程与工具**（D164）：NyPi.app 用内核记录的启动时间核对看板及 supervisor 的 PID。后台服务补全用户与系统的
+  可执行目录；仅配置程序名的编码工具会在 PATH 之后查找 `~/.local/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`。
 - **在个人机器上执行 Hub 的命令**（D96）：`tasks`、`goals`、`memory`、`schedule`、`review`、`notices`、`trace`、
   `secrets` 等在 `personal` 节点上执行时送到 Hub 运行，结果传回；在 Hub 所在机器上输入时，若 Hub 正在运行，也连同当前
   目录送到它那里执行（D153）。

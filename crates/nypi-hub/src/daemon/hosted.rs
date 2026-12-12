@@ -23,7 +23,7 @@ impl Hosted {
     /// user. An error when another hub holds the home (its socket answers).
     pub async fn start(runtime: Runtime, rounds: bool, admin: Admin) -> anyhow::Result<Hosted> {
         let paths = runtime.paths.clone();
-        let listener = nypi_mesh::owner_socket::bind(&paths.hub_socket(), "hub")?;
+        let listener = super::claim(&paths)?;
         let shutdown = CancellationToken::new();
         let (opened, open) = oneshot::channel();
         let mut network = Network::direct_only(None);

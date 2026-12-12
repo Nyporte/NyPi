@@ -249,6 +249,97 @@ impl Remote {
     }
 }
 
+/// On its former listeners, a retired machine answers only its committed target, and only a
+/// query matching the entire release. It cannot welcome a node, serve a board or start work.
+pub(super) struct Retired {
+    pub(super) paths: Paths,
+    pub(super) release: nypi_mesh::instance::Release,
+    acceptor: tokio_rustls::TlsAcceptor,
+    door: Arc<super::door::Door>,
+}
+
+impl Retired {
+    pub(super) async fn take<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S, from: &str) {
+        use nypi_mesh::standby::{self, Said};
+        let Ok(_place) = self.door.enter(from) else { return };
+        let query = async {
+            let stream = self.acceptor.accept(stream).await?;
+            anyhow::ensure!(
+                peer_fingerprint(&stream).as_ref() == Some(&self.release.target_peer),
+                "wrong release peer"
+            );
+            let (read, mut write) = tokio::io::split(stream);
+            let mut read = BufReader::new(read);
+            let hello = nypi_node::lines::read_line(&mut read, HELLO_BYTES).await?.unwrap_or_default();
+            let hello: Hello = serde_json::from_str(&hello)?;
+            anyhow::ensure!(
+                hello.purpose == Purpose::Move
+                    && hello.epoch == self.release.retiring_epoch
+                    && hello.instance_id == self.release.target_instance,
+                "not a release query"
+            );
+            let reply = Answer::Welcome {
+                name: String::new(),
+                trust: Trust::Personal,
+                epoch: self.release.retiring_epoch,
+                direct: Vec::new(),
+                proof: None,
+            };
+            write_record(&mut write, &serde_json::to_string(&reply)?).await?;
+            let Said::Confirm { release } = standby::hear(&mut read).await? else {
+                anyhow::bail!("expected confirmation query")
+            };
+            anyhow::ensure!(release == self.release, "different handover");
+            standby::confirm_durable(&self.paths, &release)?;
+            standby::say(&mut write, &Said::Released { release }).await?;
+            write.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let _ = tokio::time::timeout(FIRST_WAIT, query).await;
+    }
+}
+
+/// The supervisor runs the retired hub as a node after the role change, including after a
+/// restart. Reuse its former addresses and relay registration at the *retiring* epoch so the
+/// target can recover through the very route it used for the move.
+pub async fn serve_release(
+    paths: &Paths,
+    release: nypi_mesh::instance::Release,
+    listen: &[String],
+    entry: Option<String>,
+) -> anyhow::Result<()> {
+    nypi_mesh::standby::confirm_durable(paths, &release)?;
+    let acceptor = Identity::load_or_create(&paths.hub_key())?.acceptor()?;
+    let node = Arc::new(Retired { paths: paths.clone(), release, acceptor, door: Arc::default() });
+    let mut tasks = tokio::task::JoinSet::new();
+    for address in listen {
+        let address = address.clone();
+        let node = node.clone();
+        tasks.spawn(async move {
+            // The old process may still be closing its listeners immediately after the rename.
+            let listener = loop {
+                match super::network::listen(&address) {
+                    Ok(listener) => break listener,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+            };
+            let mut links = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    (stream, from) = accepted(|| listener.accept()), if links.len() < super::door::IN_ALL => {
+                        let node = node.clone();
+                        links.spawn(async move { node.take(stream, &from.to_string()).await });
+                    }
+                    _ = links.join_next(), if !links.is_empty() => {}
+                }
+            }
+        });
+    }
+    tasks.spawn(super::entry::serve_retired(entry, node));
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
 fn register_stamp(paths: &Paths) -> Option<std::time::SystemTime> {
     std::fs::metadata(paths.peers()).and_then(|meta| meta.modified()).ok()
 }
@@ -373,6 +464,14 @@ where
         (Purpose::Standby | Purpose::Move | Purpose::Notice, Some(peer)) if peer.trust != Trust::Personal => Err(
             format!("{} was admitted as exec-only: the hub's state is never sent to it, nor moved there", peer.name),
         ),
+        (Purpose::Move, Some(mut peer)) => {
+            if hello.instance_id.is_empty() || (!peer.instance_id.is_empty() && peer.instance_id != hello.instance_id) {
+                Err("this move requires the registered machine instance".into())
+            } else {
+                peer.instance_id = hello.instance_id.clone();
+                Ok(peer)
+            }
+        }
         (_, Some(peer)) => Ok(peer),
         (Purpose::Join, None) => {
             let code =
@@ -465,8 +564,10 @@ where
         }
         Purpose::Move => {
             moving.store(true, Ordering::SeqCst);
-            let moved = super::handover::move_out(remote, &peer, &mut read, &mut write, via, &stop).await;
+            let moved = super::handover::move_out(remote, &peer, &fingerprint, &mut read, &mut write, via, &stop).await;
             if let Err(why) = moved {
+                let refusal = nypi_mesh::standby::Said::Abandoned { reason: why.clone() };
+                let _ = tokio::time::timeout(FIRST_WAIT, nypi_mesh::standby::say(&mut write, &refusal)).await;
                 log(&format!("the move to {} did not happen: {why}", peer.name));
             }
         }

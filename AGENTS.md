@@ -391,7 +391,8 @@ before changing what a rule protects. Code is named only where a change must go 
   requests only its final result.
 - **Codex speaks app-server on its node** (D163). Keep model selection, approvals, Fabric and Principal lockdown
   on the same ACP interfaces as agy. Local executable discovery and a dated protocol check are distinct facts.
-  Count external harness runs separately from NyPi's API spend.
+  Count external harness runs separately from NyPi's API spend. Preserve PATH precedence in background services and
+  search the standard user and local bin directories for a bare harness name (D164).
 - **Calls and sessions end separately** (D111): Fabric calls are cancelled per connection and per turn, never by one
   cancel for a session's life. A link's end is not an ACP session's end; a frame of an unknown session is answered
   `acp_close`. A remote device's `mcpTransport` is its own.
@@ -416,7 +417,9 @@ before changing what a rule protects. Code is named only where a change must go 
 - **There is exactly one hub** (D95): the relay takes only the highest epoch, nodes refuse a lower one, and a hub
   shown a higher one by its own key steps down and sets its state aside under `diverged/`; nothing is merged. Stepping
   down takes a `ProvenEpoch`, never a hello, an mDNS packet, or the relay's word (D133). At no point may two daemons
-  take work: a move stops the old hub's work before its last difference, and the target starts only after `released`.
+  take work. Abort the entire batch on a source read error. Check the complete manifest against disk before acknowledging
+  the final batch and before promotion. Commit the designated peer, instance, epochs and digest with the retiring
+  node role. Recover a lost release by confirming that exact commit over pinned TLS (D164).
 - **The hub's state travels narrowly** (D95): with its secrets and keys, only to `personal` machines, only over the
   pinned TLS link. It never appears in a log, a prompt, a tool result, an output, or the board, and nothing outside
   the NyPi home is written on the machine that receives it.
@@ -438,7 +441,8 @@ before changing what a rule protects. Code is named only where a change must go 
   (`goals.md`, `self.md`) through `atomic::replace_with_history` alone, from async code inside `spawn_blocking`
   (D150). What NyPi writes in its home is 0600, its folders 0700.
 - **Run files and pids** (D133): a process's file in `run/` is a `ProcessStatus`, written whole. Never take a recorded
-  pid for alive, or signal it, by the number alone: use `process_status::Process`.
+  pid for alive, or signal it, by the number alone: use `process_status::Process`. In NyPi.app verify the same kernel
+  start timestamp before accepting a board or supervisor record, and write it in the app record (D164).
 - **A lock between processes is a `RoundLock`** (D83), never `flock`.
 - **Shared things go with their last holder** (D124): what runtimes share by a home or a path is held through
   `nypi_core::shared::SharedByKey`, never a process-wide table. A static is for what never changes once made. What one

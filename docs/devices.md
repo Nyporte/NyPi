@@ -401,8 +401,11 @@ Each step is useful by itself, and the first two need no networking.
    Every personal node keeps a standby copy of the hub's state, kept
    current by differences (every five minutes over a direct link, and soon after a decision of the Principal; every
    half hour over the relay, at half its rate); exec-only nodes never get one. `nypi hub here` on a personal node is a
-   planned move: the hub stops its work, sends the last difference, becomes a node of the new hub at the next epoch,
-   and only then lets it start; a move that fails changes nothing. `nypi hub here --force` takes over from the copy
+   planned move. An unreadable source stops the batch. The hub stops work and sends a final difference with a digest
+   of every path, size and SHA-256. The target checks the bytes on disk and records its pending move. The retiring
+   machine commits the target key, instance, epochs and digest with node mode. If the reply is lost, the target
+   queries that decision on the pinned direct or relayed link and verifies its copy again before promotion (D164).
+   A move aborted before commit leaves the original hub authoritative. `nypi hub here --force` takes over from the copy
    when the hub has been gone a while. The hub key moves with the hub, so no machine joins again, and the epoch
    decides which is the hub: the relay takes only the highest, nodes refuse a lower one, and a hub that is
    shown a higher one by its own key (a signed proof a machine or the relay passes on, or the other hub answering on

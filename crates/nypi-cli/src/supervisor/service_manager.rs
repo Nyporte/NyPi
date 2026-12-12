@@ -8,8 +8,19 @@ use anyhow::Context as _;
 use nypi_core::config::Paths;
 
 pub const LABEL: &str = "dev.nypi.supervisor";
-/// launchd starts services with a bare PATH; tools the agent runs need the usual places.
-const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// Keep the installer's search order, then supply directories a GUI login may omit.
+fn service_path(home: &Path, inherited: Option<&std::ffi::OsStr>) -> anyhow::Result<String> {
+    let mut dirs: Vec<_> =
+        inherited.into_iter().flat_map(std::env::split_paths).filter(|dir| !dir.as_os_str().is_empty()).collect();
+    for dir in nypi_vault::home::local_bin_dirs(Some(home))
+        .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from))
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs)?.into_string().map_err(|_| anyhow::anyhow!("service PATH is not UTF-8"))
+}
 
 fn plist_path() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().context("no home directory")?;
@@ -31,10 +42,17 @@ pub fn installed() -> bool {
 /// The systemd user unit: started with the user's session, restarted whenever it exits. Only
 /// `PATH` (and `NYPI_HOME` when it is not the default) go into its environment.
 pub fn unit(binary: &Path, working_dir: &Path, path_env: &str, nypi_home: Option<&Path>) -> String {
+    // systemd splits unquoted assignments at whitespace and expands percent specifiers.
+    let path_env = path_env
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
     let nypi_home = nypi_home.map(|home| format!("Environment=NYPI_HOME={}\n", home.display())).unwrap_or_default();
     format!(
         "[Unit]\nDescription=NyPi supervisor: keeps this machine's hub or node running\nAfter=network-online.target\n\n\
-         [Service]\nExecStart={binary} supervisor\nWorkingDirectory={working_dir}\nEnvironment=PATH={path_env}\n\
+         [Service]\nExecStart={binary} supervisor\nWorkingDirectory={working_dir}\nEnvironment=\"PATH={path_env}\"\n\
          {nypi_home}Restart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
         binary = binary.display(),
         working_dir = working_dir.display(),
@@ -157,7 +175,7 @@ pub fn refresh_plist(paths: &Paths, program: &Path, bundle: bool) -> anyhow::Res
 fn write_plist(paths: &Paths, program: &Path, bundle: bool) -> anyhow::Result<PathBuf> {
     let log = paths.home.join("logs").join("supervisor.log");
     let working_dir = dirs::home_dir().context("no home directory")?;
-    let path_env = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.into());
+    let path_env = service_path(&working_dir, std::env::var_os("PATH").as_deref())?;
     let nypi_home = std::env::var_os("NYPI_HOME").map(|_| paths.home.clone());
     let plist_file = plist_path()?;
     if let Some(dir) = plist_file.parent() {
@@ -223,8 +241,6 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
         }
     };
     let working_dir = dirs::home_dir().context("no home directory")?;
-    let path_env = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.into());
-    let nypi_home = std::env::var_os("NYPI_HOME").map(|_| paths.home.clone());
     if cfg!(target_os = "macos") {
         let plist_file = write_plist(paths, &program, bundle.is_some())?;
         let domain = domain();
@@ -255,6 +271,8 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
             open_app_quietly(paths, app);
         }
     } else {
+        let path_env = service_path(&working_dir, std::env::var_os("PATH").as_deref())?;
+        let nypi_home = std::env::var_os("NYPI_HOME").map(|_| paths.home.clone());
         let unit_file = unit_path()?;
         if let Some(dir) = unit_file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -339,6 +357,13 @@ pub fn uninstall(paths: &Paths) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal login PATH keeps precedence and gets each missing install directory once.
+    #[test]
+    fn service_search_path_completes_a_gui_login() {
+        let path = service_path(Path::new("/home/test"), Some("/bin:/usr/local/bin".as_ref())).unwrap();
+        assert_eq!(path, "/bin:/usr/local/bin:/home/test/.local/bin:/opt/homebrew/bin:/usr/bin:/usr/sbin:/sbin");
+    }
 
     /// The Linux service (decision D93): a systemd user unit that runs the supervisor and is
     /// started again whenever it exits.

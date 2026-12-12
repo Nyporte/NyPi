@@ -243,6 +243,13 @@ pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
+/// Conventional executable directories for a user installation and either Homebrew prefix.
+pub fn local_bin_dirs(home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    home.map(|root| root.join(".local/bin"))
+        .into_iter()
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+}
+
 /// Expand a leading `~/`.
 pub fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {

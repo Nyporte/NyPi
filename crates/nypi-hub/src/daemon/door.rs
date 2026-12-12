@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 /// The most connections not recognized yet, in all.
-const IN_ALL: usize = 128;
+pub(super) const IN_ALL: usize = 128;
 /// The most of them from one address.
 pub(super) const FROM_ONE: usize = 16;
 

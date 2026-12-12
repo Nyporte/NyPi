@@ -168,6 +168,32 @@ for chat in chats {
     check(chatTurns(chat).count == turns.count, "the app reads \(chatTurns(chat).count) of \(turns.count) turns of a chat event")
 }
 
+// Use Rust's libproc query as an independent oracle for the app's sysctl representation.
+func checkProcessRecords() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let home = NyPiHome(root: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    home.writeAppStatus(version: "test")
+    let app = try JSONSerialization.jsonObject(with: Data(contentsOf: home.appStatus)) as? [String: Any]
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: info))
+    check(proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, size) == size, "Rust process lookup")
+    let start = String(format: "%llu.%06llu", info.pbi_start_tvsec, info.pbi_start_tvusec)
+    check(app?["processStart"] as? String == start, "app.json processStart")
+    try Data("test-token".utf8).write(to: home.run.appendingPathComponent("board.token"))
+    for (stamp, expected) in [(start, true), ("0.000000", false), (nil, true)] {
+        var record: [String: Any] = ["pid": Int(getpid()), "port": 1234,
+                                     "lastRound": ISO8601DateFormatter().string(from: Date())]
+        record["processStart"] = stamp
+        let data = try JSONSerialization.data(withJSONObject: record)
+        for name in ["board.json", "supervisor.json"] {
+            try data.write(to: home.run.appendingPathComponent(name))
+        }
+        check((home.board != nil) == expected && home.supervisorAlive == expected, "board/supervisor process identity")
+    }
+}
+try checkProcessRecords()
+
 if failures.isEmpty {
     print("NyPi.app reads and writes the board's wire types as the golden fixture has them.")
 } else {

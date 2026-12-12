@@ -97,12 +97,16 @@ async fn joined(hub: &Paths, address: &str, entry: &str, name: &str, trust: Trus
     let ways = [Way::Direct(address.to_string())];
     let joined = pairing::join(&paths, &ways, name, Some(&code), &format!("i-{name}"), |_| {}).await.unwrap();
     node_instance(&paths, &joined);
+    // As on the CLI, the local instance id is the one presented while joining.
+    let mut instance = Instance::load(&paths).unwrap();
+    instance.instance_id = format!("i-{name}");
+    instance.save(&paths).unwrap();
     (home, paths)
 }
 
 /// The standby copy has the hub's goals, by its manifest (written once the batch is applied).
 fn has_copy(paths: &Paths) -> bool {
-    nypi_mesh::state::Standby::at(paths).manifest().files.contains_key("goals.md")
+    nypi_mesh::state::Standby::at(paths).manifest().unwrap().files.contains_key("goals.md")
         && read(paths, "standby/home/goals.md") == "- ship the site\n"
 }
 
@@ -170,6 +174,7 @@ async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
     assert_eq!(read(&laptop, "chat/turns.jsonl"), "{\"turn\":1}\n");
     let sessions = |paths: &Paths| {
         nypi_mesh::state::carried(paths, &nypi_mesh::MeshSettings::default())
+            .unwrap()
             .into_iter()
             .filter(|file| file.path.starts_with("sessions/"))
             .map(|file| (file.path.clone(), std::fs::read(&file.source).unwrap()))
@@ -197,6 +202,87 @@ async fn a_planned_move_carries_the_state_and_leaves_one_hub() {
     until("the old hub linked as a node", || new_nodes.get("mini").is_some()).await;
 }
 
+/// Forward TLS unchanged until the retirement rename, then drop the release on its way back.
+/// The CLI has to recover through the former hub's node service, using its saved routes.
+#[tokio::test]
+async fn a_dropped_release_is_recovered_only_by_its_prepared_target() {
+    use tokio::io::AsyncReadExt;
+    let (relay, entry, _relay_home) = start_relay(RelaySettings::default()).await;
+    let (_mini_home, mini) = hub_home(&entry);
+    let (old, _stop, _, address, _work) = run_hub(&mini, Some(&entry)).await;
+    let (_home, target) = joined(&mini, &address, &entry, "target", Trust::Personal).await;
+    let (_other_home, other) = joined(&mini, &address, &entry, "other", Trust::Personal).await;
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut own = Instance::load(&target).unwrap();
+    own.direct = vec![proxy.local_addr().unwrap().to_string()];
+    own.save(&target).unwrap();
+    let retiring = mini.clone();
+    let forward = tokio::spawn(async move {
+        loop {
+            let (client, _) = proxy.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(&address).await.unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let download = async {
+                let mut buf = [0; 8192];
+                loop {
+                    let n = server_read.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break false;
+                    }
+                    if Instance::load(&retiring).unwrap().release.is_some() {
+                        break true;
+                    }
+                    client_write.write_all(&buf[..n]).await.unwrap();
+                }
+            };
+            tokio::select! {
+                dropped = download => if dropped { return },
+                _ = tokio::io::copy(&mut client_read, &mut server_write) => {}
+            }
+        }
+    });
+    let (settings, destination) = (crate::mesh::read(&target), target.clone());
+    let moving =
+        tokio::spawn(async move { standby::take_over(&destination, &settings, &Reach::on(None), Vec::new()).await });
+    tokio::time::timeout(Duration::from_secs(15), forward).await.unwrap().unwrap();
+    let Ended::Handover(done) = old.await.unwrap() else { panic!("hub did not retire") };
+    assert_eq!(done.outcome().await, Outcome::Moved { epoch: 2 });
+    let retired = Instance::load(&mini).unwrap();
+    let receipt = retired.release.unwrap();
+    assert!(!Instance::load(&target).unwrap().is_hub(), "a prepared copy cannot promote on silence");
+    assert_eq!(receipt.target_instance, own.instance_id);
+    assert_eq!(receipt.retiring_epoch, 1);
+    // Simulate a restarted target and retired node. Neither can use the dropped direct link.
+    moving.abort();
+    let _ = moving.await;
+    assert!(target.standby().join("pending.json").is_file());
+    assert!(claim(&mini).is_err(), "a retired node cannot start a hub");
+    let replay = serve_release(&mini, receipt.clone(), &[], Some(entry.clone()));
+    let (settings, reach) = (crate::mesh::read(&target), Reach::on(None));
+    let resume = async {
+        until("the retired node registered at the entry", || relay.has_hub()).await;
+        let way = [Way::Relayed(entry.clone())];
+        assert!(
+            pairing::link(&other, &own.hub_fingerprint, &way, Purpose::Move, 1).await.is_err(),
+            "a different personal peer cannot recover this release"
+        );
+        let mut link = pairing::link(&target, &own.hub_fingerprint, &way, Purpose::Move, 1).await.unwrap();
+        let mut different = receipt;
+        different.id = nypi_mesh::instance::new_id();
+        standby::say(&mut link.write, &Said::Confirm { release: different }).await.unwrap();
+        assert!(standby::hear(&mut link.read).await.is_err(), "the peer must ask about the same transaction");
+        standby::take_over(&target, &settings, &reach, Vec::new()).await
+    };
+    tokio::select! {
+        result = replay => panic!("release service ended: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(20), resume) => assert_eq!(result.unwrap().unwrap().epoch, 2),
+    }
+    assert!(Instance::load(&target).unwrap().is_hub());
+    assert!(!Instance::load(&mini).unwrap().is_hub());
+    assert_eq!(read(&target, "goals.md"), read(&mini, "goals.md"));
+}
+
 /// A move that fails before `released`: first a move link that goes away without saying what
 /// its copy has, which leaves the hub working as it was (decision D95: work stops only for a move
 /// that can go through); then the target refuses the last difference. The old hub starts again
@@ -217,8 +303,8 @@ async fn a_move_that_fails_changes_nothing() {
     let mut linked =
         pairing::link(&laptop, &fingerprint, &[Way::Direct(address.clone())], Purpose::Move, 1).await.unwrap();
     standby::say(&mut linked.write, &Said::Have { manifest: Default::default(), direct: Vec::new() }).await.unwrap();
-    let Said::Batch { count, last, .. } = standby::hear(&mut linked.read).await.unwrap() else { panic!("no batch") };
-    assert!(last);
+    let Said::Batch { count, release, .. } = standby::hear(&mut linked.read).await.unwrap() else { panic!("no batch") };
+    assert!(release.is_some());
     standby::read_batch(&mut linked.read, count).await.unwrap();
     standby::say(&mut linked.write, &Said::Rejected { reason: "a test refuses it".into() }).await.unwrap();
     assert!(matches!(standby::hear(&mut linked.read).await.unwrap(), Said::Abandoned { .. }));
@@ -231,6 +317,32 @@ async fn a_move_that_fails_changes_nothing() {
     let (_again, _stop_again, _nodes_again, _a, _w) = run_hub(&mini, Some(&entry)).await;
     until("registered again", || relay.has_hub()).await;
     assert_eq!(relay.state().epoch, 1);
+}
+
+/// Losing the target just before Prepared gives it no grant. The source can restart at N,
+/// and confirmation of the interrupted transaction returns an explicit abort.
+#[tokio::test]
+async fn losing_the_link_before_commit_preserves_the_old_authority() {
+    let (_home, hub) = hub_home("http://127.0.0.1:9");
+    let (old, _, _, address, _work) = run_hub(&hub, None).await;
+    let (_copy, target) = joined(&hub, &address, "http://127.0.0.1:9", "target", Trust::Personal).await;
+    let pin = Instance::load(&hub).unwrap().hub_fingerprint;
+    let mut link = pairing::link(&target, &pin, &[Way::Direct(address)], Purpose::Move, 1).await.unwrap();
+    standby::say(&mut link.write, &Said::Have { manifest: Default::default(), direct: vec![] }).await.unwrap();
+    let Said::Batch { count, release: Some(release), .. } = standby::hear(&mut link.read).await.unwrap() else {
+        panic!("expected final batch")
+    };
+    standby::read_batch(&mut link.read, count).await.unwrap();
+    drop(link);
+    let Ended::Handover(done) = old.await.unwrap() else { panic!("missing outcome") };
+    assert!(matches!(done.outcome().await, Outcome::Resume { .. }));
+    let source = Instance::load(&hub).unwrap();
+    assert!(source.is_hub() && source.epoch == 1 && source.release.is_none());
+    let (_resumed, _, _, address, _work) = run_hub(&hub, None).await;
+    let mut link = pairing::link(&target, &pin, &[Way::Direct(address)], Purpose::Move, 1).await.unwrap();
+    standby::say(&mut link.write, &Said::Confirm { release }).await.unwrap();
+    assert!(matches!(standby::hear(&mut link.read).await.unwrap(), Said::Abandoned { .. }));
+    assert!(!Instance::load(&target).unwrap().is_hub());
 }
 
 /// A forced takeover from the standby copy, then the old hub coming back: the relay refuses it,

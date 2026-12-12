@@ -167,6 +167,7 @@ pub fn remember_hub(
     proof: Option<&crate::epoch::EpochProof>,
     worked: Option<String>,
 ) {
+    let Some(_role) = crate::instance::role_lock(paths) else { return };
     let Some(mut instance) = Instance::load(paths).filter(|instance| !instance.is_hub()) else { return };
     let before = instance.clone();
     let mut list: Vec<String> = worked.into_iter().collect();
@@ -343,7 +344,9 @@ pub async fn serve_node(
 /// Keep the standby copy's link up, taking it up again when it is lost.
 async fn keep_standby(paths: Paths, reach: Reach, settings: ReadSettings) {
     loop {
-        if let Ok(linked) = connect(&paths, &settings(), Purpose::Standby, &reach).await {
+        if let Err(error) = crate::standby::resume_pending(&paths, &settings()).await {
+            eprintln!("standby recovery: {error}");
+        } else if let Ok(linked) = connect(&paths, &settings(), Purpose::Standby, &reach).await {
             let _ = crate::standby::keep_copy(&paths, linked).await;
         }
         tokio::time::sleep(jittered(Duration::from_secs(30))).await;

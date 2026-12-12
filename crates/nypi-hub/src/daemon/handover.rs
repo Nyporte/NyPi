@@ -7,8 +7,8 @@
 //! next tool boundary, leaving it in the ledger as interrupted. It sends the last difference on
 //! top of the target's standby copy at epoch N; when the target has applied it, the old hub
 //! becomes a node at N+1, tells every linked node where the hub is now, stops its board, and
-//! only then says `released`. Anything that fails before that leaves the old hub to start again
-//! at epoch N.
+//! only then says `released`. The persisted node role and release form the commit. Before it an
+//! abort resumes the old hub. After it the target can query the retired node over pinned TLS.
 //!
 //! Stepping down: a hub shown a higher epoch by its own key (`higher.rs`, decision D133) stops at
 //! once, sets its state aside under `diverged/`, becomes a node at that epoch, and tells the user,
@@ -142,7 +142,7 @@ impl Handover {
     }
 
     /// The move goes through, if no higher epoch was heard first; from now on none is acted on.
-    fn commit(&self) -> Result<(), u64> {
+    fn commit(&self, persist: impl FnOnce() -> std::io::Result<()>) -> Result<std::io::Result<()>, u64> {
         let mut mode = self.mode.lock().unwrap();
         match *mode {
             Mode::Moving { higher: Some(epoch) } => {
@@ -150,14 +150,17 @@ impl Handover {
                 Err(epoch)
             }
             Mode::Moving { higher: None } => {
-                *mode = Mode::Moved;
-                Ok(())
+                // A failed rename leaves the active hub responsible for higher epoch proofs.
+                let saved = persist();
+                if saved.is_ok() {
+                    *mode = Mode::Moved;
+                }
+                Ok(saved)
             }
-            _ => Ok(()),
+            _ => Ok(Err(std::io::Error::other("no handover in progress"))),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn mode(&self) -> Mode {
         *self.mode.lock().unwrap()
     }
@@ -241,7 +244,7 @@ async fn principal_idle(paths: &Paths, wait: Duration) {
 }
 
 /// Stop every piece of work, as a restart would, and wait until it has stopped.
-async fn stop_work(remote: &Arc<remote::Remote>) {
+async fn stop_work(remote: &Arc<remote::Remote>) -> Result<(), String> {
     let handover = &remote.handover;
     handover.pause.cancel();
     // The Principal starts no review from here on (decision D145).
@@ -258,7 +261,11 @@ async fn stop_work(remote: &Arc<remote::Remote>) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     handover.stop.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(30), handover.work_ended()).await;
+    // Authority cannot be released while any of the old services still takes work.
+    tokio::time::timeout(Duration::from_secs(30), handover.work_ended())
+        .await
+        .map_err(|_| "the hub did not finish stopping its work".to_string())?;
+    Ok(())
 }
 
 /// The board stops with the hub: what it shows is the new hub's now. The board this hub hosts
@@ -294,6 +301,7 @@ fn stop_board(remote: &remote::Remote) {
 pub(super) async fn move_out<R, W>(
     remote: &Arc<remote::Remote>,
     peer: &Peer,
+    fingerprint: &str,
     read: &mut BufReader<R>,
     write: &mut W,
     via: remote::Via,
@@ -311,6 +319,16 @@ where
         heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)) => heard,
         _ = stop.cancelled() => return Err("the link was closed".into()),
     };
+    // A restarted active hub is authoritative evidence that the earlier attempt aborted.
+    // During an in-flight decision silence leaves the target prepared for another query.
+    if matches!(heard, Ok(Ok(Said::Confirm { .. }))) {
+        if handover.mode() == Mode::Idle {
+            standby::say(write, &Said::Abandoned { reason: "the hub did not commit this move".into() })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     let Ok(Ok(Said::Have { manifest, direct })) = heard else {
         return Err("the machine did not say what its copy has".into());
     };
@@ -318,7 +336,6 @@ where
         return Err("a move of the hub is under way already, or it is stepping down".into());
     }
     log(&format!("{} takes the hub's place; stopping work", peer.name));
-    stop_work(remote).await;
     let failed = |reason: String| {
         handover.flag.set(false);
         // A higher epoch heard meanwhile is what the hub does instead of starting again.
@@ -331,33 +348,39 @@ where
         handover.finish(Outcome::Resume { reason: reason.clone() });
         reason
     };
+    stop_work(remote).await.map_err(&failed)?;
     if let Err(higher) = handover.may_go_on() {
-        return Err(abandoned(remote, write, higher).await);
+        return Err(abandoned(remote, higher));
     }
     if stop.is_cancelled() {
         return Err(failed("the link was closed".into()));
     }
-    ensure_own_peer(paths);
-    let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
+    // The hub registered itself at startup. The final scan only reads the quiesced state.
+    let instance = nypi_mesh::instance::Instance::load(paths)
+        .filter(|i| i.is_hub())
+        .ok_or_else(|| failed("missing active hub instance".into()))?;
     let epoch = instance.epoch.max(1);
-    let settings = crate::mesh::read(paths);
-    let pieces = {
-        let (paths, settings) = (paths.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || {
-            // A store must never move without the key that opens it (a locked keychain).
-            if paths.secrets().exists() {
-                nypi_vault::secrets::master_key(&paths.home).map_err(|error| format!("{error:#}"))?;
-            }
-            Ok(nypi_mesh::state::difference(&paths, &settings, &manifest))
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .flatten()
-        .map_err(&failed)?
+    let next = epoch.checked_add(1).ok_or_else(|| failed("hub epoch exhausted".into()))?;
+    let settings = nypi_core::config::Settings::load(paths, &paths.home).map_err(|e| failed(e.to_string()))?;
+    let settings = crate::mesh::settings(&settings);
+    let batch = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || nypi_mesh::state::difference(&paths, &settings, &manifest))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| failed(format!("{e:#}")))?
+    };
+    let release = nypi_mesh::instance::Release {
+        id: nypi_mesh::instance::new_id(),
+        retiring_epoch: epoch,
+        target_epoch: next,
+        target_peer: fingerprint.to_owned(),
+        target_instance: peer.instance_id.clone(),
+        digest: batch.digest.clone(),
     };
     let rate = standby::rate(via == remote::Via::Relayed, remote.relay_kbps.load(Ordering::SeqCst));
     let sent = tokio::select! {
-        sent = standby::send_batch(write, epoch, true, pieces, rate) => sent.map_err(|error| error.to_string()),
+        sent = standby::send_batch(write, epoch, Some(release.clone()), batch, rate) => sent.map_err(|error| error.to_string()),
         _ = stop.cancelled() => Err("the link was closed".to_string()),
     };
     sent.map_err(&failed)?;
@@ -366,21 +389,17 @@ where
         _ = stop.cancelled() => return Err(failed("the link was closed before the copy was applied".into())),
     };
     match applied {
-        Ok(Ok(Said::Applied { .. })) => {}
+        Ok(Ok(Said::Prepared { release: checked })) if checked == release => {}
         Ok(Ok(Said::Rejected { reason })) => {
-            let _ = standby::say(write, &Said::Abandoned { reason: reason.clone() }).await;
             return Err(failed(format!("the copy did not check out: {reason}")));
         }
         _ => return Err(failed("the machine went away before it applied the copy".into())),
     }
     // The last check: from here on this machine becomes the target's node, and a higher epoch
     // heard later is the new hub's business.
-    if let Err(higher) = handover.commit() {
-        return Err(abandoned(remote, write, higher).await);
-    }
-    let next = epoch + 1;
     let node = nypi_mesh::instance::Instance {
         mode: nypi_mesh::instance::Mode::Node,
+        release: Some(release.clone()),
         epoch: next,
         epoch_proof: None,
         trust: Trust::Personal,
@@ -388,14 +407,26 @@ where
         down: false,
         ..instance
     };
-    node.save(paths).map_err(|error| failed(error.to_string()))?;
-    remote.nodes.tell_paired(next, &direct, nypi_mesh::epoch::prove_here(paths, next));
-    // Told where the hub is now, they link to it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    match handover.commit(|| node.save(paths)) {
+        Err(higher) => return Err(abandoned(remote, higher)),
+        Ok(result) => result.map_err(|error| failed(error.to_string()))?,
+    }
+    // A rename that succeeded is final, even when syncing its directory fails. An epoch
+    // announcement, like a release reply, must wait for the directory sync.
+    let durable = standby::confirm_durable(paths, &release);
+    if durable.is_ok() {
+        remote.nodes.tell_paired(next, &direct, nypi_mesh::epoch::prove_here(paths, next));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     remote.live.close_all();
     stop_board(remote);
     handover.flag.set(false);
-    let _ = standby::say(write, &Said::Released { epoch: next }).await;
+    match durable {
+        Ok(()) => {
+            let _ = standby::say(write, &Said::Released { release }).await;
+        }
+        Err(error) => log(&format!("release awaits durable confirmation: {error}")),
+    }
     log(&format!("{} is the hub now, at epoch {next}; this machine is its node", peer.name));
     handover.finish(Outcome::Moved { epoch: next });
     Ok(())
@@ -406,9 +437,8 @@ const APPLY_WAIT: Duration = Duration::from_secs(600);
 
 /// A move given up for a higher epoch heard while it ran: the target is told, so it keeps its
 /// home as it was, and this hub steps down. Returns why, for the log.
-async fn abandoned<W: AsyncWrite + Unpin>(remote: &Arc<remote::Remote>, write: &mut W, higher: u64) -> String {
+fn abandoned(remote: &Arc<remote::Remote>, higher: u64) -> String {
     let reason = format!("another hub holds epoch {higher}");
-    let _ = standby::say(write, &Said::Abandoned { reason: reason.clone() }).await;
     remote.handover.flag.set(false);
     settle_step_down(remote, higher);
     reason
@@ -454,7 +484,15 @@ pub(super) async fn serve_copy<R, W>(
         if schedule.due(now, decided) {
             decided = false;
             let epoch = nypi_mesh::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
-            let settings = crate::mesh::read(paths);
+            let settings = match nypi_core::config::Settings::load(paths, &paths.home) {
+                Ok(settings) => crate::mesh::settings(&settings),
+                Err(error) => {
+                    let reason = format!("standby settings: {error}");
+                    log(&reason);
+                    let _ = standby::say(write, &Said::Rejected { reason }).await;
+                    return;
+                }
+            };
             // What the hub knew of each file at the last batch goes in and comes back (D99).
             let pieces = {
                 let (paths, have, mut held) = (paths.clone(), manifest.clone(), std::mem::take(&mut cache));
@@ -463,22 +501,31 @@ pub(super) async fn serve_copy<R, W>(
                     (pieces, held)
                 });
                 match made.await {
-                    Ok((pieces, held)) => {
+                    Ok((Ok(pieces), held)) => {
                         cache = held;
                         pieces
+                    }
+                    Ok((Err(error), _)) => {
+                        let reason = format!("standby batch: {error:#}");
+                        log(&reason);
+                        let _ = standby::say(write, &Said::Rejected { reason }).await;
+                        return;
                     }
                     Err(_) => return,
                 }
             };
             let rate = standby::rate(relayed, remote.relay_kbps.load(Ordering::SeqCst));
-            if standby::send_batch(write, epoch, false, pieces, rate).await.is_err() {
+            if standby::send_batch(write, epoch, None, pieces, rate).await.is_err() {
                 return;
             }
             // A machine that never answers would hold this link, and its copy's place, for good.
             match tokio::time::timeout(APPLY_WAIT, standby::hear(read)).await {
                 Ok(Ok(Said::Applied { manifest: now })) => manifest = now,
-                // Not applied: what differs from an empty copy goes next time.
-                Ok(Ok(Said::Rejected { .. })) => manifest = Default::default(),
+                // Reconnect to get the receiver's reconciled base, including partial writes.
+                Ok(Ok(Said::Rejected { reason })) => {
+                    log(&format!("standby batch rejected: {reason}"));
+                    return;
+                }
                 _ => return,
             }
             schedule.last = Some(tokio::time::Instant::now());
@@ -564,7 +611,10 @@ mod tests {
         assert_eq!(handover.may_go_on(), Ok(()));
         handover.step_down(proven(9));
         assert_eq!(handover.take_step_down(), None, "the service's end leaves it to the move");
-        assert_eq!(handover.commit(), Err(9), "the move is abandoned for the higher epoch");
+        assert!(
+            matches!(handover.commit(|| panic!("higher epoch")), Err(9)),
+            "the move is abandoned for the higher epoch"
+        );
         assert_eq!(handover.mode(), Mode::SteppedDown);
         assert_eq!(handover.may_go_on(), Ok(()), "and settled once");
         assert_eq!(handover.take_step_down(), None);
@@ -576,7 +626,7 @@ mod tests {
 
         let handover = Handover::default();
         assert!(handover.begin());
-        assert_eq!(handover.commit(), Ok(()));
+        handover.commit(|| Ok(())).unwrap().unwrap();
         let stop = handover.stop.is_cancelled();
         handover.step_down(proven(12));
         assert_eq!(handover.mode(), Mode::Moved, "a moved hub is not the one to step down");

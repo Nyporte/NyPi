@@ -64,7 +64,7 @@ mod threads;
 
 pub use handover::{Ended, Handover, Outcome};
 pub use network::Network;
-pub use remote::{LinkRecord, Via, links_up};
+pub use remote::{LinkRecord, Via, links_up, serve_release};
 
 pub use heartbeat::*;
 pub use hosted::*;
@@ -474,7 +474,11 @@ pub(crate) async fn serve_parts(
     // ends each one that is still open when the service does.
     let links_ended = CancellationToken::new();
     let _links_end = links_ended.clone().drop_guard();
+    // Quiescing stops accepting calls, but the socket still excludes another hub until the
+    // role change is durable or the move aborts.
+    let claim = Arc::new(listener);
     let accepting = tokio::spawn({
+        let listener = claim.clone();
         let (threads, paths, admin) = (threads.clone(), paths.clone(), network.admin.clone());
         async move {
             // Each interface's connection is held here, so it closes when the service stops
@@ -580,7 +584,6 @@ pub(crate) async fn serve_parts(
     // Cut off where it is, as a restart would: the hub that starts from this state resumes it.
     threads.thread().halt();
     jobs.halt();
-    remove(&paths);
     handover.work_has_ended();
     // A step-down heard during a move is the move's to settle (decision D132).
     if let Some(higher) = handover.take_step_down() {
@@ -588,6 +591,9 @@ pub(crate) async fn serve_parts(
         let outcome = handover::step_down(&paths, higher);
         handover.finish(outcome);
     }
+    handover.outcome().await;
+    remove(&paths);
+    drop(claim);
     Ended::Handover(handover)
 }
 
@@ -595,7 +601,16 @@ pub(crate) async fn serve_parts(
 /// it. Taken first, so nothing of a second hub (its board, its runtime) starts beside the one
 /// there.
 pub fn claim(paths: &Paths) -> anyhow::Result<UnixListener> {
-    nypi_mesh::owner_socket::bind(&paths.hub_socket(), "hub")
+    let listener = nypi_mesh::owner_socket::bind(&paths.hub_socket(), "hub")?;
+    // Check authority while holding the socket: the retiring process owned it through commit.
+    match nypi_mesh::instance::Instance::load_checked(paths) {
+        Ok(instance) if instance.as_ref().is_none_or(|i| i.is_hub()) => Ok(listener),
+        result => {
+            std::fs::remove_file(paths.hub_socket())?;
+            result?;
+            anyhow::bail!("this machine is a node and cannot start a hub")
+        }
+    }
 }
 
 /// `nypi hub run`: run on `listener` (`claim`'s) until stopped. A task cut off by the stop is

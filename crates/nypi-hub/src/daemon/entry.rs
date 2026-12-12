@@ -16,9 +16,16 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const SILENCE: Duration = Duration::from_secs(80);
 
 /// What the hub needs at the entry.
-pub(crate) struct AtEntry {
-    pub(crate) entry: Entry,
-    pub(crate) remote: Arc<remote::Remote>,
+struct AtEntry {
+    entry: Entry,
+    service: Service,
+}
+
+/// A retired node can use its former registration to confirm a move until the new hub
+/// registers. Its service has no conversation, board, or node dispatch.
+enum Service {
+    Hub(Arc<remote::Remote>),
+    Retired(Arc<remote::Retired>),
 }
 
 impl AtEntry {
@@ -54,7 +61,7 @@ pub(crate) async fn follow(remote: Arc<remote::Remote>, entry: Option<String>, f
         };
         match current.as_deref().and_then(Entry::parse) {
             Some(entry) => {
-                let at = Arc::new(AtEntry { entry, remote: remote.clone() });
+                let at = Arc::new(AtEntry { entry, service: Service::Hub(remote.clone()) });
                 tokio::select! {
                     _ = keep(at) => {}
                     _ = changed => log("the entry changed; the hub registers at the one the settings name now"),
@@ -66,7 +73,13 @@ pub(crate) async fn follow(remote: Arc<remote::Remote>, entry: Option<String>, f
 }
 
 /// Keep the hub registered at the entry until dropped.
-pub(crate) async fn keep(at: Arc<AtEntry>) {
+pub(super) async fn serve_retired(entry: Option<String>, node: Arc<remote::Retired>) {
+    if let Some(entry) = entry.as_deref().and_then(Entry::parse) {
+        keep(Arc::new(AtEntry { entry, service: Service::Retired(node) })).await;
+    }
+}
+
+async fn keep(at: Arc<AtEntry>) {
     let mut wait = Duration::from_secs(1);
     let mut told = false;
     loop {
@@ -93,10 +106,13 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
     let Control::Challenge { nonce } = serde_json::from_str(&first)? else {
         anyhow::bail!("the relay sent no challenge")
     };
-    let paths = &at.remote.paths;
+    let (paths, retiring) = match &at.service {
+        Service::Hub(remote) => (&remote.paths, None),
+        Service::Retired(node) => (&node.paths, Some(node.release.retiring_epoch)),
+    };
     let key = Identity::load_or_create(&paths.hub_key())?;
     let instance = nypi_mesh::instance::Instance::load(paths).unwrap_or_default();
-    let epoch = instance.epoch.max(1);
+    let epoch = retiring.unwrap_or(instance.epoch.max(1));
     let signature = key.sign(&relay::registration(&nonce, epoch, &instance.instance_id));
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let register = Control::Register {
@@ -114,17 +130,21 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
     }) {
         Some(Some(Control::Registered { seen, max_kbps_per_link })) => {
             log(&format!("registered at {} at epoch {epoch} (the relay sees this hub at {seen})", at.entry.url()));
-            if let Ok(seen) = seen.parse() {
-                *at.remote.directions.seen.lock().unwrap() = Some(seen);
+            if let Service::Hub(remote) = &at.service {
+                if let Ok(seen) = seen.parse() {
+                    *remote.directions.seen.lock().unwrap() = Some(seen);
+                }
+                remote.relay_kbps.store(max_kbps_per_link, std::sync::atomic::Ordering::SeqCst);
             }
-            at.remote.relay_kbps.store(max_kbps_per_link, std::sync::atomic::Ordering::SeqCst);
         }
         Some(Some(Control::Refused { reason, epoch: Some(held), proof })) if held > epoch => {
             // Exactly one hub (decision D95): another holds the entry at a higher epoch. The
             // relay's word is a claim (decision D133): its hub's proof shows it, or that hub
             // itself when asked through the relay.
-            if !proof.is_some_and(|proof| at.remote.higher.shown(&proof)) {
-                at.remote.higher.ask(vec![nypi_mesh::pairing::Way::Relayed(at.address())]).await;
+            if let Service::Hub(remote) = &at.service
+                && !proof.is_some_and(|proof| remote.higher.shown(&proof))
+            {
+                remote.higher.ask(vec![nypi_mesh::pairing::Way::Relayed(at.address())]).await;
             }
             anyhow::bail!("the relay refused this hub: {reason}")
         }
@@ -147,6 +167,7 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
             }
         }
     }));
+    let mut confirmations = tokio::task::JoinSet::new();
     loop {
         match tokio::time::timeout(SILENCE, reader.next()).await {
             Err(_) => break Err(anyhow::anyhow!("the relay went silent")),
@@ -158,11 +179,22 @@ async fn session(at: &Arc<AtEntry>) -> anyhow::Result<()> {
             Ok(Ok(Some(Message::Text(text)))) => {
                 if let Ok(Control::Open { id, token, kind, from }) = serde_json::from_str(&text) {
                     let at = at.clone();
-                    tokio::spawn(async move {
+                    let retired = matches!(at.service, Service::Retired(_));
+                    let opening = async move {
                         if let Err(error) = open(&at, &id, &token, &kind, from).await {
                             log(&format!("a relayed {kind} connection was not opened: {error}"));
                         }
-                    });
+                    };
+                    if retired {
+                        // A receipt query ends with its registration. A live hub's move link
+                        // must outlast quiescence so it can still deliver the commit.
+                        while confirmations.try_join_next().is_some() {}
+                        if confirmations.len() < super::door::IN_ALL {
+                            confirmations.spawn(opening);
+                        }
+                    } else {
+                        tokio::spawn(opening);
+                    }
                 }
             }
             Ok(Ok(Some(_))) => {}
@@ -176,24 +208,31 @@ async fn open(at: &Arc<AtEntry>, id: &str, token: &str, kind: &str, from: String
     // Not begun after the hub's service ended: the link would hold the conversation. Once
     // dialed, `take` ends with the service itself.
     let headers = [(relay::TOKEN_HEADER, token)];
-    let dialed = tokio::select! {
-        dialed = ws::dial(&at.entry, &path, &headers) => dialed,
-        _ = at.remote.ended.cancelled() => return Ok(()),
-    };
-    let (reader, writer) = dialed?;
-    let stream = ws::into_stream(reader, writer);
-    match kind {
-        "link" => at.remote.take(stream, from, remote::Via::Relayed).await,
-        "board" => match &at.remote.board {
-            Some(board) => board.serve_public(Box::new(stream)),
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "this hub runs no board, so browsers cannot reach it",
-                ));
+    let dial = ws::dial(&at.entry, &path, &headers);
+    match &at.service {
+        Service::Retired(node) => {
+            if kind == "link" {
+                let (reader, writer) = dial.await?;
+                node.take(ws::into_stream(reader, writer), &from).await;
             }
-        },
-        _ => {}
+        }
+        Service::Hub(remote) => {
+            let (reader, writer) = tokio::select! {
+                dialed = dial => dialed?,
+                _ = remote.ended.cancelled() => return Ok(()),
+            };
+            let stream = ws::into_stream(reader, writer);
+            match kind {
+                "link" => remote.take(stream, from, remote::Via::Relayed).await,
+                "board" => match &remote.board {
+                    Some(board) => board.serve_public(Box::new(stream)),
+                    None => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "this hub runs no board"));
+                    }
+                },
+                _ => {}
+            }
+        }
     }
     Ok(())
 }

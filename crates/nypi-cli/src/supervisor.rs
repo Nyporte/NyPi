@@ -840,7 +840,14 @@ pub async fn round(
         // by this supervisor; the next one, on the new binary, takes over.
         return post(paths, notifier, raised).await;
     }
-    let wanted = services(nypi_mesh::instance::Instance::load(paths).as_ref(), settings.relay.enabled);
+    let instance = match nypi_mesh::instance::Instance::load_checked(paths) {
+        Ok(instance) => instance,
+        Err(error) => {
+            raised.push(("supervisor", AlertLevel::Error, format!("cannot read the machine role: {error}")));
+            return post(paths, notifier, raised).await;
+        }
+    };
+    let wanted = services(instance.as_ref(), settings.relay.enabled);
     stop_others(paths, wanted, state).await;
     // A check under way may have just put a binary in place: what comes next is for the round
     // that picks up its result, not for the pending note it left.

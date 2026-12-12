@@ -16,8 +16,10 @@
 //! index (`vault/.index.jsonl`) is rewritten whole, so it always goes whole. The copy applies a
 //! batch only when every file checks out.
 
-use std::collections::BTreeMap;
-use std::io::Write;
+use anyhow::Context as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use nypi_vault::home::{Paths, expand_home, real_path};
@@ -61,6 +63,8 @@ pub struct Manifest {
     pub epoch: u64,
     /// When the last batch was applied.
     pub at: String,
+    /// Source's digest of the sorted file inventory. Older manifests acquire it on sync.
+    pub digest: String,
     pub files: BTreeMap<String, FileState>,
 }
 
@@ -75,38 +79,60 @@ pub fn sha(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn walk(root: &Path, at: &Path, out: &mut Vec<Carried>) {
-    let Ok(entries) = std::fs::read_dir(at) else { return };
-    for entry in entries.flatten() {
+/// Length-prefixing names and hashes makes the digest independent of JSON formatting.
+fn manifest_digest(files: &BTreeMap<String, FileState>) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for (name, state) in files {
+        digest.update(&(name.len() as u64).to_be_bytes());
+        digest.update(name.as_bytes());
+        digest.update(&state.size.to_be_bytes());
+        digest.update(&(state.sha.len() as u64).to_be_bytes());
+        digest.update(state.sha.as_bytes());
+    }
+    hex(digest.finish().as_ref())
+}
+
+/// Source enumeration skips machine-local files. Verification enumerates the entire copy,
+/// including unexpected entries, so a manifest cannot conceal extra files or symbolic links.
+fn walk(root: &Path, at: &Path, source: bool, out: &mut Vec<Carried>) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(at).with_context(|| format!("cannot enumerate {}", at.display()))? {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        if at == root && NOT_CARRIED.contains(&name.as_str()) {
+        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF-8 state filename"))?;
+        if source
+            && ((at == root && NOT_CARRIED.contains(&name.as_str()))
+                || name.ends_with(".lock")
+                || name.ends_with(".tmp")
+                || name.ends_with(".sock"))
+        {
             continue;
         }
-        // Locks and half-written files are the moment's, not the state's.
-        if name.ends_with(".lock") || name.ends_with(".tmp") || name.ends_with(".sock") {
-            continue;
-        }
+        let kind = entry.file_type()?;
         if kind.is_dir() {
-            walk(root, &path, out);
+            walk(root, &path, source, out)?;
         } else if kind.is_file() {
+            let relative = path.strip_prefix(root)?.to_str().context("non-UTF-8 state path")?.to_owned();
+            anyhow::ensure!(relative != MASTER_KEY && relative != ENV_MAP, "reserved state path {relative}");
             out.push(Carried { path: relative, source: path });
+        } else if !source {
+            anyhow::bail!("unexpected non-file in the standby copy: {}", path.display());
         }
     }
+    Ok(())
 }
 
 /// Env files the settings name outside the NyPi home, and the name each is carried under.
-pub fn outside_env_files(paths: &Paths, settings: &MeshSettings) -> Vec<(String, String)> {
+fn outside_env_files(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<Vec<(String, String)>> {
     let home = real_path(&paths.home);
     let mut taken: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for named in &settings.env_files {
         let file = expand_home(named);
-        if real_path(&file).starts_with(&home) || !file.is_file() {
+        // A missing optional env file is normal. Any other metadata error aborts the batch.
+        if real_path(&file).starts_with(&home) || !file.try_exists()? {
             continue;
         }
+        anyhow::ensure!(std::fs::metadata(&file)?.is_file(), "configured env file is not a file");
         let base = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "env".into());
         let mut name = base.clone();
         let mut n = 2;
@@ -117,19 +143,24 @@ pub fn outside_env_files(paths: &Paths, settings: &MeshSettings) -> Vec<(String,
         taken.push(name.clone());
         out.push((named.clone(), format!("env/{name}")));
     }
-    out
+    Ok(out)
 }
 
 /// Every file of the hub's state now.
-pub fn carried(paths: &Paths, settings: &MeshSettings) -> Vec<Carried> {
+pub fn carried(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<Vec<Carried>> {
+    carried_with_env(paths, &outside_env_files(paths, settings)?)
+}
+
+/// Use the same mapping for file contents and the settings the receiver will rewrite.
+fn carried_with_env(paths: &Paths, env: &[(String, String)]) -> anyhow::Result<Vec<Carried>> {
     let mut out = Vec::new();
-    walk(&paths.home, &paths.home, &mut out);
-    for (named, path) in outside_env_files(paths, settings) {
-        out.retain(|carried| carried.path != path);
-        out.push(Carried { path, source: expand_home(&named) });
+    walk(&paths.home, &paths.home, true, &mut out)?;
+    for (named, path) in env {
+        out.retain(|carried| &carried.path != path);
+        out.push(Carried { path: path.clone(), source: expand_home(named) });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
+    Ok(out)
 }
 
 /// What to send to bring a copy that has `have` up to the hub's state now.
@@ -165,9 +196,15 @@ pub struct Piece {
     pub bytes: Vec<u8>,
 }
 
+/// A complete source inventory and all changes to reach it, constructed before sending a header.
+pub struct Batch {
+    pub digest: String,
+    pub pieces: Vec<Piece>,
+}
+
 /// The differences between the hub's state now and a copy that has `have`. The master key and
 /// the map of env files come as entries of their own, only when they changed too.
-pub fn difference(paths: &Paths, settings: &MeshSettings, have: &Manifest) -> Vec<Piece> {
+pub fn difference(paths: &Paths, settings: &MeshSettings, have: &Manifest) -> anyhow::Result<Batch> {
     difference_cached(paths, settings, have, &mut StateCache::default())
 }
 
@@ -226,21 +263,16 @@ fn hex(bytes: &[u8]) -> String {
 /// The bytes of `file` after `known.len`, when it is still the file `known` describes: the same
 /// inode, and the bytes just before `known.len` still the ones it ended in. None when it was
 /// replaced or written anew (then it is read whole).
-fn tail_of(file: &Path, known: &CachedFile) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut handle = std::fs::File::open(file).ok()?;
-    let meta = handle.metadata().ok()?;
-    if inode_of(&meta) != known.inode || meta.len() < known.len {
-        return None;
-    }
+fn tail_of(handle: &mut std::fs::File, known: &CachedFile) -> io::Result<Option<Vec<u8>>> {
+    use std::io::SeekFrom;
     let from = known.len - known.tail.len() as u64;
-    handle.seek(SeekFrom::Start(from)).ok()?;
+    handle.seek(SeekFrom::Start(from))?;
     let mut read = Vec::new();
-    handle.read_to_end(&mut read).ok()?;
+    handle.read_to_end(&mut read)?;
     if read.len() < known.tail.len() || read[..known.tail.len()] != known.tail[..] {
-        return None;
+        return Ok(None);
     }
-    Some(read.split_off(known.tail.len()))
+    Ok(Some(read.split_off(known.tail.len())))
 }
 
 /// `difference`, with what the hub knew of each file from its last batch (decision D99): a file
@@ -252,17 +284,25 @@ pub fn difference_cached(
     settings: &MeshSettings,
     have: &Manifest,
     cache: &mut StateCache,
-) -> Vec<Piece> {
+) -> anyhow::Result<Batch> {
     let mut pieces = Vec::new();
-    let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut present = BTreeMap::new();
     let put = |pieces: &mut Vec<Piece>, path: &str, change: Change, size: u64, sha: String, bytes: Vec<u8>| {
         let entry = Entry { path: path.to_string(), change, size, sha, bytes: bytes.len() as u64 };
         pieces.push(Piece { entry, bytes });
     };
-    for file in carried(paths, settings) {
-        let Ok(meta) = std::fs::metadata(&file.source) else { continue };
-        present.insert(file.path.clone());
-        let (len, modified, inode) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), inode_of(&meta));
+    let env = outside_env_files(paths, settings)?;
+    for file in carried_with_env(paths, &env)? {
+        // Even a cache hit requires a readable regular file. Opening once ties the metadata
+        // and both digest paths to the same inode across a concurrent replacement.
+        let mut handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&file.source)
+            .with_context(|| format!("cannot open {}", file.source.display()))?;
+        let meta = handle.metadata()?;
+        anyhow::ensure!(meta.is_file(), "state entry is no longer a regular file: {}", file.path);
+        let (len, modified, inode) = (meta.len(), meta.modified()?, inode_of(&meta));
         let held = have.files.get(&file.path);
         let known = cache.files.get(&file.source).cloned();
         let copy_has_known =
@@ -273,13 +313,15 @@ pub fn difference_cached(
             && known.inode == inode
             && copy_has_known(known)
         {
+            present.insert(file.path.clone(), FileState { size: len, sha: known.sha.clone() });
             continue;
         }
         let log = append_only(&file.path);
         if log
-            && let Some(known) = known.as_ref().filter(|known| copy_has_known(known) && len > known.len)
+            && let Some(known) =
+                known.as_ref().filter(|known| copy_has_known(known) && inode == known.inode && len > known.len)
             && let Some(mut digest) = known.digest.clone()
-            && let Some(tail) = tail_of(&file.source, known)
+            && let Some(tail) = tail_of(&mut handle, known)?
         {
             cache.tail_reads += 1;
             digest.update(&tail);
@@ -298,10 +340,13 @@ pub fn difference_cached(
                     tail: fingerprint(&last),
                 },
             );
+            present.insert(file.path.clone(), FileState { size, sha: sha.clone() });
             put(&mut pieces, &file.path, Change::Append { offset: known.len }, size, sha, tail);
             continue;
         }
-        let Ok(bytes) = std::fs::read(&file.source) else { continue };
+        handle.rewind()?;
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).with_context(|| format!("cannot read {}", file.source.display()))?;
         cache.whole_reads += 1;
         let (sha, digest) = hash(&bytes);
         let size = bytes.len() as u64;
@@ -316,6 +361,7 @@ pub fn difference_cached(
                 tail: if log { fingerprint(&bytes) } else { Vec::new() },
             },
         );
+        present.insert(file.path.clone(), FileState { size, sha: sha.clone() });
         if held.is_some_and(|held| held.size == size && held.sha == sha) {
             continue;
         }
@@ -329,29 +375,24 @@ pub fn difference_cached(
         }
     }
     let mut small: Vec<(String, Vec<u8>)> = Vec::new();
-    if paths.secrets().exists() {
-        match nypi_vault::secrets::master_key(&paths.home) {
-            Ok(key) => small.push((MASTER_KEY.into(), nypi_vault::secrets::key_to_hex(&key).into_bytes())),
-            // It cannot be read now (a locked keychain): the copy keeps the one it has.
-            Err(_) => drop(present.insert(MASTER_KEY.into())),
-        }
+    if present.contains_key("secrets.enc") {
+        let key = nypi_vault::secrets::master_key(&paths.home)?;
+        small.push((MASTER_KEY.into(), nypi_vault::secrets::key_to_hex(&key).into_bytes()));
     }
-    let env_map: Vec<serde_json::Value> = outside_env_files(paths, settings)
-        .into_iter()
-        .map(|(named, path)| serde_json::json!({ "original": named, "copy": path }))
-        .collect();
-    small.push((ENV_MAP.into(), serde_json::to_vec(&env_map).unwrap_or_default()));
+    let env_map: Vec<serde_json::Value> =
+        env.into_iter().map(|(named, path)| serde_json::json!({ "original": named, "copy": path })).collect();
+    small.push((ENV_MAP.into(), serde_json::to_vec(&env_map)?));
     for (path, bytes) in small {
-        present.insert(path.clone());
         let state = FileState { size: bytes.len() as u64, sha: sha(&bytes) };
+        present.insert(path.clone(), state.clone());
         if have.files.get(&path) != Some(&state) {
             put(&mut pieces, &path, Change::Whole, state.size, state.sha, bytes);
         }
     }
-    for path in have.files.keys().filter(|path| !present.contains(*path)) {
+    for path in have.files.keys().filter(|path| !present.contains_key(*path)) {
         put(&mut pieces, path, Change::Delete, 0, String::new(), Vec::new());
     }
-    pieces
+    Ok(Batch { digest: manifest_digest(&present), pieces })
 }
 
 /// A file's new bytes, and whether they go after what it has.
@@ -370,6 +411,37 @@ fn plain(path: &str) -> Option<&str> {
     ok.then_some(path)
 }
 
+/// An atomic file write syncs the bytes. A prepared copy or installed home must also keep
+/// every directory entry through a restart, including newly created ancestors.
+#[derive(Default)]
+struct ChangedDirs(BTreeSet<PathBuf>);
+
+impl ChangedDirs {
+    fn record(&mut self, root: &Path, file: &Path) {
+        self.0.extend(file.ancestors().skip(1).take_while(|dir| dir.starts_with(root)).map(Path::to_owned));
+    }
+
+    fn sync(self) -> io::Result<()> {
+        for dir in self.0.into_iter().rev() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// Local remnants, including links in an old node home, cannot redirect an install or append.
+fn check_destination(root: &Path, file: &Path) -> io::Result<()> {
+    for path in file.ancestors().take_while(|at| at.starts_with(root) && *at != root) {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return Err(io::Error::other("state destination contains a symlink")),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 impl Standby {
     pub fn at(paths: &Paths) -> Standby {
         Standby { root: paths.standby() }
@@ -383,20 +455,70 @@ impl Standby {
         match path {
             MASTER_KEY => Some(self.root.join("master.key")),
             ENV_MAP => Some(self.root.join("env-map.json")),
-            path => plain(path).map(|path| self.home().join(path)),
+            path => plain(path)
+                .filter(|name| !NOT_CARRIED.contains(&name.split('/').next().unwrap_or("")))
+                .map(|path| self.home().join(path)),
         }
     }
 
-    pub fn manifest(&self) -> Manifest {
-        std::fs::read_to_string(self.root.join("manifest.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    pub fn manifest(&self) -> io::Result<Manifest> {
+        match std::fs::read(self.root.join("manifest.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Manifest::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Rebuild the inventory from disk, including the key and the env mapping. A stored
+    /// manifest by itself says nothing about a file lost or modified since the last batch.
+    pub fn verify(&self, expected: &str) -> anyhow::Result<Manifest> {
+        let manifest = self.manifest()?;
+        anyhow::ensure!(
+            expected == manifest.digest && expected == manifest_digest(&manifest.files),
+            "standby manifest digest mismatch"
+        );
+        anyhow::ensure!(self.disk_files()? == manifest.files, "standby files differ from the source manifest");
+        Ok(manifest)
+    }
+
+    /// A failed receive may have left some valid bytes on disk. Advertise those as the next
+    /// incremental base. Only a batch from the hub can restore their qualification for promotion.
+    pub(crate) fn reconcile(&self) -> anyhow::Result<()> {
+        let mut manifest = self.manifest()?;
+        let files = self.disk_files()?;
+        if files != manifest.files {
+            manifest.files = files;
+            manifest.digest.clear();
+            self.save(&manifest)?;
+        }
+        Ok(())
+    }
+
+    fn disk_files(&self) -> anyhow::Result<BTreeMap<String, FileState>> {
+        anyhow::ensure!(self.home().symlink_metadata()?.is_dir(), "invalid standby home");
+        let mut list = Vec::new();
+        walk(&self.home(), &self.home(), false, &mut list)?;
+        for path in [MASTER_KEY, ENV_MAP] {
+            let source = self.file(path).unwrap();
+            match source.symlink_metadata() {
+                Ok(meta) if meta.is_file() => list.push(Carried { path: path.into(), source }),
+                Ok(_) => anyhow::bail!("invalid standby entry {path}"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut files = BTreeMap::new();
+        for file in list {
+            anyhow::ensure!(self.file(&file.path).is_some(), "machine-local path in standby");
+            let bytes = std::fs::read(file.source)?;
+            files.insert(file.path, FileState { size: bytes.len() as u64, sha: sha(&bytes) });
+        }
+        Ok(files)
     }
 
     /// Written whole and renamed, so the copy always has a manifest to read.
     fn save(&self, manifest: &Manifest) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.root)?;
+        nypi_vault::home::create_private_dir_all(&self.root)?;
         nypi_vault::atomic::write_private(&self.root.join("manifest.json"), &serde_json::to_vec_pretty(manifest)?)
     }
 
@@ -406,12 +528,13 @@ impl Standby {
 
     /// Apply a batch made against this copy's manifest, at the hub's `epoch`: all of it when
     /// every file checks out, none of it otherwise. The manifest after, or why it was refused.
-    pub fn apply(&self, epoch: u64, pieces: Vec<Piece>) -> Result<Manifest, String> {
-        let mut manifest = self.manifest();
+    pub fn apply(&self, epoch: u64, batch: Batch) -> Result<Manifest, String> {
+        let mut manifest = self.manifest().map_err(|e| e.to_string())?;
         // Each file, and its new bytes with whether they are appended (none: it is deleted).
         let mut ready: Vec<(PathBuf, Option<Ready>)> = Vec::new();
-        for Piece { entry, bytes } in pieces {
+        for Piece { entry, bytes } in batch.pieces {
             let file = self.file(&entry.path).ok_or_else(|| format!("{} is not a path of the copy", entry.path))?;
+            check_destination(self.root.parent().unwrap_or(&self.root), &file).map_err(|e| e.to_string())?;
             match entry.change {
                 Change::Delete => {
                     manifest.files.remove(&entry.path);
@@ -425,7 +548,7 @@ impl Standby {
                     ready.push((file, Some((bytes, false))));
                 }
                 Change::Append { offset } => {
-                    let held = std::fs::read(&file).unwrap_or_default();
+                    let held = std::fs::read(&file).map_err(|e| e.to_string())?;
                     if held.len() as u64 != offset {
                         return Err(format!("{} is not at the length the hub has for it", entry.path));
                     }
@@ -439,14 +562,23 @@ impl Standby {
                 }
             }
         }
+        if manifest_digest(&manifest.files) != batch.digest {
+            return Err("batch does not match the source manifest".into());
+        }
+        manifest.digest = batch.digest;
+        nypi_vault::home::create_private_dir_all(&self.home()).map_err(|e| e.to_string())?;
+        let mut dirs = ChangedDirs::default();
         for (file, change) in ready {
             match change {
-                None => {
-                    let _ = std::fs::remove_file(&file);
-                }
+                None => match std::fs::remove_file(&file) {
+                    Ok(()) => dirs.record(&self.root, &file),
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+                    _ => {}
+                },
                 Some((bytes, append)) => {
+                    dirs.record(&self.root, &file);
                     if let Some(dir) = file.parent() {
-                        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                        nypi_vault::home::create_private_dir_all(dir).map_err(|e| e.to_string())?;
                     }
                     if append {
                         let mut handle =
@@ -461,14 +593,15 @@ impl Standby {
                 }
             }
         }
+        dirs.sync().map_err(|e| e.to_string())?;
         manifest.epoch = epoch;
         manifest.at = chrono::Utc::now().to_rfc3339();
         self.save(&manifest).map_err(|e| e.to_string())?;
         Ok(manifest)
     }
 
-    /// Forget the copy: the hub found it does not check out, and sends it whole next time.
-    pub fn forget(&self) {
+    /// The verified copy has become the live home.
+    pub(crate) fn forget(&self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -518,9 +651,26 @@ fn now_label() -> String {
 
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
+        nypi_vault::home::create_private_dir_all(dir)?;
     }
     std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from)))
+}
+
+/// Remember the original machine settings and backup directory before the first rename.
+#[derive(Serialize, Deserialize)]
+struct Installation {
+    backup: String,
+    machine: serde_json::Value,
+    env_files: Vec<String>,
+    moved_aside: bool,
+}
+
+fn read_settings(file: &Path) -> anyhow::Result<serde_json::Value> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Make the standby copy this machine's live NyPi home, at the hub's new `epoch` (decision D95).
@@ -529,32 +679,79 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `env/`, the settings name them there, and this machine's own env files follow them; settings
 /// about the machine rather than the user stay this one's (`keep_own_settings`). Nothing outside
 /// the NyPi home is written. The master key goes where `nypi secrets` keeps one.
-pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow::Result<crate::instance::Instance> {
+pub(crate) fn promote(
+    paths: &Paths,
+    own_settings: &MeshSettings,
+    epoch: u64,
+    digest: &str,
+) -> anyhow::Result<crate::instance::Instance> {
     let standby = Standby::at(paths);
     anyhow::ensure!(standby.exists(), "this machine has no standby copy of the hub's state");
     let own = crate::instance::Instance::load(paths).ok_or_else(|| anyhow::anyhow!("this machine is no node"))?;
-    let read_settings = || -> Option<serde_json::Value> {
-        std::fs::read(paths.settings()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    let manifest = standby.verify(digest)?;
+    anyhow::ensure!(
+        !own.is_hub() && own.trust == crate::pairing::Trust::Personal && own.epoch <= epoch,
+        "this node cannot promote at the requested epoch"
+    );
+    let journal = standby.root.join("install.json");
+    let save = |plan: &Installation| -> anyhow::Result<()> {
+        nypi_vault::atomic::write_private(&journal, &serde_json::to_vec(plan)?)?;
+        std::fs::File::open(&standby.root)?.sync_all()?;
+        Ok(())
     };
-    // Read before the home's files are moved aside.
-    let machine = read_settings().unwrap_or_default();
-    let aside = paths.diverged().join(format!("node-{}", now_label()));
-    for file in carried(paths, own_settings).into_iter().filter(|file| file.source.starts_with(&paths.home)) {
-        move_file(&file.source, &aside.join(&file.path))?;
-    }
-    let copied = {
-        let mut list = Vec::new();
-        walk(&standby.home(), &standby.home(), &mut list);
-        list
+    let mut plan: Installation = match std::fs::read(&journal) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let plan = Installation {
+                backup: format!("node-{}", uuid::Uuid::new_v4()),
+                machine: read_settings(&paths.settings())?,
+                env_files: own_settings.env_files.clone(),
+                moved_aside: false,
+            };
+            save(&plan)?;
+            plan
+        }
+        Err(error) => return Err(error.into()),
     };
-    for file in copied {
-        move_file(&file.source, &paths.home.join(&file.path))?;
+    if !plan.moved_aside {
+        // Nothing is installed until this phase finishes. After a crash only the originals
+        // still in the home need moving, to the same backup directory.
+        anyhow::ensure!(
+            plan.backup.strip_prefix("node-").and_then(|id| uuid::Uuid::parse_str(id).ok()).is_some(),
+            "invalid installation backup directory"
+        );
+        let aside = paths.diverged().join(&plan.backup);
+        let mut originals = Vec::new();
+        walk(&paths.home, &paths.home, true, &mut originals)?;
+        let mut dirs = ChangedDirs::default();
+        for file in originals {
+            let backup = aside.join(&file.path);
+            check_destination(&paths.home, &backup)?;
+            move_file(&file.source, &backup)?;
+            dirs.record(&paths.home, &file.source);
+            dirs.record(&paths.home, &backup);
+        }
+        dirs.sync()?;
+        plan.moved_aside = true;
+        save(&plan)?;
     }
-    let map: Vec<serde_json::Value> = std::fs::read_to_string(standby.root.join("env-map.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let mut settings = read_settings().unwrap_or_else(|| serde_json::json!({}));
+    // Keep the verified source intact until node mode is durably replaced. A failed install
+    // can be retried from the same bytes after a restart.
+    let mut dirs = ChangedDirs::default();
+    for name in manifest.files.keys().filter(|name| ![MASTER_KEY, ENV_MAP].contains(&name.as_str())) {
+        let bytes = std::fs::read(standby.home().join(name))?;
+        let destination = paths.home.join(name);
+        check_destination(&paths.home, &destination)?;
+        let held = &manifest.files[name];
+        anyhow::ensure!(
+            held.size == bytes.len() as u64 && held.sha == sha(&bytes),
+            "standby file changed during installation"
+        );
+        nypi_vault::atomic::write_private(&destination, &bytes)?;
+        dirs.record(&paths.home, &destination);
+    }
+    let map: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(standby.root.join("env-map.json"))?)?;
+    let mut settings = read_settings(&standby.home().join("settings.json"))?;
     if settings.is_object() {
         let mut env_files: Vec<String> = settings["envFiles"]
             .as_array()
@@ -569,19 +766,18 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
                 *named = paths.home.join(copy).display().to_string();
             }
         }
-        for mine in &own_settings.env_files {
+        for mine in &plan.env_files {
             if !env_files.contains(mine) {
                 env_files.push(mine.clone());
             }
         }
         settings["envFiles"] = serde_json::json!(env_files);
-        keep_own_settings(&mut settings, &machine, own_settings);
+        keep_own_settings(&mut settings, &plan.machine, own_settings);
         nypi_vault::atomic::write_private(&paths.settings(), &serde_json::to_vec_pretty(&settings)?)?;
     }
-    if let Some(key) = std::fs::read_to_string(standby.root.join("master.key"))
-        .ok()
-        .and_then(|text| nypi_vault::secrets::key_from_text(&text))
-    {
+    if manifest.files.contains_key(MASTER_KEY) {
+        let text = std::fs::read_to_string(standby.root.join("master.key"))?;
+        let key = nypi_vault::secrets::key_from_text(&text).context("invalid standby master key")?;
         nypi_vault::secrets::install_master_key(&paths.home, &key)?;
     }
     let instance = crate::instance::Instance {
@@ -591,11 +787,20 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
         trust: crate::pairing::Trust::Personal,
         direct: Vec::new(),
         down: false,
+        release: None,
         ..own
     };
     // The machine says it is the hub before the copy it became one from is gone: a crash between
     // the two leaves a hub with a stale standby folder, never a node whose copy was spent.
+    dirs.sync()?;
+    let _role = crate::instance::role_lock(paths).context("node role is being updated")?;
+    anyhow::ensure!(
+        crate::instance::Instance::load(paths)
+            .is_some_and(|i| !i.is_hub() && i.instance_id == instance.instance_id && i.epoch <= epoch),
+        "node role changed during promotion"
+    );
     instance.save(paths)?;
+    std::fs::File::open(&paths.home)?.sync_all()?;
     standby.forget();
     Ok(instance)
 }
@@ -606,20 +811,19 @@ pub fn promote(paths: &Paths, own_settings: &MeshSettings, epoch: u64) -> anyhow
 /// master key is copied beside the store it opens. Where it went.
 pub fn set_aside(paths: &Paths, settings: &MeshSettings, old_epoch: u64) -> anyhow::Result<PathBuf> {
     let aside = paths.diverged().join(format!("{old_epoch}-{}", now_label()));
-    std::fs::create_dir_all(&aside)?;
-    if paths.secrets().exists()
-        && let Ok(key) = nypi_vault::secrets::master_key(&paths.home)
-    {
+    nypi_vault::home::create_private_dir_all(&aside)?;
+    if paths.secrets().try_exists()? {
+        let key = nypi_vault::secrets::master_key(&paths.home)?;
         nypi_node::identity::write_private(
             &aside.join("master.key"),
             nypi_vault::secrets::key_to_hex(&key).as_bytes(),
         )?;
     }
-    for file in carried(paths, settings).into_iter().filter(|file| file.source.starts_with(&paths.home)) {
+    for file in carried(paths, settings)?.into_iter().filter(|file| file.source.starts_with(&paths.home)) {
         let target = aside.join(&file.path);
         if KEPT_ON_STEP_DOWN.contains(&file.path.as_str()) {
             if let Some(dir) = target.parent() {
-                std::fs::create_dir_all(dir)?;
+                nypi_vault::home::create_private_dir_all(dir)?;
             }
             std::fs::copy(&file.source, &target)?;
         } else {
@@ -651,7 +855,9 @@ mod tests {
     }
 
     fn send(paths: &Paths, standby: &Standby, epoch: u64) -> Result<Manifest, String> {
-        standby.apply(epoch, difference(paths, &no_env(), &standby.manifest()))
+        let have = standby.manifest().map_err(|e| e.to_string())?;
+        let batch = difference(paths, &no_env(), &have).map_err(|e| format!("{e:#}"))?;
+        standby.apply(epoch, batch)
     }
 
     /// What is carried and what is not (decision D95).
@@ -674,7 +880,7 @@ mod tests {
         ] {
             write(&paths, path, "x");
         }
-        let carried: Vec<String> = carried(&paths, &no_env()).into_iter().map(|c| c.path).collect();
+        let carried: Vec<String> = carried(&paths, &no_env()).unwrap().into_iter().map(|c| c.path).collect();
         assert_eq!(
             carried,
             [
@@ -685,6 +891,67 @@ mod tests {
                 "vault/10-projects/x/plan.md"
             ]
         );
+    }
+
+    /// A source failure produces no batch even when a different file is genuinely absent.
+    /// Exercise both traversal and file reads as an ordinary user, and a missing mount as root.
+    #[test]
+    fn an_unreadable_source_cannot_delete_from_a_standby() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_source, paths) = hub_home();
+        let (_copy, node) = hub_home();
+        let standby = Standby::at(&node);
+        write(&paths, "vault/keep.md", "keep");
+        write(&paths, "gone.md", "old");
+        let mut cache = StateCache::default();
+        let batch = difference_cached(&paths, &no_env(), &Manifest::default(), &mut cache).unwrap();
+        let before = standby.apply(1, batch).unwrap();
+        std::fs::remove_file(paths.home.join("gone.md")).unwrap();
+        let intact = || {
+            assert_eq!(before, standby.manifest().unwrap());
+            assert_eq!(std::fs::read(standby.home().join("vault/keep.md")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(standby.home().join("gone.md")).unwrap(), b"old");
+        };
+        for name in ["vault", "vault/keep.md"] {
+            let path = paths.home.join(name);
+            let mode = path.metadata().unwrap().permissions();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root may bypass permissions; the missing source below fails for every uid.
+            if std::fs::File::open(&path).is_err() {
+                assert!(difference_cached(&paths, &no_env(), &before, &mut cache).is_err());
+                assert!(send(&paths, &standby, 2).is_err());
+                intact();
+            }
+            std::fs::set_permissions(path, mode).unwrap();
+        }
+        let unavailable = Paths { home: paths.home.join("unmounted") };
+        assert!(send(&unavailable, &standby, 2).unwrap_err().contains("cannot enumerate"));
+        intact();
+    }
+
+    /// Untouched files are part of the final digest. Fail before moving any of the node's files.
+    #[test]
+    fn promotion_verifies_the_actual_complete_copy() {
+        let (_source, source) = hub_home();
+        let (_copy, paths) = hub_home();
+        let standby = Standby::at(&paths);
+        write(&source, "goals.md", "good");
+        write(&paths, "goals.md", "local");
+        crate::instance::Instance::default().save(&paths).unwrap();
+        let manifest = send(&source, &standby, 1).unwrap();
+        let refused = || {
+            assert!(promote(&paths, &no_env(), 2, &manifest.digest).is_err());
+            assert!(!crate::instance::Instance::load(&paths).unwrap().is_hub());
+            assert_eq!(std::fs::read(paths.home.join("goals.md")).unwrap(), b"local");
+        };
+        let file = standby.home().join("goals.md");
+        std::fs::write(&file, b"evil").unwrap();
+        refused();
+        std::fs::remove_file(&file).unwrap();
+        refused();
+        std::fs::write(&file, b"good").unwrap();
+        std::fs::write(standby.home().join("extra"), b"extra").unwrap();
+        refused();
     }
 
     /// Differences: a log's tail is appended, a changed file is replaced, a file gone is deleted,
@@ -703,9 +970,9 @@ mod tests {
         write(&paths, "sessions/s.jsonl", "{\"a\":1}\n{\"b\":2}\n");
         write(&paths, "goals.md", "second");
         std::fs::remove_file(paths.home.join("vault/old.md")).unwrap();
-        let pieces = difference(&paths, &no_env(), &standby.manifest());
+        let pieces = difference(&paths, &no_env(), &standby.manifest().unwrap()).unwrap();
         let changes: Vec<(&str, &Change, u64)> =
-            pieces.iter().map(|p| (p.entry.path.as_str(), &p.entry.change, p.entry.bytes)).collect();
+            pieces.pieces.iter().map(|p| (p.entry.path.as_str(), &p.entry.change, p.entry.bytes)).collect();
         assert!(changes.contains(&("sessions/s.jsonl", &Change::Append { offset: 8 }, 8)), "{changes:?}");
         assert!(changes.contains(&("goals.md", &Change::Whole, 6)));
         assert!(changes.contains(&("vault/old.md", &Change::Delete, 0)));
@@ -717,17 +984,20 @@ mod tests {
         assert!(!node.standby().join("home/vault/old.md").exists());
 
         write(&paths, "goals.md", "third");
-        let mut pieces = difference(&paths, &no_env(), &standby.manifest());
-        pieces.iter_mut().for_each(|piece| piece.bytes = b"tampered".to_vec());
+        let mut pieces = difference(&paths, &no_env(), &standby.manifest().unwrap()).unwrap();
+        pieces.pieces.iter_mut().for_each(|piece| piece.bytes = b"tampered".to_vec());
         let refused = standby.apply(2, pieces).unwrap_err();
         assert!(refused.contains("does not check out"), "{refused}");
         assert_eq!(std::fs::read_to_string(node.standby().join("home/goals.md")).unwrap(), "second", "nothing applied");
-        assert_eq!(standby.manifest().epoch, 1);
+        assert_eq!(standby.manifest().unwrap().epoch, 1);
         let escape = Piece {
             entry: Entry { path: "../escape".into(), change: Change::Whole, size: 1, sha: sha(b"x"), bytes: 1 },
             bytes: b"x".to_vec(),
         };
-        assert!(standby.apply(2, vec![escape]).is_err(), "a path outside the copy");
+        assert!(
+            standby.apply(2, Batch { digest: String::new(), pieces: vec![escape] }).is_err(),
+            "a path outside the copy"
+        );
     }
 
     /// The cache of decision D99: a file unchanged on disk and in the copy is not read again; a
@@ -741,30 +1011,34 @@ mod tests {
         write(&paths, "sessions/s.jsonl", "{\"a\":1}\n");
         write(&paths, "goals.md", "first");
         let mut cache = StateCache::default();
-        standby.apply(1, difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache)).unwrap();
+        standby
+            .apply(1, difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap())
+            .unwrap();
         assert_eq!((cache.whole_reads, cache.tail_reads), (2, 0));
-        let again = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
-        assert!(again.is_empty(), "nothing changed");
+        let again = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
+        assert!(again.pieces.is_empty(), "nothing changed");
         assert_eq!((cache.whole_reads, cache.tail_reads), (2, 0), "and nothing was read");
 
         let mut log = std::fs::OpenOptions::new().append(true).open(paths.home.join("sessions/s.jsonl")).unwrap();
         log.write_all(b"{\"b\":2}\n").unwrap();
         drop(log);
-        let fresh = difference(&paths, &no_env(), &standby.manifest());
-        let cached = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
+        let fresh = difference(&paths, &no_env(), &standby.manifest().unwrap()).unwrap();
+        let cached = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
         assert_eq!((cache.whole_reads, cache.tail_reads), (2, 1), "only the tail was read");
         let view = |pieces: &[Piece]| -> Vec<(Entry, Vec<u8>)> {
             pieces.iter().map(|piece| (piece.entry.clone(), piece.bytes.clone())).collect()
         };
-        assert_eq!(view(&cached), view(&fresh), "the same pieces as from nothing");
-        assert_eq!(cached[0].entry.change, Change::Append { offset: 8 });
-        assert_eq!(cached[0].entry.sha, sha(b"{\"a\":1}\n{\"b\":2}\n"));
+        assert_eq!(view(&cached.pieces), view(&fresh.pieces), "the same pieces as from nothing");
+        assert_eq!(cached.pieces[0].entry.change, Change::Append { offset: 8 });
+        assert_eq!(cached.pieces[0].entry.sha, sha(b"{\"a\":1}\n{\"b\":2}\n"));
         standby.apply(1, cached).unwrap();
         assert_eq!(
             std::fs::read_to_string(node.standby().join("home/sessions/s.jsonl")).unwrap(),
             "{\"a\":1}\n{\"b\":2}\n"
         );
-        assert!(difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache).is_empty());
+        assert!(
+            difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap().pieces.is_empty()
+        );
     }
 
     /// A log written anew in place, longer than before (decision D131): its first bytes are not
@@ -777,13 +1051,15 @@ mod tests {
         let standby = Standby::at(&node);
         write(&paths, "stores/x.jsonl", "{\"b\":2}\n");
         let mut cache = StateCache::default();
-        standby.apply(1, difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache)).unwrap();
+        standby
+            .apply(1, difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap())
+            .unwrap();
 
         // The same inode (truncated and written), sorted anew and longer.
         let rewritten = "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n";
         write(&paths, "stores/x.jsonl", rewritten);
-        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
-        let entry = &pieces.iter().find(|piece| piece.entry.path == "stores/x.jsonl").unwrap().entry;
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
+        let entry = &pieces.pieces.iter().find(|piece| piece.entry.path == "stores/x.jsonl").unwrap().entry;
         assert_eq!(entry.change, Change::Whole, "not a tail of the old file");
         assert_eq!(entry.sha, sha(rewritten.as_bytes()));
         assert_eq!(cache.tail_reads, 0);
@@ -794,8 +1070,8 @@ mod tests {
         let mut log = std::fs::OpenOptions::new().append(true).open(paths.home.join("stores/x.jsonl")).unwrap();
         log.write_all(b"{\"d\":4}\n").unwrap();
         drop(log);
-        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
-        assert_eq!(pieces[0].entry.change, Change::Append { offset: rewritten.len() as u64 });
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
+        assert_eq!(pieces.pieces[0].entry.change, Change::Append { offset: rewritten.len() as u64 });
         standby.apply(1, pieces).unwrap();
         assert_eq!(
             std::fs::read(node.standby().join("home/stores/x.jsonl")).unwrap(),
@@ -816,7 +1092,9 @@ mod tests {
         write(&paths, "stores/y.jsonl", &old);
         write(&paths, "vault/.index.jsonl", "{\"path\":\"a.md\"}\n");
         let mut cache = StateCache::default();
-        standby.apply(1, difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache)).unwrap();
+        standby
+            .apply(1, difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap())
+            .unwrap();
 
         // A different file renamed into place: a different start, the same bytes at the old end.
         let replaced = format!("{{\"b\":\"{}\"}}\n{{\"more\":1}}\n", "z".repeat(80));
@@ -824,8 +1102,9 @@ mod tests {
         nypi_vault::atomic::write(&paths.home.join("stores/y.jsonl"), replaced.as_bytes()).unwrap();
         let index = "{\"path\":\"a.md\"}\n{\"path\":\"b.md\"}\n";
         nypi_vault::atomic::write(&paths.home.join("vault/.index.jsonl"), index.as_bytes()).unwrap();
-        let pieces = difference_cached(&paths, &no_env(), &standby.manifest(), &mut cache);
-        let change = |path: &str| pieces.iter().find(|piece| piece.entry.path == path).unwrap().entry.change.clone();
+        let pieces = difference_cached(&paths, &no_env(), &standby.manifest().unwrap(), &mut cache).unwrap();
+        let change =
+            |path: &str| pieces.pieces.iter().find(|piece| piece.entry.path == path).unwrap().entry.change.clone();
         assert_eq!(change("stores/y.jsonl"), Change::Whole);
         assert_eq!(change("vault/.index.jsonl"), Change::Whole, "the index is never appended to");
         assert_eq!(cache.tail_reads, 0);
@@ -862,10 +1141,10 @@ mod tests {
         .save(&node)
         .unwrap();
         let standby = Standby::at(&node);
-        standby.apply(1, difference(&paths, &settings, &standby.manifest())).unwrap();
+        standby.apply(1, difference(&paths, &settings, &standby.manifest().unwrap()).unwrap()).unwrap();
         let before_outside = std::fs::read_to_string(&my_env).unwrap();
         let own = MeshSettings { env_files: vec![my_env.display().to_string()], ..Default::default() };
-        let promoted = promote(&node, &own, 2).unwrap();
+        let promoted = promote(&node, &own, 2, &standby.manifest().unwrap().digest).unwrap();
         assert_eq!((promoted.mode, promoted.epoch, promoted.name.as_str()), (crate::instance::Mode::Hub, 2, "macbook"));
         assert_eq!(std::fs::read_to_string(node.home.join("env/.env")).unwrap(), "TOKEN=abc\n");
         let now: serde_json::Value = serde_json::from_slice(&std::fs::read(node.settings()).unwrap()).unwrap();
@@ -887,11 +1166,23 @@ mod tests {
             .save(node)
             .unwrap();
         let standby = Standby::at(node);
-        send(hub, &standby, 1).unwrap();
+        let mut batch = difference(hub, &no_env(), &Manifest::default()).unwrap();
         if let Some(map) = map {
-            std::fs::write(node.standby().join("env-map.json"), map.to_string()).unwrap();
+            // This fixture describes a source-supplied env map, so it must also authenticate it.
+            let piece = batch.pieces.iter_mut().find(|p| p.entry.path == ENV_MAP).unwrap();
+            piece.bytes = serde_json::to_vec(&map).unwrap();
+            piece.entry.size = piece.bytes.len() as u64;
+            piece.entry.bytes = piece.entry.size;
+            piece.entry.sha = sha(&piece.bytes);
+            let files = batch
+                .pieces
+                .iter()
+                .map(|p| (p.entry.path.clone(), FileState { size: p.entry.size, sha: p.entry.sha.clone() }))
+                .collect();
+            batch.digest = manifest_digest(&files);
         }
-        promote(node, own, 2).unwrap();
+        standby.apply(1, batch).unwrap();
+        promote(node, own, 2, &standby.manifest().unwrap().digest).unwrap();
         serde_json::from_slice(&std::fs::read(node.settings()).unwrap()).unwrap()
     }
 

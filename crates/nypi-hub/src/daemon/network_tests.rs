@@ -136,6 +136,7 @@ async fn gate() -> Gate {
 pub(super) fn node_instance(paths: &Paths, joined: &pairing::Joined) {
     Instance {
         mode: Mode::Node,
+        release: None,
         name: joined.name.clone(),
         instance_id: nypi_mesh::instance::new_id(),
         epoch: joined.epoch,
@@ -304,6 +305,7 @@ async fn a_key_that_is_not_the_hubs_is_refused_and_the_higher_epoch_wins() {
     let (_node_home, node) = home_with(r#"{ "envFiles": [] }"#);
     let mut instance = Instance {
         mode: Mode::Node,
+        release: None,
         name: "n".into(),
         epoch: 1,
         hub_fingerprint: first.fingerprint.clone(),

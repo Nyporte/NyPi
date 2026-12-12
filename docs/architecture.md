@@ -2156,8 +2156,9 @@ fields of its own, written whole through a draft of its own and renamed, readabl
 its record in memory and writes it, never reading the file back. A pid alone names no process: after a crash or a
 reboot another program may have it. Each record is written with when the system says its process began
 (`processStart`), and a record is of a running process, and is signalled, only while the process with that pid began
-then and is this user's (decision D133, `process_status::Process`); one without it (an older NyPi's, or NyPi.app's)
-only while that pid is a NyPi program's. The hub (`hub.json`, with its `beat`), the supervisor (`supervisor.json`,
+then and is this user's (D133, D164). NyPi.app reads the kernel start time before using the board token or accepting a
+supervisor heartbeat. It writes the same seconds and six microsecond digits in its own record. Legacy records require
+a live NyPi process. The hub (`hub.json`, with its `beat`), the supervisor (`supervisor.json`,
 with its `lastRound`), the board (`board.json`), a node (`node.json`), and the relay (`relay.json`) write theirs;
 NyPi.app writes `app.json`, which the hub and the updater read as `AppStatus`. `nypi send <text>` gives one message;
 `nypi attach` is a conversation (`/approve`, `/deny`, `/abort`); neither holds a runtime.
@@ -2210,6 +2211,9 @@ board, the node, the relay) by the pids their files record. When the running `ny
 `exec`), `~/.nypi/bin/nypi` and `~/.local/bin/nypi` become links to it, and the app is opened in the menu bar. A hub from before decision D100 wrote
 `run/daemon.json` instead; while there is no `run/hub.json`, stopping the services and removing the last one look
 there too, so the first update stops it (`heartbeat::running_pid`).
+The installed service preserves inherited PATH order and appends missing directories from `~/.local/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin` (D164). A bare harness name
+also searches the first three after PATH, including when launched outside the service. A configured path selects that file.
 `NYPI_SERVICE=off` keeps `up` from installing anything. `hub.enabled: false` keeps the supervisor to its rounds;
 `board.enabled: false` to the hub. A terminal says at startup when no supervisor is alive. A hub that beats
 while its run is stuck is not restarted (the stuck-run rule of §3.6 ends such a run instead).
@@ -2560,8 +2564,10 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   its length or SHA-256 differs, files gone deleted. Between batches the hub keeps each file's length, time, SHA-256,
   and (for a log) its digest so far (`StateCache`, decision D99): a file unchanged on disk and in the copy is not read,
   and a log that grew is read from where the copy ends, its hash continued from the digest kept. Each file arrives as a
-  header line and its bytes; the node checks
-  every file before it applies any, and answers with its manifest, or refuses, and is then sent everything again. A
+  header line and its bytes. A directory, metadata, key or file read error stops the source before it sends a batch.
+  Each batch carries a digest of its complete sorted inventory of paths, byte counts and SHA-256 hashes (D164). The node checks
+  every changed file before writing and answers with its manifest. After a failed receive, it inventories the bytes
+  still on disk, which become the base of the next sync. A changed base needs a fresh source digest to qualify for promotion. A
   batch goes every `hub.standbyMinutes` (5) and a minute after a decision of the Principal when one comes sooner (the
   copy's link wakes on the conversation's `activation_finished` record, not by looking at the journal's file);
   over a relayed link at most every 30 minutes at half the relay's per-link rate. The hub's own machine is in the
@@ -2577,15 +2583,17 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   makes, decision D128: the hub's is its home runtime's own, and every runtime the hub makes after it is given it in
   its options, never set on it afterwards, decision D156; its two moments are a move that has begun, when nothing new is started, and work being
   stopped), so the ledger keeps them running,
-  and the threads and jobs are cut off as by a restart. It sends the last difference at epoch N; when the target has
-  applied it, the old hub writes itself a node at N+1, tells its nodes where the hub is now (`ToNode::Hub`), closes
-  their links and its relay connection, stops its board, and only then says `released`. The target moves the copy
-  into its home (its own state set aside under `diverged/node-<time>/`, its key, instance, journal, and models kept),
-  keeps its own settings about the machine (below), points `envFiles` at the copies under `env/` with its own after
-  them, installs the master key where `nypi secrets`
-  keeps it (the keychain, or `secrets.key`), and writes itself the hub at N+1; its supervisor starts the hub, which
-  registers at the relay and resumes what was cut off. Anything that fails before `released` leaves the old hub to
-  start again at N (the hub exits and the supervisor starts it) and the target with its copy only.
+  and the threads and jobs are cut off as by a restart. It sends the final batch at epoch N with a unique release id, both epochs,
+  the target’s registered key and instance, and the manifest digest (D164). The target hashes its actual files,
+  including unchanged files, the env map and the master key, and saves the pending release before answering
+  `prepared`. Acknowledging requires both machines to support this protocol. The old hub writes the release and
+  its node role together in `instance.json`. Before that commit an aborted move leaves the original hub authoritative.
+  After commit its supervisor runs a node. The node can replay that exact release to its designated peer over the old
+  direct listener or its relay registration at N, until it connects to the new hub. A missing reply keeps the target
+  prepared. Its command or restarted node service queries over the saved routes until the retiring machine answers.
+  The target saves confirmation, verifies the digest again, sets its files aside under `diverged/`, installs the
+  verified files and machine settings, and writes hub mode at N+1. The copy and installation progress survive an
+  interrupted install. The new hub registers with the relay and resumes the interrupted work.
   A move and a step-down never both act (decision D132): one handover mode (idle, moving, stepping down, moved) is
   held under one lock, no move begins while the hub steps down, and a higher epoch heard during a move abandons it
   (the target is told `abandoned`) and the hub steps down once; that is checked when the work has ended and again

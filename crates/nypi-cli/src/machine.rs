@@ -49,7 +49,7 @@ async fn entry_is_free(paths: &Paths, entry: &str) -> anyhow::Result<()> {
 
 /// `nypi hub up`.
 pub async fn hub_up(paths: &Paths, entry: Option<&str>, name: Option<&str>) -> anyhow::Result<i32> {
-    match Instance::load(paths) {
+    match Instance::load_checked(paths)? {
         Some(instance) if instance.mode == Mode::Node => anyhow::bail!(
             "this machine is a node of a hub (key {}). nypi hub here moves the hub to it; nypi node leave unpairs it \
              first",
@@ -185,7 +185,7 @@ pub async fn node_up(
     code: Option<&str>,
     entry: Option<&str>,
 ) -> anyhow::Result<i32> {
-    if let Some(mut instance) = Instance::load(paths) {
+    if let Some(mut instance) = Instance::load_checked(paths)? {
         anyhow::ensure!(!instance.is_hub(), "this machine is the hub; nypi hub down stops it");
         if instance.down {
             instance.down = false;
@@ -214,6 +214,7 @@ pub async fn node_up(
     .await?;
     let instance = Instance {
         mode: Mode::Node,
+        release: None,
         name: joined.name.clone(),
         instance_id: id,
         epoch: joined.epoch.max(1),
