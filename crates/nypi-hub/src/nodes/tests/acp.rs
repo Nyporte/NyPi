@@ -11,6 +11,7 @@ struct EchoHost;
 impl nypi_node::HarnessHost for EchoHost {
     fn declarations(&self) -> Vec<nypi_node::proto::HarnessDeclaration> {
         vec![nypi_node::proto::HarnessDeclaration {
+            profile: None,
             name: "agy".into(),
             protocol: "acp".into(),
             available: true,

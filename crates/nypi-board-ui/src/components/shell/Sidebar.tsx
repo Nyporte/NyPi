@@ -52,7 +52,7 @@ export function Sidebar() {
         <Item to="/traces" icon={<Waypoints />} label="Trace" match={["/trace/", "/activation/"]} />
         <Item to="/work" icon={<Layers />} label="工作" pulse={running} match={["/task/"]} />
         <Item to="/brain" icon={<Brain />} label="大脑" />
-        <Item to="/health" icon={<Activity />} label="健康" />
+        <Item to="/health" icon={<Activity />} label="总览" />
       </nav>
       <div className="flex-1" />
       <nav className="flex flex-col gap-0.5" aria-label="设置">

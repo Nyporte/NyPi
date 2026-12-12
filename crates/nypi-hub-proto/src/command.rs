@@ -72,6 +72,13 @@ pub enum Command {
         text: String,
     },
     GetState,
+    /// Start interactive QR binding on the local user socket.
+    WechatLogin,
+    /// Offer an out-of-band notice to the daemon's one bound account. Local user socket only.
+    WechatNotice {
+        #[serde(default)]
+        text: String,
+    },
     /// One of the hub's own commands (decision D96), on a connection of its own: `argv` are the
     /// words after `nypi`, `input` what it reads in place of a terminal, and `cwd` the folder it
     /// was typed in, which only the hub's own machine names (decision D153).
@@ -92,7 +99,7 @@ pub enum Command {
 }
 
 /// The types of the hub's own commands: a line of any other type is `Command::Runtime`.
-const OWN: [&str; 12] = [
+const OWN: [&str; 14] = [
     "prompt",
     "steer",
     "follow_up",
@@ -105,6 +112,8 @@ const OWN: [&str; 12] = [
     "typing",
     "get_state",
     "admin",
+    "wechat_login",
+    "wechat_notice",
 ];
 
 impl Command {
@@ -122,6 +131,8 @@ impl Command {
             Command::ApprovalResponse { .. } => "approval_response",
             Command::Typing { .. } => "typing",
             Command::GetState => "get_state",
+            Command::WechatLogin => "wechat_login",
+            Command::WechatNotice { .. } => "wechat_notice",
             Command::Admin { .. } => "admin",
             Command::Runtime(line) => line.get("type").and_then(Value::as_str).unwrap_or_default(),
         }
@@ -368,6 +379,8 @@ mod tests {
             json!({ "type": "approval_response", "id": "a1b2", "approved": false, "reason": "use a branch" }),
             json!({ "type": "typing", "text": "a draft" }),
             json!({ "id": 1, "type": "get_state" }),
+            json!({ "type": "wechat_login" }),
+            json!({ "type": "wechat_notice", "text":"ready" }),
             json!({ "type": "admin", "argv": ["tasks", "list"] }),
             json!({ "type": "admin", "argv": ["secrets", "set", "k"], "input": "s3cret", "cwd": "/code" }),
             // Pi's runtime commands, as they came.

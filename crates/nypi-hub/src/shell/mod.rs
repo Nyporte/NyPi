@@ -426,7 +426,7 @@ impl Shell {
             }
             Command::GetState => self.records.success(&id, &kind, Some(planes.state())),
             // The hub's commands come on a link of their own (decision D96).
-            Command::Admin { .. } => {
+            Command::Admin { .. } | Command::WechatLogin | Command::WechatNotice { .. } => {
                 self.records.error(&id, &kind, "the hub's commands are not taken in a conversation")
             }
             // The runtime carries it out once nothing runs: having chat in front never takes a

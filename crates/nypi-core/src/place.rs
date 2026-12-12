@@ -235,6 +235,11 @@ impl Place {
         self.node.report()
     }
 
+    /// Sample the local node for the hub heartbeat.
+    pub fn fleet_report(&self) -> Report {
+        self.node.fleet_report()
+    }
+
     /// The place's own folder, whatever the current focus.
     pub fn folder(&self) -> &str {
         &self.folder

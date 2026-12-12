@@ -47,6 +47,7 @@ impl Protected {
             paths.home.join("run"),
             // The secret store and its key (decision D77): used by the harness for the agent,
             // never read by a tool.
+            paths.home.join("wechat"),
             paths.secrets(),
             paths.secrets_key(),
             // Who this machine is to the owner's other devices, and the pairing codes it gave

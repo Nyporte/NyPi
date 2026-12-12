@@ -265,7 +265,7 @@ fn secret_spellings(paths: &Paths, protected: &Protected, cwd: &Path) -> Vec<Str
 }
 
 /// `nypi` subcommands only the user runs.
-const USERS_OWN: [&str; 13] = [
+const USERS_OWN: [&str; 14] = [
     "trust",
     "send",
     "attach",
@@ -278,6 +278,7 @@ const USERS_OWN: [&str; 13] = [
     "supervisor",
     "update",
     "acp",
+    "wechat-login",
     "mcp-bridge",
 ];
 

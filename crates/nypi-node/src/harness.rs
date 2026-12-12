@@ -63,6 +63,9 @@ pub trait HarnessHost: Send + Sync {
     /// The harnesses the device's own settings name, and whether each can start now.
     fn declarations(&self) -> Vec<HarnessDeclaration>;
 
+    /// Fill in sampled operational facts only when reporting to the fleet.
+    fn describe_device(&self, _report: &mut nypi_node_proto::Report) {}
+
     /// Start `agent` in `cwd`, inside the device's sandbox.
     async fn spawn(&self, agent: &str, cwd: &str, task: Option<&str>) -> Result<HarnessProcess, String>;
 

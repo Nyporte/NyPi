@@ -13,6 +13,9 @@ nypi-vault.workspace = true
 nypi-node.workspace = true
 nypi-mesh.workspace = true
 nypi-hub-proto.workspace = true
+# iLink uses terminal QR codes and AES-128 ECB for received media.
+qrcode = { version = "0.14", default-features = false }
+aes = "0.8"
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

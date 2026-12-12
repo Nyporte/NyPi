@@ -11,6 +11,7 @@ export const TAIL_CHARS = 600;
 export type Action =
   | { "action": "approve", id: string, }
   | { "action": "deny", id: string, reason: string | null, }
+  | { "action": "cancelBlocked", task: string, since: string, }
   | { "action": "stop", process: string, }
   | { "action": "interruptTool", process: string, }
   | { "action": "message", process: string, text: string, }
@@ -301,10 +302,18 @@ export type DecisionChoiceView = {
   recommended?: boolean,
 };
 
+export type DeviceAdmission = "personal" | "exec-only" | "browser";
+
 export type DeviceCard = {
+  policy?: FleetPolicy,
+  role: DeviceRole,
+  hubPid?: number,
+  heartbeat?: string,
+  relayed?: boolean,
+  health?: FleetHealth,
   name: string,
-  /** `computer`, `android`, `iphone`. */
-  kind: string,
+  /** Absent until this device has reported its class. */
+  kind?: MachineKind,
   system: string,
   /** The NyPi version it runs (decision D98). */
   version: string,
@@ -313,12 +322,15 @@ export type DeviceCard = {
   since: string,
   tools: Array<string>,
   /** What it is paired as over the network (`node`, `interface`); empty for one that comes over a forwarded socket. */
-  paired: Array<string>,
+  paired: Array<DeviceAdmission>,
   /** Calls it was carrying out when it last reported. */
   running: number,
   /** The coding agents it hosts (decision D110), as it last declared them. */
   harnesses: Array<HarnessBadge>,
 };
+
+/** The hub includes its local node. A paired browser is an interface. */
+export type DeviceRole = "hub" | "node" | "interface";
 
 /** What a step did, by its tool or the kind a coding agent gave its call. */
 export type EvidenceAction = "command" | "write" | "edit" | "delete" | "move" | "read" | "search" | "request" | "other";
@@ -357,6 +369,22 @@ export type EvidenceManifest = {
 export type EvidenceQuote = {
   at: string,
   quote: string,
+};
+
+export type FleetApproval = "off" | "risky" | "all";
+
+/** OS counters reported by the machine at its last heartbeat. */
+export type FleetHealth = {
+  loadOne: number | null,
+  memoryBytes: number | null,
+  availableMemory: number | null,
+  freeDisk: number | null,
+};
+
+/** Settings on the reported device; omitted by older nodes and devices without a harness host. */
+export type FleetPolicy = {
+  approval: FleetApproval,
+  sandbox: boolean,
 };
 
 /** The exact folder where work happens. A local folder has no named device. */
@@ -410,6 +438,9 @@ export type GoalTerm = "short" | "medium" | "long";
 
 /** A coding agent a device hosts, and whether it can start there now (decision D111). */
 export type HarnessBadge = {
+  /** Open logical sessions held by the hub for this device and profile. */
+  sessions?: number,
+  profile?: ProfileFacts,
   name: string,
   available: boolean,
 };
@@ -449,6 +480,9 @@ export type LiveEvent =
   | { "event": "planeTool", plane: Plane, id: string, seq: number, tool: ToolLive, }
   | { "event": "planeEnd", plane: Plane, id: string, cancelled: boolean, }
   | { "event": "traces", traces: Array<TraceSummary>, removed: Array<string>, resync: boolean, };
+
+/** The device class and admissions shown on a fleet card. */
+export type MachineKind = "computer" | "android" | "iphone";
 
 export type MemoryItem = {
   id: string,
@@ -620,6 +654,20 @@ export type Outcome =
   | { "code": "fileRefused" }
   | { "code": "notKept" };
 
+/** Facts specific to the operational overview, read only while that view is open. */
+export type Overview = {
+  chatModel: string | null,
+  workerRunner: string,
+  principalFallback: boolean,
+  apiCostToday: number,
+  /** Which planes made metered calls today, from the same economics read. */
+  apiPlanesToday: Array<Plane>,
+  principalAgent: string | null,
+  wechatBound: boolean,
+  wechatLastInbound: string | null,
+  wechatPush: boolean,
+};
+
 /** A note a task works under, as it reads now. */
 export type PinnedNote = {
   path: string,
@@ -759,6 +807,18 @@ export type Process = {
   dropped: number,
 };
 
+/** Profile facts sampled on the device, including live harness transports. */
+export type ProfileFacts = {
+  installed: boolean,
+  enabled: boolean,
+  model: string | null,
+  thinking: string | null,
+  fallback: boolean,
+  checkedAt: string | null,
+  signedIn: boolean | null,
+  passed: boolean | null,
+};
+
 /** One prompt the user may rewrite. */
 export type PromptSetting = {
   /** Its id: the file is `<name>.md`. */
@@ -863,6 +923,8 @@ export type RunnerProblem = "notSetUp" | "off";
 export type ScheduleAction = "notify" | "prompt";
 
 export type ScheduleItem = {
+  /** The device on which this schedule acts, absent for the hub. */
+  device?: string,
   id: string,
   /** What sets it off, in its parts: the page says it in words (decision D148). */
   trigger: ScheduleTrigger,
@@ -1064,6 +1126,7 @@ export type TaskDetail = {
 
 /** One task in the tree of what is being worked on. */
 export type TaskNode = {
+  blockedSince?: string,
   id: string,
   goal: string,
   state: TaskStanding,

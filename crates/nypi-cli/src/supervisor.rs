@@ -1147,6 +1147,8 @@ mod tests {
     fn beat_at(paths: &Paths, at: DateTime<Utc>) {
         std::fs::create_dir_all(paths.home.join("run")).unwrap();
         let beat = daemon::Heartbeat {
+            instance_id: None,
+            local: None,
             pid: std::process::id(),
             started: at.to_rfc3339(),
             beat: at.to_rfc3339(),

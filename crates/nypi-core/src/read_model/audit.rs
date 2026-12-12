@@ -158,6 +158,7 @@ fn shorten(value: &mut Value) {
 /// the cost index keeps it: the line's time, its source (`agent` is a worker's), and what it spent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoggedCall {
+    pub external: bool,
     pub at: i64,
     pub source: String,
     pub model: String,
@@ -178,6 +179,7 @@ pub(super) fn logged_call(record: &Value) -> Option<LoggedCall> {
     let at = record["ts"].as_str().and_then(ms_of)?;
     let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
     Some(LoggedCall {
+        external: message["api"] == "acp",
         at,
         source: record["source"].as_str().unwrap_or_default().to_string(),
         model: model_name(message),

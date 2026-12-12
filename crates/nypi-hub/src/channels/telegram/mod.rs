@@ -370,13 +370,7 @@ impl Channel {
     /// Say `text` and `attachments` as the user, for `chat` to follow: Lucia's chat answers it,
     /// whatever works. False when the hub is stopping.
     fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
-        let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
-        self.exchanges.sent(id.clone(), chat);
-        if self.port.send(crate::link::message_with(&id, text, attachments, None)) {
-            return true;
-        }
-        self.exchanges.unsent(&id);
-        false
+        super::prompt(&self.port, &mut self.exchanges, chat, text, attachments)
     }
 
     /// A paired chat's photo or document (decision D141): fetched, kept in the vault, and said with
@@ -417,7 +411,7 @@ impl Channel {
     async fn fetch(&self, files: &[TelegramFile]) -> (Vec<UserAttachment>, Vec<String>) {
         let mut kept = Vec::new();
         let mut failed = Vec::new();
-        let vault_root = self.paths().vault();
+        let paths = self.paths();
         for file in files.iter().take(attachments::MAX_PER_MESSAGE) {
             let fetched =
                 tokio::time::timeout(DOWNLOAD_WAIT, self.api.download(&file.file_id, attachments::MAX_UPLOAD_BYTES))
@@ -430,17 +424,9 @@ impl Channel {
                     continue;
                 }
             };
-            let (root, name) = (vault_root.clone(), file.name.clone());
-            // The vault is written on disk: off the async threads.
-            let stored = tokio::task::spawn_blocking(move || {
-                let vault = nypi_vault::vault::Vault::open(&root)?;
-                attachments::store(&vault, &name, &bytes)
-            })
-            .await;
-            match stored {
-                Ok(Ok(attachment)) => kept.push(attachment),
-                Ok(Err(error)) => failed.push(format!("{} could not be kept: {error}", file.name)),
-                Err(_) => failed.push(format!("{} could not be kept: the hub failed while keeping it", file.name)),
+            match super::store_attachment(&paths, file.name.clone(), bytes).await {
+                Ok(attachment) => kept.push(attachment),
+                Err(error) => failed.push(format!("{} could not be kept: {error}", file.name)),
             }
         }
         if files.len() > attachments::MAX_PER_MESSAGE {
@@ -451,14 +437,8 @@ impl Channel {
 
     /// How a task ended, to the chats it was for: its report, whole (decision D19).
     async fn report(&mut self, chats: &[i64], settled: &crate::records::Settled) {
-        if let Some(answer) = settled.answer() {
-            self.to_each(chats, answer.trim()).await;
-        }
-        if let Some(sources) = &settled.sources {
-            self.to_each(chats, sources).await;
-        }
-        if let Some(note) = crate::records::settled_note(settled) {
-            self.to_each(chats, &note.sentence()).await;
+        for line in super::report_lines(settled) {
+            self.to_each(chats, &line).await;
         }
     }
 
@@ -788,7 +768,7 @@ mod tests {
         let running = channels.spawn(&primary.thread().port(), &shutdown);
         until(&sent, "Paired").await;
 
-        assert_eq!(channels.deliver_notice("The backup finished.").await, ["telegram"]);
+        assert_eq!(channels.deliver_notice("The backup finished.", false).await, ["telegram"]);
         until(&sent, "The backup finished.").await;
         let sent = sent.lock().unwrap().clone();
         assert!(sent.iter().any(|(chat, text)| *chat == 42 && text == "The backup finished."), "{sent:?}");

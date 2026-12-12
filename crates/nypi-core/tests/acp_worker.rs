@@ -937,7 +937,9 @@ async fn the_check_command_finds_an_agent_that_asks_and_holds_a_refusal() {
         env_clear: vec![],
         cwd: folder.path().to_path_buf(),
     };
-    let lines = nypi_core::acp_worker::check("played", launch, agent.connector(), true, None).await;
+    let report = nypi_core::acp_worker::check("played", launch, agent.connector(), true, None).await;
+    assert_eq!(report.signed_in, Some(true));
+    let lines = report.lines;
     assert!(lines.iter().all(|line| line.ok), "{lines:?}");
     assert_eq!(lines.len(), 5);
     assert_eq!(agent.log.lock().unwrap().answers[0]["outcome"]["optionId"], "deny");

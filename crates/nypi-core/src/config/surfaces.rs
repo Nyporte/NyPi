@@ -28,6 +28,14 @@ impl Default for BoardSettings {
 pub struct ChannelSettings {
     pub webhook: WebhookSettings,
     pub telegram: TelegramChannelSettings,
+    pub wechat: WechatSettings,
+}
+
+/// A personal WeChat binding is created on the hub by the user.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WechatSettings {
+    pub enabled: bool,
 }
 
 /// The Telegram channel (decisions D91, D100): whether the hub runs it, and where its bot token
@@ -257,14 +265,19 @@ pub struct NotifySettings {
 }
 
 /// An out-of-band channel for reports and alerts (principle A3).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum NotifyChannel {
     /// A desktop notification (macOS Notification Center, or notify-send on Linux).
     Desktop,
     /// POST to a URL; `${NAME}` in the URL or headers resolves through the private key lookup.
     Webhook {
+        /// Ordinary webhooks supply their destination. The WeChat providers have fixed HTTPS endpoints.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         url: String,
+        /// WeCom and ServerChan resolve this handle only while sending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_secret: Option<String>,
         #[serde(default)]
         format: WebhookFormat,
         #[serde(default)]
@@ -278,12 +291,27 @@ pub enum NotifyChannel {
     },
 }
 
+// User-supplied URLs, headers and command arguments can contain credentials.
+impl std::fmt::Debug for NotifyChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Desktop => f.write_str("Desktop"),
+            Self::Webhook { format, .. } => f.debug_struct("Webhook").field("format", format).finish_non_exhaustive(),
+            Self::Command { .. } => f.debug_struct("Command").finish_non_exhaustive(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebhookFormat {
     /// `{"text": ...}` (Slack, Mattermost, Google Chat).
     #[default]
     Slack,
+    /// WeCom group robot text JSON.
+    Wecom,
+    /// ServerChan Turbo form data.
+    Serverchan,
     /// `{"content": ...}`.
     Discord,
     /// The text as the body, the title in a `Title` header (ntfy).

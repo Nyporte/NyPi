@@ -360,6 +360,7 @@ type Answer = AbortOnDropHandle<Result<Value, String>>;
 
 /// One activation's session in the agent. Dropped, it is closed there.
 pub(super) struct AcpSession {
+    _open: crate::acp_worker::OpenSession,
     daemon: Arc<Daemon>,
     id: String,
     /// The model the agent named for it.
@@ -401,7 +402,7 @@ impl AcpSession {
         let params = json!({ "cwd": plan.cwd.display().to_string(), "mcpServers": [config] });
         let opened = new_session(&daemon.client, params)
             .await
-            .map_err(|error| format!("{} could not open a session: {error}", plan.agent))?;
+            .map_err(|error| format!("{} could not open a session: {}", plan.agent, error.message))?;
         let answer = opened.answer;
         let id = answer["sessionId"]
             .as_str()
@@ -411,6 +412,7 @@ impl AcpSession {
         let names = plan.tools.iter().map(|tool| tool.name.clone());
         // Made before anything else is asked of it, so it is closed however that goes.
         let mut session = AcpSession {
+            _open: crate::acp_worker::OpenSession::new(&plan.logs.paths.home, None, &plan.agent),
             daemon,
             id,
             model: plan.agent.clone(),

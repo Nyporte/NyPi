@@ -1,4 +1,9 @@
 {
+  "Overview": [{"chatModel":"example/chat","workerRunner":"codex","principalFallback":true,"apiPlanesToday":["chat"],"principalAgent":"agy","apiCostToday":0.12,"wechatBound":true,"wechatLastInbound":"2026-11-30T09:00:00Z","wechatPush":true}],
+  "MachineKind": ["computer","android","iphone"],
+  "DeviceAdmission": ["personal","exec-only","browser"],
+  "DeviceRole": ["hub","node","interface"],
+  "FleetApproval":["off","risky","all"],
   "Now": [
     {
       "inbox": [
@@ -127,8 +132,19 @@
       ],
       "devices": [
         {
+          "name":"hub-computer", "role":"hub", "kind":"computer", "hubPid":12,
+          "heartbeat":"2026-11-30T09:00:00Z", "since":"2026-11-30T08:00:00Z",
+          "connected":true, "system":"macOS", "version":"0.4.0", "paired":[], "tools":[], "running":0,
+          "harnesses":[]
+        },
+        {
           "name": "laptop",
           "kind": "computer",
+          "policy": {"approval":"risky","sandbox":true},
+          "health": {"loadOne":1.0,"memoryBytes":8589934592,"availableMemory":null,"freeDisk":1073741824},
+          "heartbeat":"2026-11-30T09:00:00Z",
+          "relayed":false,
+          "role": "node",
           "system": "macOS 15",
           "version": "0.4.0",
           "connected": true,
@@ -138,13 +154,15 @@
             "read"
           ],
           "paired": [
-            "node"
+            "personal"
           ],
           "running": 1,
           "harnesses": [
             {
               "name": "agy",
-              "available": true
+              "available": true,
+              "sessions": 1,
+              "profile":{"installed":true,"enabled":true,"model":null,"thinking":null,"fallback":true,"signedIn":true,"checkedAt":"2026-11-30T08:00:00Z","passed":true}
             }
           ]
         }
@@ -839,6 +857,7 @@
     }
   ],
   "Action": [
+    { "action":"cancelBlocked","task":"t1","since":"2026-11-30T09:00:00Z" },
     {
       "action": "approve",
       "id": "ap-1"

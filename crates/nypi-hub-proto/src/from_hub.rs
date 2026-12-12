@@ -94,6 +94,14 @@ impl<E> From<FromHub<E>> for Record<E> {
 pub enum FromHub<E = PlainEvent> {
     /// The greeting: what the conversation is, and where this connection is taken to be.
     DaemonHello(Hello),
+    /// Private response to a local login. It never joins the conversation stream.
+    WechatQr {
+        content: crate::command::Hidden,
+    },
+    /// The primary channel's receipt for one local notice.
+    WechatDelivery {
+        accepted: bool,
+    },
     /// The connection, or a place it asked for, was refused. `daemon_refused` is what a hub of
     /// before decision D100 says.
     #[serde(alias = "daemon_refused")]
@@ -216,6 +224,8 @@ pub const OWN_TYPES: &[&str] = &[
     "daemon_lagged",
     "focused",
     "admin_result",
+    "wechat_qr",
+    "wechat_delivery",
     "response",
     "user_said",
     "sourced_prompt",
@@ -685,4 +695,23 @@ pub struct JoinAsked {
     /// The question, as the user reads it.
     #[serde(default)]
     pub text: String,
+}
+
+#[cfg(test)]
+mod wechat_wire {
+    use super::*;
+
+    /// Local setup records and delivery receipts are typed; diagnostic formatting hides the QR.
+    #[test]
+    fn private_wechat_records_round_trip() {
+        for value in [
+            serde_json::json!({"type":"wechat_qr","content":"temporary-challenge"}),
+            serde_json::json!({"type":"wechat_delivery","accepted":true}),
+        ] {
+            let record: Record = serde_json::from_value(value.clone()).unwrap();
+            assert!(matches!(record.body, FromHub::WechatQr { .. } | FromHub::WechatDelivery { .. }));
+            assert!(!format!("{record:?}").contains("temporary-challenge"));
+            assert_eq!(serde_json::to_value(record).unwrap(), value);
+        }
+    }
 }

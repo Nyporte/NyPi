@@ -48,6 +48,8 @@ impl Plane {
 /// One spend: a chat turn, or a model call of the Principal's or a worker's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spend {
+    /// Harness activity is billed outside the native API.
+    pub external: bool,
     pub at: i64,
     pub plane: Plane,
     /// The turn it is, or the activation it was made in; empty for a worker's.
@@ -141,6 +143,7 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
         .filter_map(|turn| {
             let at = ms_of(&turn.at).filter(|at| *at >= since && *at < until)?;
             Some(Spend {
+                external: false,
                 at,
                 plane: Plane::Chat,
                 of: turn.turn_id.clone(),
@@ -164,6 +167,7 @@ pub fn principal_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64
     super::activations::spent(reads, paths, since, until)
         .into_iter()
         .map(|spent| Spend {
+            external: spent.call.external,
             at: spent.call.at,
             plane: Plane::Principal,
             of: spent.activation,
@@ -184,6 +188,7 @@ fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> st
         .flat_map(|chunk| chunk.iter())
         .filter(|call| call.source == "agent" && call.at >= since && call.at < until)
         .map(|call| Spend {
+            external: call.external,
             at: call.at,
             plane: Plane::Worker,
             of: String::new(),

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 nypi-node-proto.workspace = true
 async-trait.workspace = true
+libc.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true
@@ -16,7 +17,8 @@ serde_json.workspace = true
 # Only what a node uses: a node carries out calls on a device, a phone included (decision D126).
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-tokio-util.workspace = true
+# A standalone phone build needs the abort-on-drop task handle used by the ACP transport.
+tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 # Links started on several threads at once, to show the newest one stays current.

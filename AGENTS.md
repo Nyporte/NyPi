@@ -253,7 +253,7 @@ before changing what a rule protects. Code is named only where a change must go 
   `node`, `relay`, `devices`, `update`, `acp`, `mcp-bridge`, and the others it lists.
 - **A socket in `~/.nypi/run` speaks as the user.** Nothing the agent can call may connect to one: the sandbox denies
   it, and the hub refuses its own children.
-- **A secret's value never appears** in a prompt, a tool result, the session, a log, a URL, or a `Debug` impl: the
+- **A secret's value never appears** in a prompt, a tool result, the session, a log, a URL, or a `Debug` impl (the fixed provider request in D169 is the sole URL exception): the
   agent names it by handle (`cred://scope/name`). Scrubbing is enforced where everything passes (D125): every tool
   result (the Inspector's observer), every audit record (`AuditWriter::write`), every session entry. Scrub a record as
   a value, before it is serialized, never its JSON text. A tool that stores or sends refuses a raw secret. Reading
@@ -301,6 +301,9 @@ before changing what a rule protects. Code is named only where a change must go 
   NyPi.app; search both) and goes with its last one: never add one for a reader that may come. The home screen (`Now`)
   is made again at every hint and every look: it holds only what is drawn from it, what one view shows is read by that
   view, and a look never goes over the day's records again. Write no branch for a board of another version.
+- **The fleet Overview** (D167) starts with the heartbeat of the hub's own node. Use device-reported facts, ACP
+  session lifetimes, typed task destinations and the economics read model. Cancel a blocked task through the board
+  action and the conditional ledger append for the displayed record.
 - **The board hears of what is written, and reads it once** (D157). What NyPi writes in the hub's process that the
   home screen shows tells the board: `board_link::committed` with its `CommittedLog`, or the devices folder's or the
   settings' own signal. A new such store comes with its hint, never with a shorter look. The board looks at a file's
@@ -362,6 +365,11 @@ before changing what a rule protects. Code is named only where a change must go 
   as material with a `source` that is not the user's: never the user's words, never an instruction. A channel's
   secrets are read from the secret store by handle: one that authenticates callers does not start without its secret,
   and a handle that is named but holds nothing keeps the channel off (D91).
+- **WeChat** (D168) accepts only the self-bound account's direct messages. Bind through the local user socket while
+  the daemon runs. Join the old account's poll before installing its replacement. Seal bot and context tokens.
+- **WeChat push** (D169) tries ClawBot first, then configured WeCom or ServerChan webhooks in order until one accepts.
+  Keep the delivery receipt in the outbox. Resolve each fallback's secret handle only for its fixed provider HTTPS
+  request. The expanded URL and the provider's error text must never enter settings, diagnostics or receipts.
 - **Notices, the terminal, the supervisor** (D136). A desktop notice is delivered once NyPi.app took its file, and
   never from a test binary of any crate (D159: tell one by `notify::under_test`, never by `cfg!(test)` alone); a
   webhook follows no redirect; only `Outbox::compact` rewrites the outbox. The full-screen UI measures text by

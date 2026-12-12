@@ -13,11 +13,11 @@ import { Reliability } from "./Reliability";
 import { ToolHealth } from "./ToolHealth";
 
 const TABS: TabDef[] = [
+  { id: "devices", label: "全部设备" },
   { id: "economics", label: "开销与缓存" },
   { id: "tools", label: "工具状况" },
   { id: "reliability", label: "可靠性" },
   { id: "outbox", label: "发件箱" },
-  { id: "devices", label: "设备与节点" },
 ];
 
 export function HealthView() {
@@ -40,7 +40,7 @@ export function HealthView() {
   );
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <PageHead title="健康" lede="三个平面的开销与可靠性、通知的送达，以及运行所在的设备。" aside={range}>
+      <PageHead title="总览" aside={range}>
         <Tabs tabs={TABS} current={tab} onChange={setTab} />
       </PageHead>
       <div className="px-6 pb-16 pt-6 md:px-10">

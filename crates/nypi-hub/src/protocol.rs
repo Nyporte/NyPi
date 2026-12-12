@@ -123,6 +123,7 @@ pub const NOT_CARRIED: &[(&str, &str)] = &[
     ("mcp-bridge", ""),
     ("models", ""),
     ("node", ""),
+    ("wechat-login", ""),
     ("notify", ""),
     ("relay", ""),
     ("rpc", ""),

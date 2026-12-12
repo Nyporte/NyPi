@@ -48,6 +48,18 @@ import { stamp, tokens } from "./format";
 import { formatBytes } from "./userAttachments";
 
 /** One name for each thing, wherever the page says it. */
+export const MACHINE_KIND: Record<import("@/api/types").MachineKind, string> = {
+  computer: "电脑", android: "Android", iphone: "iPhone",
+};
+export const DEVICE_ADMISSION: Record<import("@/api/types").DeviceAdmission, string> = {
+  personal: "个人设备", "exec-only": "仅执行任务", browser: "已授权浏览器",
+};
+export const DEVICE_ROLE: Record<import("@/api/types").DeviceRole, string> = {
+  hub: "Hub · 本机节点", node: "节点", interface: "浏览器界面",
+};
+export const FLEET_APPROVAL: Record<import("@/api/types").FleetApproval, string> = {
+  off: "关闭", risky: "有风险时询问", all: "除只读操作外均询问",
+};
 export const REVIEW = "全局履职复盘";
 export const APPROVAL = "审批";
 export const ALERT = "警报";

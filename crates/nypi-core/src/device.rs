@@ -173,6 +173,7 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
                 let profile = settings.tasks.acp_agent(&name)?;
                 let available = profile.enabled && crate::acp_worker::resolve_binary(&profile.binary).is_some();
                 Some(nypi_node::proto::HarnessDeclaration {
+                    profile: None,
                     name,
                     protocol: "acp".into(),
                     available,
@@ -180,6 +181,35 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
                 })
             })
             .collect()
+    }
+
+    fn describe_device(&self, report: &mut nypi_node::proto::Report) {
+        let Ok(settings) = self.settings() else { return };
+        let checks = crate::acp_worker::HarnessCheck::latest(&self.paths).ok();
+        use nypi_node::proto::{DeviceApproval, DevicePolicy};
+        report.policy = Some(DevicePolicy {
+            approval: match settings.approval.mode {
+                crate::inspector::ApprovalMode::Off => DeviceApproval::Off,
+                crate::inspector::ApprovalMode::Risky => DeviceApproval::Risky,
+                crate::inspector::ApprovalMode::All => DeviceApproval::All,
+            },
+            sandbox: settings.sandbox.mode != crate::sandbox::SandboxMode::Off,
+        });
+        for declaration in &mut report.harnesses {
+            let Some(profile) = settings.tasks.acp_agent(&declaration.name) else { continue };
+            let check = checks.as_ref().and_then(|all| all.get(&declaration.name));
+            declaration.profile = Some(nypi_node::proto::HarnessProfile {
+                installed: crate::acp_worker::resolve_binary(&profile.binary).is_some(),
+                enabled: profile.enabled,
+                model: profile.model.clone(),
+                thinking: profile.thinking.clone(),
+                fallback: profile.fallback_to_native,
+                checked_at: check.map(|c| c.at.clone()),
+                // Older successful records included a real model reply. A generic failure says nothing about login.
+                signed_in: check.and_then(|c| c.signed_in.or(c.passed.then_some(true))),
+                passed: check.map(|c| c.passed),
+            });
+        }
     }
 
     fn mcp_transport(&self, agent: &str) -> nypi_node::proto::FabricTransport {

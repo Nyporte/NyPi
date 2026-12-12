@@ -288,7 +288,9 @@ pub fn assets(paths: &Paths) -> Result<AssetsView, ReadError> {
     let outbox = notices
         .into_iter()
         .map(|notice| {
-            let status = if !notice.delivered.is_empty() {
+            let status = if notice.wechat_push == Some(nypi_core::outbox::PushReceipt::Pending) {
+                OutboxStatus::Pending
+            } else if !notice.delivered.is_empty() {
                 OutboxStatus::Sent
             } else if notice.seen_by.is_some() {
                 OutboxStatus::Seen
@@ -412,6 +414,7 @@ pub fn schedules(reads: &ReadCache, paths: &Paths, now: DateTime<Utc>) -> Result
                 path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
             };
             ScheduleItem {
+                device: schedule.remote.as_ref().map(|r| r.device.clone()),
                 trigger: trigger(&schedule.trigger),
                 action,
                 repeat: !schedule.is_one_shot(),
@@ -558,9 +561,9 @@ mod tests {
         let outbox = nypi_core::outbox::Outbox::new(home.paths.outbox());
         let level = nypi_core::inspector::AlertLevel::Warning;
         let sent = outbox.queue(level, "watchdog", "Disk is full", None).unwrap();
-        outbox.record_attempt(&sent, vec!["telegram".into()], vec![]).unwrap();
+        outbox.record_attempt(&sent, vec!["telegram".into()], vec![], None).unwrap();
         let failed = outbox.queue(level, "run", "A task stalled", None).unwrap();
-        outbox.record_attempt(&failed, vec![], vec!["telegram: offline".into()]).unwrap();
+        outbox.record_attempt(&failed, vec![], vec!["telegram: offline".into()], None).unwrap();
         outbox.queue(level, "dmn", "Idle note", None).unwrap();
         let specialist = home.paths.home.join("specialists/reviewer");
         std::fs::create_dir_all(&specialist).unwrap();

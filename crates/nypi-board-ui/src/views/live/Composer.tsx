@@ -89,7 +89,7 @@ function PlacePicker({ device, folder, setDevice, setFolder, onClose }: { device
   // The vault's goals are read as the picker opens; until then (or if that fails) those the
   // snapshot's campaigns carry.
   const vault = useVaultIndex(true);
-  const devices = (allDevices ?? []).filter((d) => d.connected).map((d) => d.name);
+  const devices = (allDevices ?? []).filter((d) => d.connected && d.role === "node").map((d) => d.name);
   const turns = chatTurns ?? [];
   const spots = recentSpots(turns);
   const projects = goalProjects(vault?.goals ?? (campaigns ?? []).flatMap((g) => (g.goal ? [g.goal] : []))).filter((p) => !spots.some((s) => placeKey(s) === placeKey(p.spot)));

@@ -463,6 +463,15 @@ mod tests {
         };
         home.audit(&[call(0), call(0), call(1)]);
         let t = build(&ReadCache::new(), &home.paths, 1, 0, home.now).unwrap();
+        // Neither an external Principal nor an ACP worker is a metered native API caller.
+        let calls = economics::spends(
+            &ReadCache::new(),
+            &home.paths,
+            (home.now - chrono::Duration::days(1)).timestamp_millis(),
+            home.now.timestamp_millis() + 1,
+        )
+        .unwrap();
+        assert!(!calls.is_empty() && calls.iter().all(|call| call.external));
         assert_eq!(t.external_runs, 3);
         assert_eq!(t.daily[0].worker_cost + t.daily[0].principal_cost, 0.0);
     }

@@ -71,7 +71,7 @@ where
     let (frames, mut outgoing) = mpsc::channel(2048);
     let stopped = tokio_util::sync::CancellationToken::new();
     let events = Output { frames, bytes: Arc::new(tokio::sync::Semaphore::new(64 << 20)), stopped: stopped.clone() };
-    let hello = FromNode::Hello { report: node.report() };
+    let hello = FromNode::Hello { report: crate::NodeLink::fleet_report(node.as_ref()) };
     let journal = node.unacknowledged();
     // Numbered and made current under one lock: two links starting at once can never leave the
     // older one current with the newer number, which would send everything into the old link
@@ -116,6 +116,8 @@ where
     // Whatever way serving ends (the link closed, or this future dropped by whoever awaited it),
     // the link stops being current, its writer stops, and the calls' lease starts.
     let _end = LinkEnd { node: node.clone(), generation, writing, lease };
+    // Use the hub's existing heartbeat. Sampling never interrupts an in-progress frame read.
+    let mut last_report = tokio::time::Instant::now();
     let mut reader = BufReader::new(read);
     loop {
         let next = tokio::select! {
@@ -157,6 +159,10 @@ where
             // A pong is about this link, so it goes back on this one.
             ToNode::Ping => {
                 let _ = events.send(FromNode::Pong);
+                if last_report.elapsed() >= Duration::from_secs(15) {
+                    last_report = tokio::time::Instant::now();
+                    let _ = events.send(FromNode::Hello { report: crate::NodeLink::fleet_report(node.as_ref()) });
+                }
             }
             ToNode::Hub { epoch, direct, proof } => node.hub_said(epoch, direct, proof),
             // Answers go to whichever link is up when they are ready, as a call's messages do:
@@ -713,6 +719,7 @@ mod tests {
     impl crate::HarnessHost for EchoHost {
         fn declarations(&self) -> Vec<nypi_node_proto::HarnessDeclaration> {
             vec![nypi_node_proto::HarnessDeclaration {
+                profile: None,
                 name: "echo".into(),
                 protocol: "acp".into(),
                 available: true,

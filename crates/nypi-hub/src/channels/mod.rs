@@ -24,11 +24,17 @@ use crate::daemon::{Port, log};
 
 pub mod telegram;
 pub mod webhook;
+pub mod wechat;
 
 #[async_trait]
 pub trait Channel: Send + Sync + 'static {
     /// The channel's name, as records, notices, and the heartbeat name it.
     fn name(&self) -> &'static str;
+
+    /// A live binding service appears as a channel only while a bound account is running.
+    fn active(&self) -> bool {
+        true
+    }
 
     /// Take what comes in on this channel and hand it to the conversation through `port`, until
     /// `shutdown`. A channel that cannot start says why in the log and returns.
@@ -37,6 +43,50 @@ pub trait Channel: Send + Sync + 'static {
     /// Tell the owner `text` on this channel. False when it cannot reach them now (it is not
     /// running, nobody is paired, it only takes things in).
     async fn deliver_notice(&self, text: &str) -> bool;
+}
+
+/// Submit a channel's owner message and register its exchange before the hub can answer.
+fn prompt<K: Clone + PartialEq>(
+    port: &Port,
+    tracker: &mut nypi_hub_proto::ExchangeTracker<K>,
+    key: K,
+    text: &str,
+    files: &[nypi_core::attachments::UserAttachment],
+) -> bool {
+    let id = format!("{}{}", crate::daemon::CHANNEL_ID, uuid::Uuid::now_v7().simple());
+    tracker.sent(id.clone(), key);
+    if port.send(crate::link::message_with(&id, text, files, None)) {
+        true
+    } else {
+        tracker.unsent(&id);
+        false
+    }
+}
+
+/// A settled task's user-facing lines, in the same order on every channel.
+fn report_lines(settled: &crate::records::Settled) -> Vec<String> {
+    settled
+        .answer()
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .chain(settled.sources.clone())
+        .chain(crate::records::settled_note(settled).map(|n| n.sentence()))
+        .collect()
+}
+
+/// Validate and store a channel attachment through the vault's one ingestion path.
+async fn store_attachment(
+    paths: &Paths,
+    name: String,
+    bytes: Vec<u8>,
+) -> anyhow::Result<nypi_core::attachments::UserAttachment> {
+    let root = paths.vault();
+    tokio::task::spawn_blocking(move || {
+        let vault = nypi_vault::vault::Vault::open(&root)?;
+        nypi_core::attachments::store(&vault, &name, &bytes)
+    })
+    .await?
+    .map_err(anyhow::Error::from)
 }
 
 /// The channels a hub runs.
@@ -61,12 +111,20 @@ impl Channels {
         Channels(channels)
     }
 
+    /// The daemon keeps the binding service even before the first QR scan.
+    pub(crate) fn with_wechat(&mut self, paths: &Paths, settings: &Settings, start_bound: bool) -> wechat::Binder {
+        let (channel, binder) =
+            wechat::Live::new(paths, &settings.retry, start_bound && settings.channels.wechat.enabled);
+        self.0.push(channel);
+        binder
+    }
+
     pub fn of(channels: Vec<Arc<dyn Channel>>) -> Channels {
         Channels(channels)
     }
 
     pub fn names(&self) -> Vec<&'static str> {
-        self.0.iter().map(|channel| channel.name()).collect()
+        self.0.iter().filter(|channel| channel.active()).map(|channel| channel.name()).collect()
     }
 
     /// Run every channel on the conversation `port` reaches, until `shutdown`.
@@ -75,10 +133,10 @@ impl Channels {
     }
 
     /// Tell the owner `text` on every channel that can; the names of those that did.
-    pub async fn deliver_notice(&self, text: &str) -> Vec<&'static str> {
+    pub async fn deliver_notice(&self, text: &str, wechat_only: bool) -> Vec<&'static str> {
         let mut told = Vec::new();
         for channel in &self.0 {
-            if channel.deliver_notice(text).await {
+            if (!wechat_only || channel.name() == wechat::NAME) && channel.deliver_notice(text).await {
                 told.push(channel.name());
             }
         }

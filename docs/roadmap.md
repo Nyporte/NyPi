@@ -302,6 +302,8 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 63. Fail-closed state sync, verified and recoverable hub moves, macOS process identity and background harness discovery (D164). | A3, A4, A7, B6 | done |
 | 64. Rebuildable vault search, indexed trace and workspace lookups, reconnect baselines, goal-grouped open work, archived round reports, evidence and accepted specialist lessons (D165). | A1, A4, A5, B6 | done |
 | 65. ACP Principal native tools, scoped approval and recorded dispatch, protected shell operands, startup-only recovery of accepted schedules and ledger titles on report cards (D166). | A1, A4, A5, A7, B2 | done |
+| 66. Fleet Overview, local and remote node samples, ACP sessions, attributed API spend and conditional cancellation of blocked work (D167). | A1, A4, A5, B2 | implemented |
+| 67. Live owner-bound WeChat login, persistent reply window and ordered secret-backed WeCom or ServerChan fallback (D168, D169). | A3, A5, B6 | implemented; provider account confirmation and handset delivery require the user's account |
 
 ## Open items
 

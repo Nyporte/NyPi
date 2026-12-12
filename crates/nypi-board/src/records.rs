@@ -136,6 +136,7 @@ pub fn graph(
         |task: &TaskRecord| !task.state.is_terminal() || pending.contains(&task.id.0) || history.contains(&task.id);
     let node = |task: &TaskRecord, depth: u32| TaskNode {
         id: task.id.0.clone(),
+        blocked_since: (task.state == nypi_core::ledger::TaskState::BlockedOnUser).then(|| task.heartbeat_at.clone()),
         goal: task.title(),
         state: standing(task.standing(&alive)),
         depth,
@@ -174,6 +175,113 @@ pub fn graph(
     tree
 }
 
+/// Shape a local or remote node report exactly once.
+fn device_card(
+    name: &str,
+    report: &nypi_node::proto::Report,
+    connected: bool,
+    since: String,
+    heartbeat: Option<String>,
+) -> DeviceCard {
+    DeviceCard {
+        role: nypi_board_proto::DeviceRole::Node,
+        policy: report.policy.map(|p| nypi_board_proto::FleetPolicy {
+            approval: match p.approval {
+                nypi_node::proto::DeviceApproval::Off => nypi_board_proto::FleetApproval::Off,
+                nypi_node::proto::DeviceApproval::Risky => nypi_board_proto::FleetApproval::Risky,
+                nypi_node::proto::DeviceApproval::All => nypi_board_proto::FleetApproval::All,
+            },
+            sandbox: p.sandbox,
+        }),
+        health: report.health.as_ref().map(|h| nypi_board_proto::FleetHealth {
+            load_one: h.load_one,
+            memory_bytes: h.memory_bytes,
+            available_memory: h.available_memory,
+            free_disk: h.free_disk,
+        }),
+        heartbeat,
+        hub_pid: None,
+        relayed: None,
+        name: name.to_owned(),
+        kind: Some(match report.identity.kind {
+            nypi_node::proto::DeviceKind::Computer => nypi_board_proto::MachineKind::Computer,
+            nypi_node::proto::DeviceKind::Android => nypi_board_proto::MachineKind::Android,
+            nypi_node::proto::DeviceKind::Iphone => nypi_board_proto::MachineKind::Iphone,
+        }),
+        system: report.identity.system.clone(),
+        version: report.identity.version.clone(),
+        // What the register last wrote is only true while the hub that wrote it runs.
+        connected,
+        since,
+        tools: report.tools.iter().map(|tool| tool.name.clone()).collect(),
+        paired: Vec::new(),
+        running: report.running.len() as u32,
+        harnesses: report
+            .harnesses
+            .iter()
+            .map(|harness| nypi_board_proto::HarnessBadge {
+                name: harness.name.clone(),
+                available: harness.available,
+                sessions: None,
+                profile: harness.profile.as_ref().map(|p| nypi_board_proto::ProfileFacts {
+                    installed: p.installed,
+                    enabled: p.enabled,
+                    model: p.model.clone(),
+                    thinking: p.thinking.clone(),
+                    fallback: p.fallback,
+                    checked_at: p.checked_at.clone(),
+                    signed_in: p.signed_in,
+                    passed: p.passed,
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// Combine the authenticated links, hub heartbeat and node register for the board.
+pub fn fleet(paths: &nypi_core::config::Paths, now: DateTime<Utc>) -> Vec<DeviceCard> {
+    let alive = nypi_hub::daemon::alive(paths, now);
+    let beat = nypi_hub::daemon::heartbeat(paths);
+    let mut peers = nypi_mesh::pairing::Peers::open(paths).list();
+    let mut register = nypi_hub::nodes::read_register(paths);
+    // The hub keeps its own personal peer for handover. It may still have its former node name.
+    if let Some(id) = beat.as_ref().and_then(|b| b.instance_id.as_ref()).filter(|id| !id.is_empty()) {
+        peers.retain(|_, peer| {
+            if peer.instance_id == *id && peer.kind == nypi_mesh::pairing::PeerKind::Machine {
+                register.remove(&peer.name);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let mut cards = devices(&register, &peers, alive);
+    if alive {
+        for link in nypi_hub::daemon::links_up(paths) {
+            if link.purpose == nypi_mesh::pairing::Purpose::Node
+                && let Some(card) = cards.iter_mut().find(|c| c.name == link.name)
+            {
+                card.relayed = Some(link.path == nypi_hub::daemon::Via::Relayed);
+            }
+        }
+    }
+    if let Some(beat) = beat
+        && let Some(report) = beat.local
+    {
+        let mut local = device_card(&report.identity.name, &report, alive, beat.started, Some(beat.beat));
+        local.role = nypi_board_proto::DeviceRole::Hub;
+        local.hub_pid = Some(beat.pid);
+        cards.insert(0, local);
+    }
+    for card in &mut cards {
+        let device = card.hub_pid.is_none().then_some(card.name.as_str());
+        for harness in &mut card.harnesses {
+            harness.sessions = Some(nypi_core::acp_worker::OpenSession::count(&paths.home, device, &harness.name));
+        }
+    }
+    cards
+}
+
 /// The hub's devices, from its register and its record of who is paired as what.
 pub fn devices(
     register: &BTreeMap<String, nypi_hub::nodes::Known>,
@@ -182,39 +290,36 @@ pub fn devices(
 ) -> Vec<DeviceCard> {
     let mut cards: Vec<DeviceCard> = register
         .iter()
-        .map(|(name, known)| DeviceCard {
-            name: name.clone(),
-            kind: format!("{:?}", known.report.identity.kind).to_lowercase(),
-            system: known.report.identity.system.clone(),
-            version: known.report.identity.version.clone(),
-            // What the register last wrote is only true while the hub that wrote it runs.
-            connected: known.connected && hub_running,
-            since: known.since.clone(),
-            tools: known.report.tools.iter().map(|tool| tool.name.clone()).collect(),
-            paired: Vec::new(),
-            running: known.report.running.len() as u32,
-            harnesses: known
-                .report
-                .harnesses
-                .iter()
-                .map(|harness| nypi_board_proto::HarnessBadge {
-                    name: harness.name.clone(),
-                    available: harness.available,
-                })
-                .collect(),
+        .map(|(name, known)| {
+            device_card(
+                name,
+                &known.report,
+                known.connected && hub_running,
+                known.since.clone(),
+                known.heartbeat.clone(),
+            )
         })
         .collect();
     for peer in peers.values() {
         // What it was admitted as (decision D93): personal, exec-only, or a browser.
         let role = match peer.kind {
-            nypi_mesh::pairing::PeerKind::Browser => "browser".to_string(),
-            nypi_mesh::pairing::PeerKind::Machine => peer.trust.label().to_string(),
+            nypi_mesh::pairing::PeerKind::Browser => nypi_board_proto::DeviceAdmission::Browser,
+            nypi_mesh::pairing::PeerKind::Machine => match peer.trust {
+                nypi_mesh::pairing::Trust::Personal => nypi_board_proto::DeviceAdmission::Personal,
+                nypi_mesh::pairing::Trust::ExecOnly => nypi_board_proto::DeviceAdmission::ExecOnly,
+            },
         };
         match cards.iter_mut().find(|card| card.name == peer.name) {
             Some(card) => card.paired.push(role),
             // Admitted, and never connected as a node: a browser, or a node not started yet.
             None => cards.push(DeviceCard {
+                role: if peer.kind == nypi_mesh::pairing::PeerKind::Browser {
+                    nypi_board_proto::DeviceRole::Interface
+                } else {
+                    nypi_board_proto::DeviceRole::Node
+                },
                 name: peer.name.clone(),
+                system: peer.system.clone(),
                 since: peer.paired_at.clone(),
                 paired: vec![role],
                 ..Default::default()
@@ -667,6 +772,8 @@ mod tests {
         );
 
         let report = nypi_node::proto::Report {
+            health: None,
+            policy: None,
             relay: false,
             identity: nypi_node::proto::Identity {
                 name: "mini".into(),
@@ -679,12 +786,14 @@ mod tests {
             running: vec!["c-1".into()],
             harnesses: vec![
                 nypi_node::proto::HarnessDeclaration {
+                    profile: None,
                     name: "agy".into(),
                     protocol: "acp".into(),
                     available: true,
                     mcp_transport: None,
                 },
                 nypi_node::proto::HarnessDeclaration {
+                    profile: None,
                     name: "codex".into(),
                     protocol: "acp".into(),
                     available: false,
@@ -692,8 +801,10 @@ mod tests {
                 },
             ],
         };
-        let register =
-            BTreeMap::from([("mini".to_string(), nypi_hub::nodes::Known { report, connected: true, since: at(3) })]);
+        let register = BTreeMap::from([(
+            "mini".to_string(),
+            nypi_hub::nodes::Known { report, heartbeat: None, connected: true, since: at(3) },
+        )]);
         use nypi_mesh::pairing::{Peer, PeerKind, Trust};
         let peer =
             |name: &str, trust, kind| Peer { name: name.into(), trust, kind, paired_at: at(60), ..Default::default() };
@@ -704,8 +815,12 @@ mod tests {
         let cards = devices(&register, &peers, true);
         assert_eq!(cards.len(), 2);
         assert_eq!((cards[0].name.as_str(), cards[0].connected, cards[0].running), ("mini", true, 1));
-        assert_eq!((cards[0].kind.as_str(), cards[0].paired.as_slice()), ("computer", &["personal".to_string()][..]));
-        assert_eq!((cards[1].name.as_str(), cards[1].paired.as_slice()), ("phone", &["browser".to_string()][..]));
+        assert_eq!(cards[0].kind, Some(nypi_board_proto::MachineKind::Computer));
+        assert_eq!(cards[0].paired, [nypi_board_proto::DeviceAdmission::Personal]);
+        assert_eq!(
+            (cards[1].name.as_str(), cards[1].paired.as_slice()),
+            ("phone", &[nypi_board_proto::DeviceAdmission::Browser][..])
+        );
         // The coding agents it hosts, and which can start (decision D111).
         let badges: Vec<(&str, bool)> = cards[0].harnesses.iter().map(|h| (h.name.as_str(), h.available)).collect();
         assert_eq!(badges, [("agy", true), ("codex", false)]);

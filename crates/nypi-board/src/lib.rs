@@ -300,11 +300,7 @@ impl Board {
                 planes
             },
             graph,
-            devices: records::devices(
-                &nypi_hub::nodes::read_register(&self.paths),
-                &nypi_mesh::pairing::Peers::open(&self.paths).list(),
-                nypi_hub::daemon::alive(&self.paths, now),
-            ),
+            devices: records::fleet(&self.paths, now),
         }
     }
 

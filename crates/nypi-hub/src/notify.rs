@@ -1,6 +1,6 @@
 //! Proactive reports (principles A3, B6): run results, stalls, unanswered approvals, and watchdog
 //! alerts reach the user out of band, so someone who walked away from the terminal still hears
-//! about them. Every notice goes to every configured channel: paired Telegram chats (send-only, so
+//! about them. Ordinary outlets receive each notice: paired Telegram chats (send-only, so
 //! it works beside a running bridge), desktop notifications, webhooks, and commands such as
 //! sendmail (`notify.channels`). What nobody is watching goes through the outbox first (`post`,
 //! decision D57): it is recorded before it is sent, sent again when no channel took it, and shown
@@ -16,14 +16,121 @@ use nypi_agent::AgentEvent;
 use nypi_core::config::{NotifyChannel, Paths, Settings, WebhookFormat, expand_secrets};
 use nypi_core::inspector::AlertLevel;
 use nypi_core::ledger::TaskId;
-use nypi_core::outbox::Outbox;
+use nypi_core::outbox::{Outbox, PushReceipt};
 use nypi_core::runtime::{RunOutcome, Runtime, RuntimeEvent};
 use nypi_core::status::StatusKind;
+use nypi_vault::secrets::{Handle, SecretStore};
 use serde_json::{Value, json};
 
 use crate::channels::Channels;
 use crate::channels::telegram::api::{Access, TelegramApi};
 use crate::records::{HubRecord, agent_event};
+
+/// Construct the provider's HTTP body without putting message content into the URL.
+fn webhook_request(
+    client: &reqwest::Client,
+    url: &str,
+    format: WebhookFormat,
+    title: &str,
+    text: &str,
+) -> reqwest::RequestBuilder {
+    match format {
+        WebhookFormat::Wecom => {
+            // WeCom accepts at most 2048 UTF-8 bytes. The outbox retains the complete notice.
+            let mut content = format!("{title}\n{text}");
+            if content.len() > 2048 {
+                let tail = "…（全文见 NyPi 发件箱）";
+                content.truncate(content.floor_char_boundary(2048 - tail.len()));
+                content.push_str(tail);
+            }
+            client.post(url).json(&json!({"msgtype":"text","text":{"content":content}}))
+        }
+        WebhookFormat::Serverchan => client.post(url).form(&[("title", "NyPi"), ("desp", text)]),
+        WebhookFormat::Slack => client.post(url).json(&json!({ "text": format!("*{title}*\n{text}") })),
+        WebhookFormat::Discord => client.post(url).json(&json!({ "content": format!("**{title}**\n{text}") })),
+        WebhookFormat::Json => client.post(url).json(&json!({ "title": title, "text": text, "source": "nypi" })),
+        WebhookFormat::Text => client.post(url).header("Title", title).body(text.to_string()),
+    }
+}
+
+/// Fallbacks store only handles. Their fixed HTTPS destinations are constructed at dispatch and
+/// never formatted into a diagnostic, even if the service echoes its request in an error.
+struct WechatFallback {
+    format: WebhookFormat,
+    key: Option<Handle>,
+}
+
+impl WechatFallback {
+    fn configured(settings: &Settings) -> Vec<Self> {
+        settings
+            .notify
+            .channels
+            .iter()
+            .filter_map(|channel| {
+                let NotifyChannel::Webhook { url, format, headers, key_secret } = channel else { return None };
+                if !matches!(format, WebhookFormat::Wecom | WebhookFormat::Serverchan) {
+                    return None;
+                }
+                let key = key_secret
+                    .as_deref()
+                    .filter(|name| name.starts_with("cred://") && url.is_empty() && headers.is_empty())
+                    .and_then(|name| Handle::parse(name).ok());
+                Some(Self { format: *format, key })
+            })
+            .collect()
+    }
+
+    fn name(&self) -> &'static str {
+        if self.format == WebhookFormat::Wecom { "WeCom" } else { "ServerChan" }
+    }
+
+    /// Restrict the key to one opaque provider identifier, including on ServerChan's URL path.
+    fn request(
+        &self,
+        client: &reqwest::Client,
+        home: &Path,
+        title: &str,
+        text: &str,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let handle =
+            self.key.as_ref().ok_or_else(|| anyhow::anyhow!("configure only a cred:// keySecret for this webhook"))?;
+        let key = SecretStore::open(home)
+            .and_then(|store| store.get(handle))
+            .map_err(|_| anyhow::anyhow!("cannot read the webhook key"))?
+            .ok_or_else(|| anyhow::anyhow!("webhook key is missing"))?;
+        let key = key.expose();
+        anyhow::ensure!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "invalid webhook key"
+        );
+        let url = if self.format == WebhookFormat::Wecom {
+            format!("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}")
+        } else {
+            format!("https://sctapi.ftqq.com/{key}.send")
+        };
+        Ok(webhook_request(client, &url, self.format, title, text))
+    }
+
+    /// Discard all provider prose and transport details including headers, reasons and request URLs.
+    async fn receipt(format: WebhookFormat, response: reqwest::Response) -> anyhow::Result<()> {
+        anyhow::ensure!(response.status().is_success(), "webhook returned HTTP {}", response.status().as_u16());
+        let (bytes, over) = nypi_core::tools::body::read_limited(response, 16 << 10)
+            .await
+            .map_err(|_| anyhow::anyhow!("webhook response failed"))?;
+        anyhow::ensure!(!over && webhook_accepted(format, &bytes), "webhook did not accept the notice");
+        Ok(())
+    }
+}
+
+/// Both providers can reject a message in an HTTP 200 response.
+fn webhook_accepted(format: WebhookFormat, bytes: &[u8]) -> bool {
+    let field = match format {
+        WebhookFormat::Wecom => "errcode",
+        WebhookFormat::Serverchan => "code",
+        _ => return false,
+    };
+    serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v[field].as_i64()) == Some(0)
+}
 
 /// How often front ends check for stalls.
 pub const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(15);
@@ -59,7 +166,8 @@ impl Channel {
             }
             Channel::Desktop => "desktop notification".into(),
             Channel::Webhook { url, format, .. } => {
-                let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("?");
+                let parsed = reqwest::Url::parse(url).ok();
+                let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("?");
                 format!("webhook to {host} ({format:?})")
             }
             Channel::Command { command, .. } => format!("command {}", command.first().cloned().unwrap_or_default()),
@@ -94,16 +202,20 @@ impl Outlets {
     }
 
     /// Offer `text` to the channels: those that took it.
-    async fn deliver(&self, text: &str) -> Sent {
+    async fn deliver(&self, text: &str, wechat_only: bool) -> Sent {
         let mut sent = Sent::default();
         if let Some(channels) = self.current() {
-            sent.delivered = channels.deliver_notice(text).await.into_iter().map(str::to_string).collect();
+            let accepted = channels.deliver_notice(text, wechat_only).await;
+            if accepted.contains(&crate::channels::wechat::NAME) {
+                sent.wechat_push = Some(PushReceipt::Accepted);
+            }
+            sent.delivered = accepted.into_iter().map(str::to_string).collect();
         }
         sent
     }
 }
 
-/// Sends every notice to every channel.
+/// Delivers notices to ordinary outlets and chooses one route to WeChat.
 pub struct Notifier {
     label: String,
     /// The NyPi home.
@@ -111,6 +223,12 @@ pub struct Notifier {
     /// The channels the hub runs, offered each notice first.
     outlets: Outlets,
     channels: Vec<Channel>,
+    /// Keep unavailable fallbacks in their configured order so an unaccepted notice stays owed.
+    fallbacks: Vec<WechatFallback>,
+    /// Standalone senders ask the daemon to try its primary channel first.
+    use_hub_wechat: bool,
+    /// Running hubs pick up user edits to the fallback list at their next notice.
+    live_fallbacks: Option<nypi_core::config::KeptSettings>,
     /// Channels that could not be set up, for `nypi notify test`.
     pub problems: Vec<String>,
     /// One client for every webhook notice, so its connections and TLS sessions are reused.
@@ -146,21 +264,27 @@ impl Notifier {
 
     pub fn from_settings(settings: &Settings, paths: &Paths, cwd: &Path, telegram: bool) -> Option<Self> {
         let notifier = Self::build(settings, paths, cwd, telegram);
-        (!notifier.channels.is_empty()).then_some(notifier)
+        notifier.reaches_anything().then_some(notifier)
     }
 
     /// The notifier of a hub's runtime: its own channels, after the channels the hub runs, which
     /// it always has, even with no channel of its own.
     pub fn of_hub(runtime: &Runtime, outlets: &Outlets) -> Self {
-        Self::build(&runtime.settings, &runtime.paths, &runtime.cwd, true).with_outlets(outlets)
+        let mut notifier = Self::build(&runtime.settings, &runtime.paths, &runtime.cwd, true).with_outlets(outlets);
+        notifier.live_fallbacks = Some(nypi_core::config::KeptSettings::home(&runtime.paths));
+        notifier
     }
 
     /// No channel of its own: only those the hub runs.
-    pub fn of_outlets(paths: &Paths, outlets: Outlets) -> Self {
+    #[cfg(test)]
+    pub(crate) fn of_outlets(paths: &Paths, outlets: Outlets) -> Self {
         Notifier {
             label: String::new(),
             home: paths.home.clone(),
             outlets,
+            fallbacks: Vec::new(),
+            use_hub_wechat: false,
+            live_fallbacks: None,
             channels: Vec::new(),
             problems: Vec::new(),
             client: webhook_client(),
@@ -175,7 +299,10 @@ impl Notifier {
 
     /// Whether a notice has anywhere to go.
     pub fn reaches_anything(&self) -> bool {
-        !self.channels.is_empty() || self.outlets.current().is_some()
+        !self.channels.is_empty()
+            || !self.fallbacks.is_empty()
+            || self.use_hub_wechat
+            || self.outlets.current().is_some()
     }
 
     /// Every channel that could be set up, and what went wrong with the others.
@@ -185,6 +312,9 @@ impl Notifier {
             label: format!("{} · {place}", settings.agent_name),
             home: paths.home.clone(),
             outlets: Outlets::default(),
+            fallbacks: WechatFallback::configured(settings),
+            use_hub_wechat: settings.channels.wechat.enabled,
+            live_fallbacks: None,
             channels: Vec::new(),
             problems: Vec::new(),
             client: webhook_client(),
@@ -206,7 +336,14 @@ impl Notifier {
         for config in &settings.notify.channels {
             match config {
                 NotifyChannel::Desktop => notifier.channels.push(Channel::Desktop),
-                NotifyChannel::Webhook { url, format, headers } => {
+                NotifyChannel::Webhook { url, format, headers, key_secret } => {
+                    if matches!(format, WebhookFormat::Wecom | WebhookFormat::Serverchan) {
+                        continue;
+                    }
+                    if url.is_empty() || key_secret.is_some() {
+                        notifier.problems.push("webhook needs a URL".into());
+                        continue;
+                    }
                     let expanded = expand_secrets(url).and_then(|url| {
                         let headers = headers
                             .iter()
@@ -234,7 +371,10 @@ impl Notifier {
     pub fn channels(&self) -> Vec<String> {
         let running = self.outlets.current().map(|channels| channels.names()).unwrap_or_default();
         let running = running.into_iter().filter(|name| *name != "webhook").map(str::to_string);
-        running.chain(self.own().map(Channel::describe)).collect()
+        running
+            .chain(self.own().map(Channel::describe))
+            .chain(self.fallbacks.iter().map(|f| f.name().to_owned()))
+            .collect()
     }
 
     /// The notifier's own channels, without a Telegram the hub's channel already carries.
@@ -243,16 +383,30 @@ impl Notifier {
         self.channels.iter().filter(move |channel| !(telegram_runs && matches!(channel, Channel::Telegram { .. })))
     }
 
-    /// Send `text` everywhere. Returns one message per channel that failed; callers that run
+    /// Deliver `text` to the configured outlets. Returns one message per channel that failed; callers that run
     /// in a terminal UI ignore them rather than print over the screen.
     pub async fn send(&self, text: &str) -> Vec<String> {
         self.send_all(text).await.failed
     }
 
-    /// Send `text` everywhere and say which channels took it. It is scrubbed first, as the
+    /// Send `text` and say which channels took it. It is scrubbed first, as the
     /// secret store reads now: a notice leaves the machine whole, and a run's report or an error
     /// may quote what a tool saw.
     pub async fn send_all(&self, text: &str) -> Sent {
+        self.deliver(text, false).await
+    }
+
+    /// Once ordinary outlets have taken the notice, retry the outstanding WeChat delivery.
+    async fn deliver(&self, text: &str, push_only: bool) -> Sent {
+        self.deliver_with(text, push_only, reqwest::RequestBuilder::send).await
+    }
+
+    /// Send a provider request through the supplied transport. Tests exercise the same URI,
+    /// body, receipt parsing and fallback order without contacting a provider.
+    async fn deliver_with<F>(&self, text: &str, push_only: bool, post: impl Fn(reqwest::RequestBuilder) -> F) -> Sent
+    where
+        F: Future<Output = reqwest::Result<reqwest::Response>>,
+    {
         let text = &nypi_core::shared::live_scrubber(&self.home).scrub(text);
         // The channels the hub runs first; the hub's Telegram channel is the one that reaches
         // Telegram there, never a second, send-only one.
@@ -260,15 +414,54 @@ impl Notifier {
             true => text.to_string(),
             false => format!("[{}] {text}", self.label),
         };
-        let mut sent = self.outlets.deliver(&labelled).await;
-        for channel in self.own() {
-            match tokio::time::timeout(SEND_TIMEOUT, self.send_one(channel, text))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
-            {
-                Ok(()) => sent.delivered.push(channel.describe()),
-                Err(error) => sent.failed.push(format!("{}: {error:#}", channel.describe())),
+        // An already heard notice needs only a WeChat receipt. Try ClawBot again on each retry:
+        // the owner may have reopened the window while the webhook was unavailable.
+        let mut sent = self.outlets.deliver(&labelled, push_only).await;
+        if self.use_hub_wechat
+            && self.outlets.current().is_none()
+            && crate::channels::wechat::via_hub(&Paths { home: self.home.clone() }, &labelled).await
+        {
+            sent.delivered.push(crate::channels::wechat::NAME.into());
+            sent.wechat_push = Some(PushReceipt::Accepted);
+        }
+        let global = self.live_fallbacks.as_ref().map(|settings| settings.now(crate::daemon::log));
+        let primary_enabled = global.as_ref().map_or(self.use_hub_wechat, |s| s.channels.wechat.enabled);
+        let live = global.as_ref().map(WechatFallback::configured);
+        let fallbacks = live.as_deref().unwrap_or(&self.fallbacks);
+        let title = format!("NyPi · {}", self.label);
+        if sent.wechat_push != Some(PushReceipt::Accepted) {
+            for fallback in fallbacks {
+                sent.wechat_push = Some(PushReceipt::Pending);
+                let send = async {
+                    let request = fallback.request(&self.client, &self.home, &title, text)?;
+                    let response = post(request).await.map_err(|_| anyhow::anyhow!("webhook connection failed"))?;
+                    WechatFallback::receipt(fallback.format, response).await
+                };
+                match send.await {
+                    Ok(()) => {
+                        sent.delivered.push(fallback.name().into());
+                        sent.wechat_push = Some(PushReceipt::Accepted);
+                        break;
+                    }
+                    Err(error) => sent.failed.push(format!("{}: {error}", fallback.name())),
+                }
             }
+        }
+        if !push_only {
+            for channel in self.own() {
+                match tokio::time::timeout(SEND_TIMEOUT, self.send_one(channel, text))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+                {
+                    Ok(()) => sent.delivered.push(channel.describe()),
+                    Err(error) => sent.failed.push(format!("{}: {error:#}", channel.describe())),
+                }
+            }
+        }
+        if sent.delivered.is_empty() && sent.wechat_push.is_none() && primary_enabled && !push_only {
+            // A bound channel can reopen after a long absence, even if it is the only outlet.
+            sent.wechat_push = Some(PushReceipt::Pending);
+            sent.failed.push("WeChat could not deliver the notice".into());
         }
         sent
     }
@@ -293,20 +486,11 @@ impl Notifier {
             Channel::Desktop => desktop(&self.home, &title, text).await,
             Channel::Webhook { url, format, headers } => {
                 let client = &self.client;
-                let mut request = match format {
-                    WebhookFormat::Slack => client.post(url).json(&json!({ "text": format!("*{title}*\n{text}") })),
-                    WebhookFormat::Discord => {
-                        client.post(url).json(&json!({ "content": format!("**{title}**\n{text}") }))
-                    }
-                    WebhookFormat::Json => {
-                        client.post(url).json(&json!({ "title": title, "text": text, "source": "nypi" }))
-                    }
-                    WebhookFormat::Text => client.post(url).header("Title", title.clone()).body(text.to_string()),
-                };
+                let mut request = webhook_request(client, url, *format, &title, text);
                 for (key, value) in headers {
                     request = request.header(key, value);
                 }
-                let response = request.send().await?;
+                let response = request.send().await.map_err(|_| anyhow::anyhow!("webhook connection failed"))?;
                 if !response.status().is_success() {
                     anyhow::bail!("HTTP {}", response.status());
                 }
@@ -530,6 +714,7 @@ pub fn place(cwd: &Path) -> String {
 /// The outcome of one round of sending.
 #[derive(Default, Debug)]
 pub struct Sent {
+    wechat_push: Option<PushReceipt>,
     pub delivered: Vec<String>,
     pub failed: Vec<String>,
 }
@@ -545,7 +730,7 @@ pub struct Notice<'a> {
     pub shown_in: Option<&'a str>,
 }
 
-/// Record a notice in the outbox, then send it to every channel (decision D57). The record
+/// Record a notice in the outbox, then offer it to the configured outlets (decisions D57, D169). The record
 /// comes first, so a process that dies mid-send, a channel that fails, or having no channel at
 /// all leaves the notice open instead of lost. Returns the channels that failed.
 pub async fn post(paths: &Paths, notifier: Option<&Notifier>, notice: Notice<'_>) -> Vec<String> {
@@ -560,17 +745,9 @@ pub(crate) async fn send_queued(
     id: Option<&str>,
     text: &str,
 ) -> Vec<String> {
-    let sent = match notifier {
-        Some(notifier) => notifier.send_all(text).await,
-        // Nowhere to send it from here: it waits in the outbox for a process that has.
-        None => Sent::default(),
-    };
-    if let Some(id) = id
-        && (!sent.delivered.is_empty() || !sent.failed.is_empty())
-    {
-        let _ = Outbox::new(paths.outbox()).record_attempt(id, sent.delivered, sent.failed.clone());
-    }
-    sent.failed
+    let Some(notifier) = notifier else { return Vec::new() };
+    let Some(id) = id else { return notifier.send(text).await };
+    deliver_recorded(paths, &Outbox::new(paths.outbox()), notifier, id).await.failed
 }
 
 /// The outbox's part of `post`: record a notice and send it nowhere, for a process that has no
@@ -607,6 +784,23 @@ async fn compact(paths: &Paths) {
     }
 }
 
+/// A supervisor and a hub can both see the same fresh outbox entry. A concurrent sender leaves
+/// its entry queued while this round reads the receipt, dispatches and records the outcome.
+async fn deliver_recorded(paths: &Paths, outbox: &Outbox, notifier: &Notifier, id: &str) -> Sent {
+    let Some(_round) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/outbox-send.lock")) else {
+        return Sent::default();
+    };
+    let Some(notice) = outbox.notice(id).filter(|n| n.retry_due(chrono::Utc::now())) else {
+        return Sent::default();
+    };
+    let pending = notice.wechat_push == Some(PushReceipt::Pending);
+    let heard = !notice.delivered.is_empty() || notice.seen_by.is_some();
+    let sent = notifier.deliver(&notice.text, pending && heard).await;
+    let push = sent.wechat_push.or_else(|| pending.then_some(PushReceipt::Removed));
+    let _ = outbox.record_attempt(id, sent.delivered.clone(), sent.failed.clone(), push);
+    sent
+}
+
 /// Send the open notices that are due again, and keep the outbox from growing for ever. Returns
 /// how many a channel took this time.
 pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
@@ -616,9 +810,8 @@ pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
     let now = chrono::Utc::now();
     let mut reached = 0;
     for notice in outbox.open().into_iter().filter(|n| n.retry_due(now)) {
-        let sent = notifier.send_all(&notice.text).await;
+        let sent = deliver_recorded(paths, &outbox, notifier, &notice.id).await;
         reached += usize::from(!sent.delivered.is_empty());
-        let _ = outbox.record_attempt(&notice.id, sent.delivered, sent.failed);
     }
     reached
 }
@@ -627,7 +820,7 @@ pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
 /// when it opens, so being away never means not being told.
 pub fn missed(paths: &Paths, front_end: &str) -> Vec<nypi_core::outbox::Notice> {
     let outbox = Outbox::new(paths.outbox());
-    let open = outbox.open();
+    let open: Vec<_> = outbox.open().into_iter().filter(|n| n.delivered.is_empty() && n.seen_by.is_none()).collect();
     for notice in &open {
         let _ = outbox.mark_seen(&notice.id, front_end);
     }
@@ -681,24 +874,26 @@ pub fn level_of(outcome: &RunOutcome) -> AlertLevel {
 
 /// What `nypi notify test` reports: channels, problems, and a test notice's result.
 pub async fn test(settings: &Settings, paths: &Paths, cwd: &Path, text: &str) -> i32 {
-    let notifier = Notifier::build(settings, paths, cwd, true);
+    let mut notifier = Notifier::build(settings, paths, cwd, true);
+    // This explicit provider setup test exercises the fallback even during an open reply window.
+    notifier.use_hub_wechat = notifier.fallbacks.is_empty() && notifier.use_hub_wechat;
     for problem in &notifier.problems {
         println!("not set up: {problem}");
     }
-    if notifier.channels.is_empty() {
-        println!("No notification channel is set up. Add one to notify.channels in settings, for example:");
-        println!("  \"notify\": {{ \"channels\": [ {{ \"type\": \"desktop\" }} ] }}");
+    if !notifier.reaches_anything() {
+        println!("No notification channel is set up. Configure notify.channels first.");
         return 1;
     }
-    let failures = notifier.send(text).await;
-    for channel in notifier.channels() {
-        let failed = failures.iter().find(|f| f.starts_with(&channel));
-        match failed {
-            Some(failure) => println!("FAILED  {failure}"),
-            None => println!("sent    {channel}"),
-        }
+    // A diagnostic checks the configured fallback directly. Report actual attempts: a second
+    // provider skipped after acceptance must never be printed as a successful delivery.
+    let sent = notifier.send_all(text).await;
+    for channel in &sent.delivered {
+        println!("sent    {channel}");
     }
-    i32::from(!failures.is_empty())
+    for failure in &sent.failed {
+        println!("FAILED  {failure}");
+    }
+    i32::from(!sent.failed.is_empty())
 }
 
 /// The report for a finished run.
@@ -1038,6 +1233,158 @@ mod channel_tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// A bound channel can lose or regain its reply window between two outbox attempts.
+    struct Primary(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl crate::channels::Channel for Primary {
+        fn name(&self) -> &'static str {
+            crate::channels::wechat::NAME
+        }
+        async fn run(self: Arc<Self>, _: crate::daemon::Port, stop: tokio_util::sync::CancellationToken) {
+            stop.cancelled().await;
+        }
+        async fn deliver_notice(&self, _: &str) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn wechat_uses_one_route_and_keeps_keys_out_of_receipts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().into() };
+        let store = SecretStore::open(&paths.home).unwrap();
+        for (handle, key) in [("channels/wecom", "fixture-robot-key"), ("channels/serverchan", "fixture-send-key")] {
+            store.set(&Handle::parse(handle).unwrap(), key).unwrap();
+        }
+        let settings: Settings = serde_json::from_value(json!({"notify":{"telegram":false,"channels":[
+            {"type":"webhook","format":"wecom","keySecret":"cred://channels/wecom"},
+            {"type":"webhook","format":"serverchan","keySecret":"cred://channels/serverchan"}
+        ]}}))
+        .unwrap();
+        let primary = Arc::new(Primary(AtomicBool::new(true)));
+        let outlets = Outlets::default();
+        outlets.set(Channels::of(vec![primary.clone()]));
+        let build = || Notifier::build(&settings, &paths, dir.path(), false).with_outlets(&outlets);
+        let notifier = build();
+        let calls = Mutex::new(Vec::new());
+        let wecom_accepts = AtomicBool::new(false);
+        let serverchan_accepts = AtomicBool::new(true);
+        let transport = |builder: reqwest::RequestBuilder| {
+            let request = builder.build().unwrap();
+            let url = request.url();
+            let body = request.body().unwrap().as_bytes().unwrap();
+            let reply = match url.host_str().unwrap() {
+                "qyapi.weixin.qq.com" => {
+                    assert_eq!(
+                        (url.scheme(), url.path(), url.query()),
+                        ("https", "/cgi-bin/webhook/send", Some("key=fixture-robot-key"))
+                    );
+                    let content: Value = serde_json::from_slice(body).unwrap();
+                    assert!(!content["text"]["content"].as_str().unwrap().contains("fixture-robot-key"));
+                    calls.lock().unwrap().push("wecom");
+                    if wecom_accepts.load(Ordering::SeqCst) {
+                        json!({"errcode":0})
+                    } else {
+                        json!({"errcode":42,"errmsg":format!("rejected {url}")})
+                    }
+                }
+                "sctapi.ftqq.com" => {
+                    assert_eq!((url.scheme(), url.path(), url.query()), ("https", "/fixture-send-key.send", None));
+                    assert!(!String::from_utf8_lossy(body).contains("fixture-robot-key"));
+                    calls.lock().unwrap().push("serverchan");
+                    if serverchan_accepts.load(Ordering::SeqCst) {
+                        json!({"code":0})
+                    } else {
+                        json!({"code":9,"message":format!("rejected {url}")})
+                    }
+                }
+                _ => panic!("unexpected provider"),
+            };
+            std::future::ready(Ok(hyper::Response::new(reply.to_string()).into()))
+        };
+        let send = "Notice with fixture-robot-key in reported output";
+        let result = notifier.deliver_with(send, false, &transport).await;
+        assert_eq!(result.delivered, ["wechat"]);
+        assert_eq!(result.wechat_push, Some(PushReceipt::Accepted));
+        assert!(calls.lock().unwrap().is_empty());
+
+        primary.0.store(false, Ordering::SeqCst);
+        let result = notifier.deliver_with(send, false, &transport).await;
+        assert_eq!(result.delivered, ["ServerChan"]);
+        assert_eq!(calls.lock().unwrap().drain(..).collect::<Vec<_>>(), ["wecom", "serverchan"]);
+        wecom_accepts.store(true, Ordering::SeqCst);
+        let result = notifier.deliver_with(send, false, &transport).await;
+        assert_eq!(result.delivered, ["WeCom"]);
+        assert_eq!(calls.lock().unwrap().drain(..).collect::<Vec<_>>(), ["wecom"]);
+
+        // Two HTTP successes with business errors do not close the notice. Reopening the
+        // window after restart satisfies it without re-sending through either webhook.
+        wecom_accepts.store(false, Ordering::SeqCst);
+        serverchan_accepts.store(false, Ordering::SeqCst);
+        let result = notifier.deliver_with(send, false, &transport).await;
+        assert_eq!(result.wechat_push, Some(PushReceipt::Pending));
+        let outbox = Outbox::new(paths.outbox());
+        let id = outbox.queue(AlertLevel::Notice, "test", "pending", None).unwrap();
+        outbox.record_attempt(&id, result.delivered, result.failed, result.wechat_push).unwrap();
+        assert!(Outbox::new(paths.outbox()).open().iter().any(|n| n.id == id));
+        let recorded = std::fs::read_to_string(paths.outbox()).unwrap();
+        for private in ["fixture-robot-key", "fixture-send-key", "https://", "rejected"] {
+            assert!(!recorded.contains(private));
+            assert!(!format!("{settings:?}").contains(private));
+        }
+        calls.lock().unwrap().clear();
+        primary.0.store(true, Ordering::SeqCst);
+        let result = build().deliver_with("pending", true, &transport).await;
+        outbox.record_attempt(&id, result.delivered, result.failed, result.wechat_push).unwrap();
+        assert!(outbox.open().is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Rotating a key takes effect at the next dispatch using the same notifier.
+        store.set(&Handle::parse("channels/serverchan").unwrap(), "second-fixture").unwrap();
+        let rotated =
+            notifier.fallbacks[1].request(&notifier.client, dir.path(), "NyPi", "ok").unwrap().build().unwrap();
+        assert_eq!(rotated.url().path(), "/second-fixture.send");
+        let invalid: Settings = serde_json::from_value(json!({"notify":{"channels":[{
+            "type":"webhook","format":"wecom","keySecret":"mistaken-raw-value"
+        }]}}))
+        .unwrap();
+        let result = Notifier::build(&invalid, &paths, dir.path(), false).send_all("test").await;
+        assert_eq!(result.wechat_push, Some(PushReceipt::Pending));
+        assert!(!result.failed[0].contains("mistaken-raw-value"));
+    }
+
+    #[test]
+    fn wechat_webhooks_use_the_provider_payload_and_business_acknowledgement() {
+        let client = webhook_client();
+        let body = |format| {
+            let r = webhook_request(&client, "https://push.example.com/notice", format, "NyPi", "提醒 & done")
+                .build()
+                .unwrap();
+            r.body().unwrap().as_bytes().unwrap().to_vec()
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body(WebhookFormat::Wecom)).unwrap(),
+            json!({"msgtype":"text","text":{"content":"NyPi\n提醒 & done"}})
+        );
+        let private = NotifyChannel::Webhook {
+            key_secret: None,
+            url: "https://example.com/private-fixture".into(),
+            format: WebhookFormat::Wecom,
+            headers: BTreeMap::from([("X-Test".into(), "header-fixture".into())]),
+        };
+        assert!(!format!("{private:?}").contains("fixture"));
+        let form = String::from_utf8(body(WebhookFormat::Serverchan)).unwrap();
+        assert!(form.starts_with("title=NyPi&desp=") && form.contains("%26"));
+        for (format, field) in [(WebhookFormat::Wecom, "errcode"), (WebhookFormat::Serverchan, "code")] {
+            assert!(webhook_accepted(format, &serde_json::to_vec(&json!({field:0})).unwrap()));
+            for bad in [json!({field:1}), json!({}), json!({field:"0"})] {
+                assert!(!webhook_accepted(format, &serde_json::to_vec(&bad).unwrap()));
+            }
+        }
+    }
+
     /// Accept requests and keep each one's head and body.
     async fn mock() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1085,11 +1432,13 @@ mod channel_tests {
         settings.notify.telegram = false;
         settings.notify.channels = vec![
             NotifyChannel::Webhook {
+                key_secret: None,
                 url: format!("{base}/slack"),
                 format: WebhookFormat::Slack,
                 headers: BTreeMap::new(),
             },
             NotifyChannel::Webhook {
+                key_secret: None,
                 url: format!("{base}/ntfy"),
                 format: WebhookFormat::Text,
                 headers: BTreeMap::new(),
@@ -1099,6 +1448,7 @@ mod channel_tests {
                 stdin: Some("Subject: {title}\n\n{text}\n".into()),
             },
             NotifyChannel::Webhook {
+                key_secret: None,
                 url: "https://hooks.example/${NYPI_TEST_UNSET_WEBHOOK_SECRET}".into(),
                 format: WebhookFormat::Slack,
                 headers: BTreeMap::new(),
@@ -1159,7 +1509,8 @@ mod channel_tests {
         let mut settings = Settings::default();
         settings.notify.telegram = false;
         let headers = BTreeMap::from([("X-Token".to_string(), "for this webhook alone".to_string())]);
-        settings.notify.channels = vec![NotifyChannel::Webhook { url, format: WebhookFormat::Json, headers }];
+        settings.notify.channels =
+            vec![NotifyChannel::Webhook { url, key_secret: None, format: WebhookFormat::Json, headers }];
         let notifier = Notifier::from_settings(&settings, &paths, Path::new("/"), false).unwrap();
         let sent = notifier.send_all("Done: the deploy finished.").await;
         assert!(sent.delivered.is_empty() && sent.failed[0].contains("307"), "{sent:?}");

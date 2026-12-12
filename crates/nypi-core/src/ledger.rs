@@ -720,6 +720,24 @@ impl Ledger {
         Ok(changed)
     }
 
+    /// A stale board action must never close work that resumed or became blocked again.
+    pub fn cancel_blocked(&self, id: TaskId, since: &str) -> std::io::Result<bool> {
+        let changed = self.tasks.append_with(|tasks| {
+            let same = tasks.0.get(&id).is_some_and(|t| t.state == TaskState::BlockedOnUser && t.heartbeat_at == since);
+            let event = same.then(|| LedgerEvent::State {
+                task: id.clone(),
+                at: now(),
+                state: TaskState::Cancelled,
+                note: "cancelled by the user".into(),
+            });
+            (event.into_iter().collect(), same)
+        })?;
+        if changed {
+            crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![id.0]);
+        }
+        Ok(changed)
+    }
+
     /// Look at every task, by id, without copying them. Only what was appended to the log since
     /// the last look is read. Unreadable lines (a crash mid-write) are skipped. `look` must not
     /// come back to the ledger.
@@ -1115,6 +1133,24 @@ mod tests {
         assert_eq!(own_brief("Count the files.\n\nDone when: listed\n"), "Count the files.\n\nDone when: listed");
         let alone = "You are carrying out a task for the user, and that is all.";
         assert_eq!(own_brief(alone), alone, "a paragraph with nothing after it is the brief");
+    }
+
+    #[test]
+    fn cancellation_only_closes_the_blocked_record_the_user_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().join("ledger.jsonl"));
+        let id = created(&ledger, 0);
+        let change = |state, at: &str| {
+            ledger.append(&LedgerEvent::State { task: id.clone(), at: at.into(), state, note: String::new() }).unwrap()
+        };
+        change(TaskState::BlockedOnUser, "first");
+        change(TaskState::Running, "second");
+        assert!(!ledger.cancel_blocked(id.clone(), "first").unwrap());
+        change(TaskState::BlockedOnUser, "third");
+        assert!(!ledger.cancel_blocked(id.clone(), "first").unwrap());
+        assert!(ledger.cancel_blocked(id.clone(), "third").unwrap());
+        assert!(!ledger.cancel_blocked(id.clone(), "third").unwrap());
+        assert_eq!(ledger.get(&id).unwrap().state, TaskState::Cancelled);
     }
 
     fn created(ledger: &Ledger, pid: u32) -> TaskId {

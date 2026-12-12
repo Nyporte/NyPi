@@ -85,6 +85,10 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
             };
             return eval::run(&Paths::discover(), scenarios, options, *as_json).await;
         }
+        Some(Command::WechatLogin) => {
+            nypi_hub::channels::wechat::login(&Paths::discover()).await?;
+            return Ok(0);
+        }
         Some(Command::Notify { action: NotifyCommand::Test { text } }) => {
             let paths = Paths::discover();
             // Env files hold webhook secrets and the bot token.

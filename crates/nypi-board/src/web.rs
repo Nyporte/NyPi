@@ -538,6 +538,7 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
                 read_planes(&board, move |paths| Ok(super::traces::detail(&reads, paths, &id, &live, &secrets)?)).await;
             found(&board, detail, "no such trace")
         }
+        (&Method::GET, "/api/overview") => answer(&board, read_through(&board, super::settings::overview).await),
         (&Method::GET, "/api/telemetry") => {
             let days = param(&query, "days").and_then(|n| n.parse().ok()).unwrap_or(7u32).clamp(1, 30);
             let dropped = board.hub.dropped();
@@ -748,6 +749,16 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
         Action::Deny { id, reason } => {
             let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
             result(board.hub.answer(&id, false, reason), Outcome::Denied, Outcome::Gone)
+        }
+        Action::CancelBlocked { task, since } => {
+            let ledger = nypi_core::ledger::Ledger::new(board.paths.ledger());
+            match tokio::task::spawn_blocking(move || ledger.cancel_blocked(nypi_core::ledger::TaskId(task), &since))
+                .await
+            {
+                Ok(Ok(true)) => ActionResult::done(Outcome::Done),
+                Ok(Ok(false)) => ActionResult::refused(Outcome::Gone),
+                _ => ActionResult::refused(Outcome::NotSaved),
+            }
         }
         Action::Stop { process } => result(board.hub.stop(&process), Outcome::Stopping, Outcome::NothingRunning),
         Action::InterruptTool { process } => {

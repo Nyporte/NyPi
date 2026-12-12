@@ -17,7 +17,7 @@ const TITLES: [string, string][] = [
   ["/task/", "任务"],
   ["/activation/", "激活"],
   ["/brain", "大脑"],
-  ["/health", "健康"],
+  ["/health", "总览"],
   ["/settings", "设置"],
 ];
 
@@ -86,7 +86,7 @@ export function BottomTabs() {
     { to: "/traces", label: "Trace", icon: Waypoints, also: ["/trace/", "/activation/"] },
     { to: "/work", label: "工作", icon: Layers, also: ["/task/"] },
     { to: "/brain", label: "大脑", icon: Brain, also: [] },
-    { to: "/health", label: "健康", icon: Activity, also: [] },
+    { to: "/health", label: "总览", icon: Activity, also: [] },
   ];
   return (
     <nav className="safe-bottom shrink-0 border-t bg-canvas" aria-label="视图">

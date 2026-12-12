@@ -206,6 +206,7 @@ pub(crate) fn hub_use(cli: &Cli) -> HubUse {
         Command::Rpc
         | Command::Models { filter: _ }
         | Command::Sessions
+        | Command::WechatLogin
         | Command::Notify { action: _ }
         | Command::McpBridge { url: _ }
         | Command::Acp { action: _ }

@@ -79,11 +79,11 @@ pub(crate) struct NewSession {
 /// Send `session/new`; again, after a pause, when the agent failed it for a moment and is still
 /// running (agy fails one now and then while another program holds its new database). A refusal,
 /// or an agent that has ended, is not asked again: the error is how it ended.
-pub(crate) async fn new_session(client: &AcpClient, params: Value) -> Result<NewSession, String> {
+pub(crate) async fn new_session(client: &AcpClient, params: Value) -> Result<NewSession, RequestError> {
     new_session_paced(client, params, NEW_SESSION_PAUSE).await
 }
 
-async fn new_session_paced(client: &AcpClient, params: Value, pause: Duration) -> Result<NewSession, String> {
+async fn new_session_paced(client: &AcpClient, params: Value, pause: Duration) -> Result<NewSession, RequestError> {
     let mut passed = Vec::new();
     let mut tries = 1;
     loop {
@@ -92,12 +92,12 @@ async fn new_session_paced(client: &AcpClient, params: Value, pause: Duration) -
             Err(error) => error,
         };
         if tries >= NEW_SESSION_TRIES || !passing(&error) || !client.is_alive() {
-            return Err(error.message);
+            return Err(error);
         }
         tokio::time::sleep(pause * tries).await;
         // Ended meanwhile: what it last said is more use than the end of its connection.
         if !client.is_alive() {
-            return Err(error.message);
+            return Err(error);
         }
         passed.push(error.message);
         tries += 1;
@@ -461,7 +461,7 @@ mod tests {
     async fn it_is_asked_three_times_at_most() {
         let (client, heard) = played(|_, _| Reply::Error(-32603, "Failed to start Antigravity conversation"));
         let error = new_session_paced(&client, json!({}), PAUSE).await.err().unwrap();
-        assert_eq!(error, "Failed to start Antigravity conversation");
+        assert_eq!(error.message, "Failed to start Antigravity conversation");
         assert_eq!(asked(&heard, "session/new").len(), 3);
 
         let left = Arc::new(Mutex::new(2));
@@ -490,7 +490,8 @@ mod tests {
         ] {
             let (client, heard) = played(move |_, _| Reply::Error(code, message));
             let error = new_session_paced(&client, json!({}), PAUSE).await.err().unwrap();
-            assert_eq!(error, message);
+            assert_eq!(error.code, Some(code));
+            assert_eq!(error.message, message);
             assert_eq!(asked(&heard, "session/new").len(), 1, "{message}");
         }
     }
@@ -499,7 +500,7 @@ mod tests {
     async fn an_agent_that_ended_is_not_asked_again() {
         let (client, heard) = played(|_, _| Reply::ErrorAndEnd(-32603, "Failed to start Antigravity conversation"));
         let error = new_session_paced(&client, json!({}), PAUSE).await.err().unwrap();
-        assert_eq!(error, "Failed to start Antigravity conversation", "what it said, not that it ended");
+        assert_eq!(error.message, "Failed to start Antigravity conversation", "what it said, not that it ended");
         assert_eq!(asked(&heard, "session/new").len(), 1);
         assert!(!client.is_alive());
     }

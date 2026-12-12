@@ -18,6 +18,7 @@ pub mod accept;
 pub mod fabric_mcp;
 mod frame;
 pub mod harness;
+mod health;
 pub mod identity;
 mod journal;
 pub mod lines;
@@ -82,6 +83,11 @@ pub trait NodeLink: Send + Sync {
     /// What the node last said about itself.
     fn report(&self) -> Report;
 
+    /// A sample for the fleet view; remote links already hold the node's last sample.
+    fn fleet_report(&self) -> Report {
+        self.report()
+    }
+
     /// A tool's own fix-up of near-miss arguments, where the node can be asked without a round trip.
     fn prepare(&self, _tool: &str, arguments: Value) -> Value {
         arguments
@@ -110,6 +116,15 @@ pub trait NodeLink: Send + Sync {
 impl NodeLink for Node {
     fn report(&self) -> Report {
         Node::report(self)
+    }
+
+    fn fleet_report(&self) -> Report {
+        let mut report = self.report();
+        report.health = Some(Box::new(health::sample()));
+        if let Some(host) = &self.harnesses {
+            host.describe_device(&mut report);
+        }
+        report
     }
 
     fn prepare(&self, tool: &str, arguments: Value) -> Value {
@@ -409,7 +424,15 @@ impl Node {
         running.sort();
         let relay = self.relay.load(Ordering::SeqCst);
         let harnesses = self.harnesses.as_ref().map(|host| host.declarations()).unwrap_or_default();
-        Report { identity: self.identity.clone(), tools: self.declarations(), running, relay, harnesses }
+        Report {
+            health: None,
+            policy: None,
+            identity: self.identity.clone(),
+            tools: self.declarations(),
+            running,
+            relay,
+            harnesses,
+        }
     }
 
     fn tool(&self, name: &str) -> Option<&Arc<dyn NodeTool>> {

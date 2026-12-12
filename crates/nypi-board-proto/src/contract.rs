@@ -42,7 +42,7 @@ wire_types! {
     // What the API answers and the live stream carries.
     Now, TaskDetail, LiveEvent, ActivityRow, ChatView, ActivationDetail, VaultView, VaultNoteText,
     TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, ReviewView, AssetsView, SchedulesView,
-    Telemetry, SettingsView, ActionResult,
+    Telemetry, SettingsView, Overview, DeviceRole, MachineKind, DeviceAdmission, FleetApproval, ActionResult,
     // What the page and NyPi.app send.
     Action,
     // What the fixture also holds on its own.

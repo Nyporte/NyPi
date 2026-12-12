@@ -139,6 +139,54 @@ pub fn view(paths: &Paths) -> Result<SettingsView, ReadError> {
     })
 }
 
+/// Operational settings and today's metered API calls, using the same ledger as Economics.
+pub fn overview(
+    reads: &nypi_core::read_model::ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+) -> Result<nypi_board_proto::Overview, ReadError> {
+    use nypi_core::live_settings::{LiveSettings, Resolution};
+    let now = Utc::now();
+    let usage = nypi_core::read_model::economics::spends(
+        reads,
+        paths,
+        super::planes::midnight(now).timestamp_millis(),
+        now.timestamp_millis() + 1,
+    )?;
+    let native: Vec<_> = usage.iter().filter(|call| !call.external).collect();
+    use nypi_core::read_model::Plane;
+    let api_planes_today = Plane::ALL
+        .into_iter()
+        .filter(|plane| native.iter().any(|s| s.plane == *plane))
+        .map(|plane| match plane {
+            Plane::Chat => nypi_board_proto::Plane::Chat,
+            Plane::Principal => nypi_board_proto::Plane::Principal,
+            Plane::Worker => nypi_board_proto::Plane::Worker,
+        })
+        .collect();
+    let live = LiveSettings::new(paths, &paths.home, settings);
+    let chat_model = match live.resolve(SlotId::Chat, &registry(paths)) {
+        Resolution::Model { model, .. } => Some(model.reference()),
+        Resolution::Unknown { reference, .. } => Some(reference),
+        Resolution::Unnamed => None,
+    };
+    let (wechat_bound, wechat_last_inbound, wechat_push) = nypi_hub::channels::wechat::status(paths, settings, now)?;
+    Ok(nypi_board_proto::Overview {
+        chat_model,
+        worker_runner: match &settings.tasks.default_runner {
+            WorkerRunner::Acp(agent) => agent.clone(),
+            WorkerRunner::Auto | WorkerRunner::Native => "native".into(),
+        },
+        principal_fallback: settings.principal.fallback_to_native,
+        principal_agent: settings.principal.runner_for(&settings.tasks),
+        api_planes_today,
+        api_cost_today: native.iter().map(|s| s.usage.cost).sum(),
+        wechat_bound,
+        wechat_last_inbound,
+        wechat_push,
+    })
+}
+
 /// The Global Duty Review as the settings and its pass log say at `now` (decision D145): the
 /// switch, and what comes of it. The two clocks are `nypi-core`'s own (`global_review`), read
 /// here and never set, and the day's reviews are counted, never held to a limit (decision D146).

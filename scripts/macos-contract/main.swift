@@ -145,7 +145,7 @@ for now in nows {
     }
     let devices = now["devices"] as? [[String: Any]] ?? []
     check(devices.allSatisfy { $0["connected"] is Bool }, "a device without `connected`: \(devices)")
-    check(devicesLinked(now) == devices.filter { $0["connected"] as? Bool == true }.count, "devicesLinked miscounts \(devices)")
+    check(devicesLinked(now) == devices.filter { $0["connected"] as? Bool == true && $0["role"] as? String != "hub" }.count, "devicesLinked miscounts \(devices)")
 }
 
 // Every kind the app tells apart is in a home screen of the fixture, so none goes unchecked.

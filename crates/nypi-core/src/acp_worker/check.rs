@@ -19,6 +19,9 @@ pub struct HarnessCheck {
     pub agent: String,
     pub at: String,
     pub passed: bool,
+    /// Access at the time of this check. Only the ACP authentication error proves a sign-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
 }
 
 impl HarnessCheck {
@@ -26,8 +29,16 @@ impl HarnessCheck {
         paths.home.join("run/harness-checks.jsonl")
     }
 
-    pub fn record(paths: &crate::config::Paths, agent: String, passed: bool) -> std::io::Result<()> {
-        crate::jsonl::append(&Self::path(paths), &Self { agent, at: chrono::Utc::now().to_rfc3339(), passed })
+    pub fn record(
+        paths: &crate::config::Paths,
+        agent: String,
+        passed: bool,
+        signed_in: Option<bool>,
+    ) -> std::io::Result<()> {
+        crate::jsonl::append(
+            &Self::path(paths),
+            &Self { agent, at: chrono::Utc::now().to_rfc3339(), passed, signed_in },
+        )
     }
 
     pub fn latest(paths: &crate::config::Paths) -> std::io::Result<std::collections::HashMap<String, Self>> {
@@ -45,6 +56,13 @@ pub struct CheckLine {
     pub text: String,
 }
 
+/// A check's individual outcomes and the account state it actually observed.
+#[derive(Debug, Default)]
+pub struct CheckReport {
+    pub lines: Vec<CheckLine>,
+    pub signed_in: Option<bool>,
+}
+
 /// Check that an ACP agent still works as NyPi uses it (decision D109), after the agent was
 /// updated or set up: it starts as tasks start it, speaks the protocol version, opens a session,
 /// answers a prompt with streamed text and a stop reason, and, with `full`, asks before writing a
@@ -55,14 +73,14 @@ pub async fn check(
     connector: AcpConnector,
     full: bool,
     fabric: Option<nypi_node::proto::FabricTransport>,
-) -> Vec<CheckLine> {
-    let mut lines = Vec::new();
-    let mut say = |ok: bool, text: String| lines.push(CheckLine { ok, text });
+) -> CheckReport {
+    let mut report = CheckReport::default();
+    let mut say = |ok: bool, text: String| report.lines.push(CheckLine { ok, text });
     let connection = match connector(launch.clone()).await {
         Ok(connection) => connection,
         Err(error) => {
             say(false, format!("start: {error}"));
-            return lines;
+            return report;
         }
     };
     let (client, mut incoming) = AcpClient::start(connection);
@@ -70,7 +88,7 @@ pub async fn check(
         Ok(init) => init,
         Err(error) => {
             say(false, format!("initialize: {error}"));
-            return lines;
+            return report;
         }
     };
     let version = super::session::version_of(&init);
@@ -121,18 +139,21 @@ pub async fn check(
         {
             Ok(opened) => opened.answer,
             Err(error) => {
-                say(false, format!("session: {error} (is the agent signed in?)"));
-                return lines;
+                report.signed_in = (error.code == Some(-32000)).then_some(false);
+                say(false, format!("session: {} (is the agent signed in?)", error.message));
+                return report;
             }
         };
     let Some(id) = session["sessionId"].as_str().map(str::to_string) else {
         say(false, "session: no session id".into());
-        return lines;
+        return report;
     };
     let model = session["models"]["currentModelId"].as_str().unwrap_or("not named");
     say(true, format!("session opened; model {model}"));
 
     let (text, stop, _) = check_prompt(&client, &mut incoming, &id, "Reply with the single word: ready", false).await;
+    // A completed model reply demonstrates access, even if a later tool or Fabric check fails.
+    report.signed_in = (stop.as_deref() == Some("end_turn")).then_some(true);
     say(
         stop.as_deref() == Some("end_turn") && text.to_lowercase().contains("ready"),
         format!("a prompt streams its reply and ends: {:?}, stop {}", text.trim(), stop.as_deref().unwrap_or("none")),
@@ -166,7 +187,7 @@ pub async fn check(
         say(connected, format!("it connects to NyPi's Fabric MCP server ({how}) and lists its tools"));
         drop(endpoint);
     }
-    lines
+    report
 }
 
 /// Send one prompt and collect its text, its stop reason, and the option kinds of each question

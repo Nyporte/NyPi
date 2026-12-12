@@ -42,13 +42,15 @@ use crate::guardian::{ApprovalOrigin, ExternalApprovalRequest};
 use crate::inspector::{Alert, AlertLevel, ExternalDecision, Inspector};
 use crate::ledger::TaskId;
 
+mod open_sessions;
+pub use open_sessions::OpenSession;
 mod check;
 mod launch;
 pub(crate) mod mcp_call;
 mod session;
 mod translate;
 
-pub use check::{CheckLine, HarnessCheck, check};
+pub use check::{CheckLine, CheckReport, HarnessCheck, check};
 pub use launch::{LaunchInputs, LaunchRole, launch, resolve_binary};
 pub use session::SessionWants;
 pub(crate) use session::{CANCEL_GRACE, configure, handshake, new_session};
@@ -132,6 +134,7 @@ pub struct AcpWorkerSetup {
 /// An agent session that lives as long as the runtime, so a task sent back goes on where it
 /// stopped.
 struct Live {
+    _open: OpenSession,
     can_steer: bool,
     client: Arc<AcpClient>,
     id: String,
@@ -200,7 +203,7 @@ impl AcpWorker {
         let params = json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers });
         let opened = new_session(&client, params)
             .await
-            .map_err(|error| format!("{} could not open a session: {error}", self.setup.agent))?;
+            .map_err(|error| format!("{} could not open a session: {}", self.setup.agent, error.message))?;
         if !opened.passed.is_empty() {
             let passed: Vec<String> = opened.passed.iter().map(|error| self.scrubber.scrub(error)).collect();
             self.setup
@@ -224,6 +227,11 @@ impl AcpWorker {
         }
         let capabilities = crate::attachments::PromptCapabilities::of(&init);
         Ok(Live {
+            _open: OpenSession::new(
+                &self.setup.home,
+                self.setup.target.as_ref().and_then(|t| t.device.as_deref()),
+                &self.setup.agent,
+            ),
             can_steer: init["agentCapabilities"]["_meta"]["nypiSteer"] == true,
             client,
             id,

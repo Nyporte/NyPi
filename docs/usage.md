@@ -43,6 +43,7 @@ git config core.hooksPath scripts/githooks
 | `sessions/` | JSONL session trees, one directory per working directory | harness |
 | `audit/` | append-only Inspector log, one file per day | Inspector only |
 | `telegram.json` | paired Telegram chat IDs | Inspector only (written by pairing) |
+| `wechat/account.json` | private binding identity, cursor and reply-window timestamps | WeChat login and hub channel |
 
 Project-level overrides: `.nypi/settings.json` (only the keys listed under [Project trust](#project-trust)) and
 `.nypi/skills/` in the working directory. Context files
@@ -318,7 +319,7 @@ NyPi reports out of band, so you hear about things when you are not watching the
 - A notice when an approval waits in the terminal for longer than `approvalSeconds`.
 - The watchdog's alerts: stalled, resumed, and failed tasks.
 
-They go to the paired Telegram chats (when a bot is set up) and to every channel in `notify.channels`. Unless you
+They go to paired Telegram chats and the ordinary outlets in `notify.channels`. WeChat tries ClawBot first and uses its configured fallback webhooks in list order. Unless you
 set `channels`, it is a desktop notification; `"channels": []` turns that off.
 
 Anything raised while nobody is watching (by the watchdog, a schedule, a review, or a run started in the
@@ -347,8 +348,9 @@ The channels:
 - `desktop`: Notification Center on macOS (shown as coming from Script Editor; allow it in System Settings →
   Notifications), `notify-send` on Linux.
 - `webhook`: `format` is `slack` (`{"text"}`, also Mattermost and Google Chat), `discord`, `text` (the body is the
-  text and a `Title` header holds the title, as ntfy expects), or `json` (`{"title", "text", "source"}`). Put secrets
-  in `~/.env` and reference them as `${NAME}`; optional `headers` work the same way.
+  text and a `Title` header holds the title, as ntfy expects), or `json` (`{"title", "text", "source"}`). These
+  formats use `url` and optional `headers`, both supporting `${NAME}` from private env files. The `wecom` and
+  `serverchan` formats take a `keySecret` handle as described under WeChat ClawBot.
 - `command`: any program, run without a shell, with `{title}` and `{text}` filled in, in the arguments or in `stdin`.
   E-mail works through a configured `sendmail` or `msmtp`.
 
@@ -628,7 +630,50 @@ In the chat, send tasks as normal messages. A message while Lucia is working goe
 - a task started elsewhere is not shown step by step; its result arrives as a notice when nobody was watching it.
 
 `"channels": { "telegram": { "enabled": false } }` in settings turns the channel off. The channel is the always-on
-hub's: a hub a terminal holds runs no channel.
+hub's. A terminal-held hub starts no channels automatically.
+
+## WeChat ClawBot
+
+On the hub computer, run `nypi wechat-login` in an interactive terminal. Scan the QR in WeChat with **your own
+account**, confirm it and send Lucia a private message. The running daemon activates the binding immediately.
+A hub held by an open terminal also honors an explicit binding for its lifetime. Run the same command to switch accounts. The previous account stays active during the scan. The daemon closes its
+poll before activating the confirmed replacement. With the daemon stopped, the command saves the binding for
+the next `nypi hub up`. Binding enables `channels.wechat.enabled` in your global settings. Set it to `false` and
+restart the daemon to disable it. If Tencent requires a verification PIN in the polling URL, binding stops.
+
+Send text, an image or a file in the private chat. Lucia replies there and sends reports from tasks started for that
+exchange. Open **总览 → 全部设备** to see the last inbound time and whether NyPi can attempt a push. The bot token
+and latest reply context live in the encrypted secret store. The reply context survives a restart. NyPi stops using it
+24 hours after the last eligible inbound message. Tencent may close it sooner. Send another message to reopen the
+window. Tencent documents the reply context and does not promise a 24-hour delivery window. [Tencent iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)
+
+### Push to WeChat with the reply window closed
+
+ClawBot is the primary route for notices. When it accepts a send, WeChat delivery is complete. If it is unbound,
+offline, outside its reply window, or rejects a send, NyPi tries the fallback webhooks in your listed order.
+The first provider that accepts ends the attempt. A provider acknowledgement confirms submission.
+
+1. Get the key for your preferred destination. For **WeCom**, add a group robot to the destination WeCom group and
+   copy the value of `key` from its webhook. For **ServerChan Turbo**, bind your WeChat delivery destination and
+   copy its SendKey. [WeCom group robots](https://developer.work.weixin.qq.com/document/path/91770) · [ServerChan SendKey](https://sct.ftqq.com/docs/getting-started/sendkey/)
+2. Run the command for your provider and paste the key at the hidden prompt. Use `nypi secrets set channels/wecom`
+   for WeCom or `nypi secrets set channels/serverchan` for ServerChan.
+3. Add the corresponding entry to `notify.channels` in your global `~/.nypi/settings.json`. Preserve any other
+   outlets you want, including `{"type":"desktop"}` for desktop notifications. These formats take only the type,
+   format and secret handle. The hub reads the fallback list for each notice.
+
+   | Provider | Settings entry |
+   |---|---|
+   | WeCom | `{"type":"webhook","format":"wecom","keySecret":"cred://channels/wecom"}` |
+   | ServerChan Turbo | `{"type":"webhook","format":"serverchan","keySecret":"cred://channels/serverchan"}` |
+
+4. Run `nypi notify test` and confirm arrival on your phone. With fallback webhooks configured this command
+   exercises them directly, in list order, even during an open ClawBot reply window.
+
+See **总览 → 发件箱** or `nypi notices --all` for notice outcomes. An unsuccessful WeChat delivery remains pending
+across restart. On retry NyPi tries ClawBot again before the configured fallbacks. An ordinary desktop receipt
+does not clear a pending WeChat delivery. WeCom requires `errcode: 0` and ServerChan requires `code: 0` in a
+successful JSON response. WeCom messages over 2048 UTF-8 bytes include an excerpt and point to the full outbox entry.
 
 ## Tasks
 
@@ -1300,7 +1345,7 @@ Conversations the hub held per folder before this version are still in `~/.nypi/
 
 **A terminal that holds the hub.** With no hub running, `nypi` (and `-p`, and the full-screen UI) holds the hub in
 its own process until you leave: the same conversation, chat, the Principal, and the workers, schedules fired and
-tasks watched, and reached by every other terminal as the always-on hub is. It runs no channel (Telegram, the
+tasks watched, and reached by every other terminal as the always-on hub is. It starts no channel automatically (Telegram, the
 webhook), takes no other machine, and serves no board; those are the always-on hub's, which the supervisor starts
 again once you leave. A model, thinking level, or tool set given on the command line, `--session`, `--no-session`,
 and `--chat-model` choose that hub's runtime; with a hub running, they are refused, and the hub's models are the
@@ -1586,7 +1631,7 @@ the system's own names (Principal, Worker, Cache Hit, Vault, Memory, and the lik
 a sidebar leads to each view; on a phone, five tabs at the bottom and a small bar at the top with the dots of what runs
 and Settings. Across the top of a wide view a quiet bar shows only what is happening: the Principal while it works or
 holds work back, the Workers while they run, and how many things wait for you (待你处理), each leading to where it is
-shown in full. The day's spend is under 健康 (Health), not there.
+shown in full. The day's spend is under 总览 (Overview).
 
 - **实时 (Live)** is one conversation, and everything that waits for you is in it, once. A decision she asks you for
   is her own message, marked 待你处理 while it is open, with its answers as cards beneath it: one click sends an
@@ -1615,8 +1660,12 @@ shown in full. The day's spend is under 健康 (Health), not there.
   Portrait, her Self prompt and reflections, the day's reviews (全局履职复盘: how many and what they cost, with no
   limit to set them against, and each with why it ran and what came of it), and Assets (secrets only as `cred://`
   handles).
-- **健康 (Health)**: cost and Cache Hit by plane and model, tool health, reliability, the Outbox (notices waiting to
-  reach you and how each went), and your devices and requests to join.
+- **总览 (Overview)** opens with the hub's computer and one card per device. Look here for connection times, route,
+  OS, version, load, memory, disk, configured harnesses, their last self-checks and current sessions. A successful
+  check establishes access at the recorded time. Cards group work and schedules by destination. Select **取消任务**
+  beside a blocked task to cancel that recorded wait. A task that has moved on is protected. The hub card identifies
+  the Principal's runner, the Chat model and the Worker default. The daily API total excludes external harness use.
+  The other tabs show cost and Cache Hit, tool health, reliability, and the Outbox.
 - **设置 (Settings)**: the model and thinking level of each part of Lucia, one card each (Chat, Principal, and
   Worker by their own names; a part with no model of its own says whose it uses, 与 Worker 相同), who runs the
   Principal, the Global Duty Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read

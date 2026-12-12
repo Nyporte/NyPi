@@ -241,10 +241,14 @@ impl Nodes {
             };
             node.heard.send_replace(tokio::time::Instant::now());
             match serde_json::from_str::<FromNode>(&line) {
-                Ok(FromNode::Hello { report }) if report.identity.name == name => {
+                Ok(FromNode::Hello { mut report }) if paired.is_some() || report.identity.name == name => {
+                    // A paired link keeps its authenticated name on every heartbeat.
+                    report.identity.name.clone_from(&name);
                     *node.report.lock().unwrap() = report.clone();
                     self.note(report, true);
                 }
+                // A legacy node has no periodic report. Its pong still dates its last heartbeat.
+                Ok(FromNode::Pong) if node.report.lock().unwrap().health.is_none() => self.note(node.report(), true),
                 Ok(event) => node.deliver(event),
                 // A line the hub does not understand is a newer node's; the rest still is.
                 Err(_) => {}

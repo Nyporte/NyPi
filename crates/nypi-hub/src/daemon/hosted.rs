@@ -2,8 +2,8 @@
 //! that starts a conversation becomes the home's one hub for as long as it lives: the daemon's own
 //! service (`serve_parts`), on the hub's socket and beating as the daemon does, so another
 //! terminal, `nypi send`, and the hub's commands reach it as they reach the daemon, the supervisor
-//! starts no second hub beside it, and no other process writes the planes' files. It runs no
-//! channel, takes no machine, and hosts no board: those are the daemon's (`nypi hub run`). A hub
+//! starts no second hub beside it, and no other process writes the planes' files. It starts no channel automatically (a local WeChat login can activate its account),
+//! takes no machine, and hosts no board: those are the daemon's (`nypi hub run`). A hub
 //! held for one printed answer (`nypi -p`) runs neither the scheduler nor the watchdog, a life too
 //! short to take on what they find.
 

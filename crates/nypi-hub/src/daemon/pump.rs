@@ -174,6 +174,11 @@ impl Port {
         log(&format!("channel {name} is up"));
     }
 
+    /// A channel can stop or be replaced while the hub continues to serve its other interfaces.
+    pub(crate) fn left(&self, name: &str) {
+        self.hub.channels.lock().unwrap().retain(|active| active != name);
+    }
+
     /// Whether this channel puts approval questions to the user now. Call once per change.
     pub fn asks_approvals(&self, yes: bool) {
         if yes {

@@ -20,6 +20,7 @@ use crate::principal::{self, ActivationEvent, ActivationLine, Decision, Trigger}
 /// One model call of an activation's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
+    pub external: bool,
     pub at: i64,
     /// `provider/model`, or the model alone; empty when the line did not say.
     pub model: String,
@@ -108,6 +109,7 @@ impl Act {
                 ActivationEvent::AssistantTurn {
                     at,
                     stop_reason,
+                    external,
                     model,
                     duration_ms,
                     input_tokens,
@@ -122,6 +124,7 @@ impl Act {
                         act.model = model.clone();
                     }
                     act.calls.push(Call {
+                        external: *external,
                         at: ms_of(at).unwrap_or(act.last),
                         model: model.clone(),
                         usage: Usage {
@@ -148,6 +151,7 @@ impl Act {
                 } => {
                     act.finished = ms_of(at);
                     whole = Call {
+                        external: false,
                         at: act.finished.unwrap_or(act.last),
                         model: model.clone(),
                         usage: Usage {
@@ -312,6 +316,7 @@ fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catal
         .find(|d| (!d.model.is_empty() || d.cost > 0.0 || d.tokens > 0) && ms_of(&d.at).is_some());
     let Some(d) = decision else { return Vec::new() };
     let whole = Call {
+        external: false,
         at: ms_of(&d.at).unwrap_or_default(),
         model: d.model.clone(),
         usage: usage_of(d),
@@ -320,7 +325,7 @@ fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catal
     };
     let mut calls = logged.map(|a| a.calls.clone()).unwrap_or_default();
     match calls.last_mut() {
-        Some(last) => *last = Call { error: last.error, latency_ms: last.latency_ms, ..whole },
+        Some(last) => *last = Call { external: last.external, error: last.error, latency_ms: last.latency_ms, ..whole },
         None => calls.push(whole),
     }
     calls

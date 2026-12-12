@@ -103,6 +103,8 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "relay",
     "entry",
     "channels",
+    // Notification destinations and the secret handles they use are the user's own.
+    "notify.channels",
     "board",
 ];
 

@@ -24,6 +24,12 @@ pub(super) fn beat_due(last: Option<Instant>, jumped: bool, now: Instant) -> boo
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Heartbeat {
+    /// Matches the hub to its personal peer record after a move or a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// The hub's own node, sampled with the heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<nypi_node::proto::Report>,
     pub pid: u32,
     pub started: String,
     pub beat: String,

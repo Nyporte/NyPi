@@ -1208,6 +1208,8 @@ fn the_heartbeat_says_whether_the_daemon_is_there() {
     let now = Utc::now();
     assert!(!alive(&paths, now), "never started");
     let mut beat = Heartbeat {
+        instance_id: None,
+        local: None,
         pid: std::process::id(),
         started: now.to_rfc3339(),
         beat: now.to_rfc3339(),
@@ -1238,6 +1240,8 @@ fn a_hub_from_before_d100_is_still_found_by_its_old_heartbeat() {
     let paths = Paths { home: home.path().to_path_buf() };
     let now = Utc::now().to_rfc3339();
     let beat = |pid: u32| Heartbeat {
+        instance_id: None,
+        local: None,
         pid,
         started: now.clone(),
         beat: now.clone(),

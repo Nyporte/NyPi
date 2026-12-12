@@ -127,7 +127,13 @@ async fn unreadable(write: &mut (impl AsyncWrite + Unpin), error: &std::io::Erro
 /// turned away. The first line may say where the interface is
 /// (`{"type":"attach","cwd":...,"answers":...}`, nypi-hub-proto); without one its focus is the
 /// hub's own folder. Or it is one of the hub's commands, typed on this machine (decision D153).
-async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, paths: Paths, admin: Admin) {
+async fn client(
+    primary: Arc<PrimaryStream>,
+    stream: UnixStream,
+    paths: Paths,
+    admin: Admin,
+    wechat: crate::channels::wechat::Binder,
+) {
     let peer = peer_of(&stream);
     let from_a_tool = started_by_this_process(&stream).await;
     let (read, mut write) = stream.into_split();
@@ -152,6 +158,31 @@ async fn client(primary: Arc<PrimaryStream>, stream: UnixStream, paths: Paths, a
     // One of the hub's own commands typed on this machine, run here so the hub is the one process
     // that works on its stores while it runs (decisions D96, D153). This socket is the user's.
     let request = first.as_deref().and_then(|line| Request::read(line).ok());
+    if let Some(Request { command: Command::WechatNotice { text }, .. }) = &request {
+        // The supervisor shares the primary receipt without opening another iLink poll.
+        let accepted = !text.trim().is_empty() && wechat.deliver(text).await;
+        let _ = write_own(&mut write, FromHub::WechatDelivery { accepted }).await;
+        return;
+    }
+    if let Some(Request { command: Command::WechatLogin, .. }) = request {
+        // The request has passed the local child-process check. Only this socket sees the QR.
+        // Closing it before confirmation cancels the login and preserves the existing account.
+        let login = async {
+            let _held = crate::channels::wechat::login_lock(&paths)?;
+            let qr = crate::channels::wechat::Qr::request().await?;
+            write_own(&mut write, FromHub::WechatQr { content: nypi_hub_proto::Hidden(qr.content.clone()) }).await?;
+            let confirmed = qr.confirm().await?;
+            wechat.replace(confirmed).await
+        };
+        let result = tokio::select! { result = login => result, _ = lines.next_line() => return };
+        // Errors contain only local operations and fixed protocol diagnostics.
+        let (output, code) = match result {
+            Ok(()) => ("WeChat is bound. Send Lucia a message.".to_owned(), 0),
+            Err(error) => (error.to_string(), 1),
+        };
+        let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
+        return;
+    }
     if let Some(Request { command: Command::Admin { argv, input, cwd }, .. }) = request {
         let context = AdminContext { nodes: primary.nodes(), cwd };
         let (output, code) = admin.answer(&paths, argv, input, context, true).await;
@@ -425,16 +456,19 @@ pub(crate) async fn serve_parts(
     // The channels (decision D81): Telegram when its bot is set up, the inbound webhook when
     // it is turned on. Made first, so every notifier of this hub offers its notices to them
     // (decision D128); they take what comes in once the conversation is open.
-    let channels = match channels {
+    let run_channels = channels;
+    let mut channels = match run_channels {
         true => crate::channels::Channels::from_settings(&paths, &home.settings, telegram),
         false => crate::channels::Channels::default(),
     };
+    let wechat = channels.with_wechat(&paths, &home.settings, run_channels);
     let outlets = Outlets::default();
     outlets.set(channels.clone());
     // What the scheduler and the watchdog need of the home runtime, taken before it becomes a thread.
     let (watchdog, inspector) = (home.settings.watchdog.clone(), home.inspector());
     let notifiers = [Notifier::of_hub(&home, &outlets), Notifier::of_hub(&home, &outlets)];
-    let told = Arc::new(Notifier::of_outlets(&paths, outlets.clone()));
+    let told = Arc::new(Notifier::of_hub(&home, &outlets));
+    let local = home.place().clone();
     let threads = PrimaryStream::new(home, &outlets);
     // The board this process hosts speaks into the conversation from now on (decision D127).
     if let Some(board) = &network.board {
@@ -487,7 +521,7 @@ pub(crate) async fn serve_parts(
             loop {
                 tokio::select! {
                     (stream, _) = accepted(|| listener.accept()) => {
-                        clients.spawn(client(threads.clone(), stream, paths.clone(), admin.clone()));
+                        clients.spawn(client(threads.clone(), stream, paths.clone(), admin.clone(), wechat.clone()));
                     }
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 }
@@ -508,6 +542,10 @@ pub(crate) async fn serve_parts(
     }));
     let beating = tokio::spawn({
         let (threads, home, paths) = (threads.clone(), home.clone(), paths.clone());
+        let instance = nypi_mesh::instance::Instance::load(&paths);
+        let instance_id = instance.as_ref().map(|i| i.instance_id.clone());
+        let name =
+            instance.map(|i| i.name).filter(|name| !name.is_empty()).unwrap_or_else(nypi_mesh::instance::machine_name);
         let started = Utc::now().to_rfc3339();
         async move {
             // Looked at more often than it beats, so a wake is answered within `BEAT_LOOK` of the
@@ -525,7 +563,11 @@ pub(crate) async fn serve_parts(
                 }
                 last_beat = Some(Instant::now());
                 let (clients, busy, open) = threads.totals();
+                let mut report = local.fleet_report();
+                report.identity.name.clone_from(&name);
                 let beat = Heartbeat {
+                    instance_id: instance_id.clone(),
+                    local: Some(report),
                     pid: std::process::id(),
                     started: started.clone(),
                     beat: Utc::now().to_rfc3339(),
@@ -555,8 +597,12 @@ pub(crate) async fn serve_parts(
             }
         }
     };
-    for task in [accepting, beating, pairing].into_iter().chain(rounds) {
-        task.abort();
+    // Abort first, then join: the listener and the last heartbeat writer must be gone before
+    // this service releases the home to a restarting hub.
+    let services = [accepting, beating, pairing].into_iter().chain(rounds).collect::<Vec<_>>();
+    services.iter().for_each(tokio::task::JoinHandle::abort);
+    for service in services {
+        let _ = service.await;
     }
     stopping.cancel();
     let channels_ended = async {

@@ -68,6 +68,10 @@ pub struct UserInput {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskNode {
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since: Option<String>,
+
     pub id: String,
     pub goal: String,
     pub state: TaskStanding,
@@ -100,9 +104,28 @@ pub struct TaskNode {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DeviceCard {
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<FleetPolicy>,
+    pub role: DeviceRole,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_pid: Option<u32>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed: Option<bool>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<FleetHealth>,
+
     pub name: String,
-    /// `computer`, `android`, `iphone`.
-    pub kind: String,
+    /// Absent until this device has reported its class.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MachineKind>,
     pub system: String,
     /// The NyPi version it runs (decision D98).
     pub version: String,
@@ -112,11 +135,104 @@ pub struct DeviceCard {
     pub tools: Vec<String>,
     /// What it is paired as over the network (`node`, `interface`); empty for one that
     /// comes over a forwarded socket.
-    pub paired: Vec<String>,
+    pub paired: Vec<DeviceAdmission>,
     /// Calls it was carrying out when it last reported.
     pub running: u32,
     /// The coding agents it hosts (decision D110), as it last declared them.
     pub harnesses: Vec<HarnessBadge>,
+}
+
+/// The device class and admissions shown on a fleet card.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MachineKind {
+    Computer,
+    Android,
+    Iphone,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceAdmission {
+    Personal,
+    ExecOnly,
+    Browser,
+}
+
+/// The hub includes its local node. A paired browser is an interface.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceRole {
+    Hub,
+    #[default]
+    Node,
+    Interface,
+}
+
+/// OS counters reported by the machine at its last heartbeat.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetHealth {
+    pub load_one: Option<f64>,
+    pub memory_bytes: Option<u64>,
+    pub available_memory: Option<u64>,
+    pub free_disk: Option<u64>,
+}
+
+/// Profile facts sampled on the device, including live harness transports.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileFacts {
+    pub installed: bool,
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub fallback: bool,
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub signed_in: Option<bool>,
+    pub passed: Option<bool>,
+}
+
+/// Facts specific to the operational overview, read only while that view is open.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    pub chat_model: Option<String>,
+    pub worker_runner: String,
+    pub principal_fallback: bool,
+    pub api_cost_today: f64,
+    /// Which planes made metered calls today, from the same economics read.
+    pub api_planes_today: Vec<Plane>,
+    pub principal_agent: Option<String>,
+    pub wechat_bound: bool,
+    pub wechat_last_inbound: Option<String>,
+    pub wechat_push: bool,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FleetApproval {
+    Off,
+    #[default]
+    Risky,
+    All,
+}
+
+/// Settings on the reported device; omitted by older nodes and devices without a harness host.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPolicy {
+    pub approval: FleetApproval,
+    pub sandbox: bool,
 }
 
 /// A coding agent a device hosts, and whether it can start there now (decision D111).
@@ -124,6 +240,14 @@ pub struct DeviceCard {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HarnessBadge {
+    /// Open logical sessions held by the hub for this device and profile.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u32>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileFacts>,
+
     pub name: String,
     pub available: bool,
 }
@@ -606,6 +730,11 @@ pub enum Action {
     Deny {
         id: String,
         reason: Option<String>,
+    },
+    /// Cancel exactly the blocked record the user saw.
+    CancelBlocked {
+        task: String,
+        since: String,
     },
     /// Abort the process's current run.
     Stop {

@@ -66,6 +66,8 @@ pub struct Known {
     pub report: Report,
     pub connected: bool,
     /// Connected since then, or last seen then.
+    #[serde(default)]
+    pub heartbeat: Option<String>,
     pub since: String,
 }
 
@@ -235,7 +237,12 @@ impl Nodes {
     fn note(&self, report: Report, connected: bool) {
         let name = report.identity.name.clone();
         let since = chrono::Utc::now().to_rfc3339();
-        self.known.lock().unwrap().insert(name, Known { report, connected, since });
+        let mut known = self.known.lock().unwrap();
+        let heartbeat =
+            if connected { Some(since.clone()) } else { known.get(&name).and_then(|k| k.heartbeat.clone()) };
+        let since = known.get(&name).filter(|k| connected && k.connected).map(|k| k.since.clone()).unwrap_or(since);
+        known.insert(name, Known { report, connected, since, heartbeat });
+        drop(known);
         self.save();
     }
 

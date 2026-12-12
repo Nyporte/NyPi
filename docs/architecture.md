@@ -823,7 +823,7 @@ enough for all three: chat and the Principal run on the model the work runs on u
 listener answers on it (`nypi_mesh::owner_socket`): the daemon, `nypi hub run`, which the supervisor keeps; and where
 none runs, a terminal that starts a conversation, for as long as it is open (`daemon::Hosted`). That one is the
 daemon's own service (`serve_parts`) on the hub's socket, beating as the daemon does, so other terminals, `nypi send`,
-and the hub's commands reach it and the supervisor starts no second hub beside it; it runs no channel, takes no
+and the hub's commands reach it and the supervisor starts no second hub beside it; it starts no channel automatically, takes no
 machine, and hosts no board, and one held for a printed answer (`-p`) runs neither the scheduler nor the watchdog.
 Leaving closes its conversation as a terminal's always did and takes the socket and the beat away; with the
 supervisor installed, its next round starts the daemon. So the five files the planes keep (chat's turns and
@@ -2311,6 +2311,27 @@ the address the user wrote and to no other. With `chat.review: "off"` a pool tas
 the chat or the `nypi send` whose message led to it, and for no other. The inbound webhook decodes and files material on the blocking pool, and its
 connections end with the channel. The channels are the daemon's: a hub a terminal holds runs none.
 
+- **WeChat ClawBot** (D168, `channels/wechat/`). The local user socket runs the QR login in the daemon. Only the
+  QR crosses back to the requesting terminal. The user confirms in WeChat and the daemon seals the confirmed
+  bot token in the secret store. During a scan the existing worker continues. At confirmation the daemon drains
+  its sends and joins its poll before replacing the binding, starts the new worker, then acknowledges the terminal.
+  A cancelled scan preserves the active binding. A stopped daemon reads an offline binding at startup.
+  A terminal-held hub starts no channel automatically and honors an explicit WeChat login for its lifetime.
+  Each binding has its own bot and context handles. A private account file holds the owner, bot, API origin,
+  cursor, recent message IDs, inbound time and polling state. Only the bound user's direct messages reach the
+  conversation. Images and files use the shared attachment store. The exchange tracker routes replies and task
+  reports. An unsent reply goes to the outbox. A current poll, a live hub and a reply context less than 24 hours
+  old establish eligibility to attempt a push. Tencent can close the window sooner.
+- **WeChat notice delivery** (D169). The notifier tries ClawBot first, including for sends from a local supervisor
+  that reaches the account through the hub's user socket. Only on failure does it try the WeCom and ServerChan
+  webhooks in configured order until one accepts. Each webhook names a `keySecret` handle. During dispatch the
+  notifier opens the sealed key, builds the provider's mandatory HTTPS URL, sends without redirects, and keeps
+  only the provider name and a fixed diagnosis or numeric HTTP status. WeCom requires a zero `errcode`,
+  ServerChan a zero `code`. The outbox serializes dispatch and receipt recording across processes and remembers a
+  primary or fallback acceptance across restart. A failed WeChat route is retried on the outbox backoff even
+  after an ordinary outlet accepted. Each retry gives ClawBot the first opportunity. The explicit
+  `nypi notify test` exercises a configured fallback even during an open reply window.
+
 - **Telegram** (`channels/telegram/`, decision D91). The bot token is `channels.telegram.botTokenSecret`, a handle in
   the secret store (`nypi secrets set channels/telegram`, then `cred://channels/telegram`), with `TELEGRAM_BOT_TOKEN`
   from the env files as the fallback; `channels.telegram.enabled` (on) runs it when a token is there. It long-polls the Bot API.
@@ -2661,6 +2682,14 @@ its own, so heavy reads never contend with the agent's loop. `nypi board` runs i
 and to repair (settings, prompts). The program hands it a `Host`: the page's files, embedded from
 `crates/nypi-cli/assets/board/` by `nypi-cli/build.rs`.
 
+- **Fleet Overview** (D167). The default tab of `/health` reads the hub's local node from the hub heartbeat, then the
+  last registered report from each remote node and its authenticated link route. Platform counters use bytes and one-minute system load. Apple reports immediately free memory; Linux reads MemAvailable. Older nodes can omit them. A configured harness reports binary presence, enabled
+  state, its latest recorded self-check and its task defaults. Open ACP sessions are counted from successful
+  session creation to release, by home, device and profile. The hub card distinguishes the live Principal and
+  configured runner, Chat's model and Worker defaults. Tasks and schedules carry their recorded device. A
+  `cancelBlocked` board action conditionally appends cancellation to the ledger under the blocked record's timestamp.
+  `/api/overview` uses the economics read model for today's native API calls and charges and reads WeChat's binding
+  and push eligibility without exposing credentials or a correspondent's identity.
 - **Two sources.** What NyPi stores it reads from disk, through the read model (§4.12): the ledger, the audit log, the
   schedules, the goals file, the vault, and the planes' logs (`chat/turns.jsonl`, the activation stories and index,
   the decision journal, `principal/status.json`; a status whose process is gone is not shown). What exists only while
@@ -2724,7 +2753,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   evidence manifest is 核验记录 and a worker's `report.md` 执行报告, decision D159), in one sans-serif family (Inter beside the system's CJK sans) with every other word in concise
   Chinese (decision D138); the Global Duty Review is 全局履职复盘 there (decision D145). A *Plane Pulse Strip* runs along the top, quiet while nothing happens: a capsule appears
   only for the Principal while it works or holds work, the Workers while they run, and what waits for the user (the
-  day's spend is on Health), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): the
+  day's spend is on Overview), with a sidebar (tabs on a phone) for five views and Settings. *Live* (`/`): the
   conversation streaming, with everything that waits on the user in it, each thing once (decision D146, below; a
   lookup's answer as a second bubble right under the reply that promised it,
   decision D114), beneath each reply the things it can open (decision D114: chips for a task's Report and Evidence,
@@ -2746,8 +2775,8 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   and what came back whole as far as shown, all cut and scrubbed in Rust; the page draws each as a line that opens in
   place, under a strip that counts the steps, the file changes, and what failed or matched nothing, with filters on a
   long list. The Principal still reads the same manifest as text (`Manifest::render`). *Brain* (`/brain`): the Vault, Memory, the
-  Portrait, Self and Reflections, the Global Duty Review's passes, and Assets. *Health* (`/health`): cost and cache by plane and
-  model, tool health, reliability, the Outbox's deliveries, and devices. *Settings*
+  Portrait, Self and Reflections, the Global Duty Review's passes, and Assets. *Overview* (`/health`) opens on the fleet and also shows cost and cache by plane and
+  model, tool health, reliability, and the Outbox. *Settings*
   (`/settings`): the models, who runs the Principal, the Global Duty Review's one switch, the Specialists (read only), and the prompts. Deep links (`/?approval=`, `/?join=`, `/?turn=`, `/task/`, `/activation/`, `/notes?path=`) open one thing,
   and every older address (`/chat`, `/vault`, `/notes`, `/principal`, `/activity`, `/devices`, `/system`) leads to
   its place. The page is one live stream at its root (`/api/live?chat=1&watch=*&traces=1`), kept across views; the
@@ -2895,7 +2924,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   view and leads to the next open one, top to bottom and round again (`nextNeed`). What the page knows is settled
   goes at once, in place, ahead of the board's next snapshot (`settledNeeds`, kept in the store for the badges): an
   item dismissed here, and a decision answered by a choice, by a message on its way, or by a turn the stream
-  brought. The page never works out what waits, only where it is drawn. Health's Devices keeps its own card for a
+  brought. The page never works out what waits, only where it is drawn. Overview uses the shared card for a
   machine asking to join (`components/needs/Needs.tsx`, the same card), and nothing here writes a `style` attribute.
 - **Causal traces** (decisions D107, D121, `traces.rs`). `/api/traces` and `/api/trace/:id` follow one piece of
   work across the planes as the read model's causal graph has it (§4.12), with no store of their own; the board only

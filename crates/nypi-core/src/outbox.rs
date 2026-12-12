@@ -33,6 +33,18 @@ const COMPACT_ABOVE_BYTES: u64 = 1024 * 1024;
 /// `nypi notices --all` and the board's Outbox to show.
 const KEEP_DAYS: i64 = 180;
 
+/// The channel ID in durable deliveries, including records written before fallback-only routing.
+pub const WECHAT: &str = "wechat";
+
+/// One WeChat delivery: ClawBot accepts first, or one configured fallback accepts in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PushReceipt {
+    Pending,
+    Accepted,
+    Removed,
+}
+
 /// One outbox line. A notice's state is the fold of its events in file order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -47,7 +59,14 @@ pub enum OutboxEvent {
         task: Option<TaskId>,
     },
     /// One round of sending: the channels that accepted it and the ones that failed.
-    Attempt { notice: String, at: String, delivered: Vec<String>, failed: Vec<String> },
+    Attempt {
+        notice: String,
+        at: String,
+        delivered: Vec<String>,
+        failed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wechat_push: Option<PushReceipt>,
+    },
     /// A front end showed it to the user.
     Seen { notice: String, at: String, by: String },
 }
@@ -72,6 +91,8 @@ pub struct Notice {
     pub source: String,
     pub text: String,
     pub task: Option<TaskId>,
+    /// The primary or fallback receipt, independent of an unrelated delivery such as desktop.
+    pub wechat_push: Option<PushReceipt>,
     /// Channels that accepted it.
     pub delivered: Vec<String>,
     /// What went wrong in the latest round of sending.
@@ -83,14 +104,15 @@ pub struct Notice {
 }
 
 impl Notice {
-    /// No channel took it and no front end showed it: the user has not heard.
+    /// A notice is open while unheard or while its configured WeChat delivery is owed.
     pub fn is_open(&self) -> bool {
-        self.delivered.is_empty() && self.seen_by.is_none()
+        self.wechat_push == Some(PushReceipt::Pending) || (self.delivered.is_empty() && self.seen_by.is_none())
     }
 
     /// Open, and time to send it again.
     pub fn retry_due(&self, now: DateTime<Utc>) -> bool {
-        if !self.is_open() || self.attempts >= MAX_ATTEMPTS || age_seconds(&self.at, now) > RETRY_DAYS * 86_400 {
+        let usual_limit = self.attempts >= MAX_ATTEMPTS || age_seconds(&self.at, now) > RETRY_DAYS * 86_400;
+        if !self.is_open() || (usual_limit && self.wechat_push != Some(PushReceipt::Pending)) {
             return false;
         }
         match &self.last_attempt {
@@ -104,6 +126,9 @@ impl Notice {
 
     /// How the user came to know, in a few words.
     pub fn state(&self) -> String {
+        if self.wechat_push == Some(PushReceipt::Pending) {
+            return "WeChat push awaiting acceptance".into();
+        }
         match (&self.seen_by, self.delivered.is_empty()) {
             (_, false) => format!("sent ({})", self.delivered.join(", ")),
             (Some(by), true) => format!("shown in {by}"),
@@ -244,12 +269,24 @@ impl Outbox {
     }
 
     /// Record one round of sending. A round with no channel at all is not an attempt.
-    pub fn record_attempt(&self, notice: &str, delivered: Vec<String>, failed: Vec<String>) -> std::io::Result<()> {
-        if delivered.is_empty() && failed.is_empty() {
+    pub fn record_attempt(
+        &self,
+        notice: &str,
+        delivered: Vec<String>,
+        failed: Vec<String>,
+        wechat_push: Option<PushReceipt>,
+    ) -> std::io::Result<()> {
+        if delivered.is_empty() && failed.is_empty() && wechat_push.is_none() {
             return Ok(());
         }
         let failed = failed.into_iter().map(|f| f.chars().take(FAILURE_CHARS).collect()).collect();
-        self.append(&OutboxEvent::Attempt { notice: notice.to_string(), at: crate::ledger::now(), delivered, failed })
+        self.append(&OutboxEvent::Attempt {
+            notice: notice.to_string(),
+            at: crate::ledger::now(),
+            delivered,
+            failed,
+            wechat_push,
+        })
     }
 
     pub fn mark_seen(&self, notice: &str, by: &str) -> std::io::Result<()> {
@@ -260,6 +297,11 @@ impl Outbox {
     /// log since the last look is read. Unreadable lines (a crash mid-write) are skipped.
     fn read<R>(&self, look: impl FnOnce(&[Notice]) -> R) -> R {
         self.notices.last_good(|notices| look(&notices.list))
+    }
+
+    /// The durable receipt of one notice, rechecked before a process dispatches it.
+    pub fn notice(&self, id: &str) -> Option<Notice> {
+        self.read(|list| list.iter().rev().find(|notice| notice.id == id).cloned())
     }
 
     /// Every notice, oldest first.
@@ -358,6 +400,7 @@ fn take_in(notices: &mut Notices, line: &str) {
                 source,
                 text,
                 task,
+                wechat_push: None,
                 delivered: Vec::new(),
                 failed: Vec::new(),
                 attempts: 0,
@@ -365,9 +408,16 @@ fn take_in(notices: &mut Notices, line: &str) {
                 seen_by: None,
             })
         }
-        OutboxEvent::Attempt { notice, at, delivered, failed } => {
+        OutboxEvent::Attempt { notice, at, delivered, failed, wechat_push } => {
             if let Some(found) = notices.list.iter_mut().rev().find(|n| n.id == notice) {
-                found.attempts += 1;
+                // A late failed concurrent attempt cannot undo an acceptance already on disk.
+                if delivered.iter().any(|name| name == WECHAT) {
+                    // Older entries could mark an accepted ClawBot delivery as still owing a webhook.
+                    found.wechat_push = Some(PushReceipt::Accepted);
+                } else if found.wechat_push != Some(PushReceipt::Accepted) && wechat_push.is_some() {
+                    found.wechat_push = wechat_push;
+                }
+                found.attempts = found.attempts.saturating_add(1);
                 found.last_attempt = Some(at);
                 for channel in delivered {
                     if !found.delivered.contains(&channel) {
@@ -395,6 +445,43 @@ mod tests {
         (dir, outbox)
     }
 
+    /// A different receipt and a restart do not cancel the independent WeChat webhook obligation.
+    /// A receipt from the earlier independent webhook policy must not duplicate a primary send
+    /// when this version restarts and folds the log.
+    #[test]
+    fn a_prior_clawbot_acceptance_closes_an_old_pending_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.jsonl");
+        let outbox = Outbox::new(path.clone());
+        let id = outbox.queue(AlertLevel::Notice, "wechat", "ready", None).unwrap();
+        outbox.record_attempt(&id, vec![WECHAT.into()], vec![], Some(PushReceipt::Pending)).unwrap();
+        let recovered = Outbox::new(path);
+        assert_eq!(recovered.notice(&id).unwrap().wechat_push, Some(PushReceipt::Accepted));
+        assert!(recovered.open().is_empty());
+    }
+
+    #[test]
+    fn wechat_push_stays_owed_until_a_provider_accepts_or_the_user_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.jsonl");
+        let outbox = Outbox::new(path.clone());
+        let id = outbox.queue(AlertLevel::Warning, "test", "notice", None).unwrap();
+        outbox
+            .record_attempt(&id, vec!["desktop".into()], vec!["webhook failed".into()], Some(PushReceipt::Pending))
+            .unwrap();
+        outbox.mark_seen(&id, "terminal").unwrap();
+        drop(outbox);
+        let outbox = Outbox::new(path);
+        assert!(outbox.open()[0].retry_due(Utc::now() + chrono::Duration::days(5)));
+        outbox.record_attempt(&id, vec!["WeCom".into()], vec![], Some(PushReceipt::Accepted)).unwrap();
+        outbox.record_attempt(&id, vec![], vec!["late failure".into()], Some(PushReceipt::Pending)).unwrap();
+        assert!(outbox.open().is_empty());
+        let removed = outbox.queue(AlertLevel::Notice, "test", "also seen", None).unwrap();
+        outbox.record_attempt(&removed, vec!["telegram".into()], vec![], Some(PushReceipt::Pending)).unwrap();
+        outbox.record_attempt(&removed, vec![], vec![], Some(PushReceipt::Removed)).unwrap();
+        assert!(outbox.open().is_empty());
+    }
+
     #[test]
     fn a_notice_is_open_until_a_channel_takes_it_or_a_front_end_shows_it() {
         let (_dir, outbox) = outbox();
@@ -404,8 +491,10 @@ mod tests {
         let shown = outbox.queue(AlertLevel::Warning, "run", "Blocked: need a token", None).unwrap();
         assert_eq!(outbox.open().len(), 3, "queued is not delivered");
 
-        outbox.record_attempt(&failed, vec![], vec!["webhook to example.com (Slack): HTTP 500".into()]).unwrap();
-        outbox.record_attempt(&sent, vec!["desktop notification".into()], vec!["webhook: timed out".into()]).unwrap();
+        outbox.record_attempt(&failed, vec![], vec!["webhook to example.com (Slack): HTTP 500".into()], None).unwrap();
+        outbox
+            .record_attempt(&sent, vec!["desktop notification".into()], vec!["webhook: timed out".into()], None)
+            .unwrap();
         outbox.mark_seen(&shown, "terminal").unwrap();
 
         let open = outbox.open();
@@ -422,19 +511,19 @@ mod tests {
     fn having_no_channel_is_not_an_attempt_and_retries_back_off_then_stop() {
         let (_dir, outbox) = outbox();
         let id = outbox.queue(AlertLevel::Warning, "watchdog", "stalled", None).unwrap();
-        outbox.record_attempt(&id, vec![], vec![]).unwrap();
+        outbox.record_attempt(&id, vec![], vec![], None).unwrap();
         let now = Utc::now();
         let notice = outbox.open().remove(0);
         assert_eq!(notice.attempts, 0);
         assert!(notice.retry_due(now), "never tried: due at once");
 
-        outbox.record_attempt(&id, vec![], vec!["webhook: HTTP 503".into()]).unwrap();
+        outbox.record_attempt(&id, vec![], vec!["webhook: HTTP 503".into()], None).unwrap();
         let notice = outbox.open().remove(0);
         assert!(!notice.retry_due(now + chrono::Duration::seconds(30)), "the first retry waits a minute");
         assert!(notice.retry_due(now + chrono::Duration::seconds(61)));
 
         for _ in 1..MAX_ATTEMPTS {
-            outbox.record_attempt(&id, vec![], vec!["webhook: HTTP 503".into()]).unwrap();
+            outbox.record_attempt(&id, vec![], vec!["webhook: HTTP 503".into()], None).unwrap();
         }
         let notice = outbox.open().remove(0);
         assert!(!notice.retry_due(now + chrono::Duration::days(1)), "sending stops after the limit");
@@ -453,7 +542,8 @@ mod tests {
             text: format!("报告 {id}"),
             task: None,
         };
-        let sent = OutboxEvent::Attempt { notice, at, delivered: vec!["desktop".into()], failed: vec![] };
+        let sent =
+            OutboxEvent::Attempt { notice, at, delivered: vec!["desktop".into()], failed: vec![], wechat_push: None };
         let mut text = serde_json::to_string(&queued).unwrap() + "\n";
         if heard {
             text += &(serde_json::to_string(&sent).unwrap() + "\n");

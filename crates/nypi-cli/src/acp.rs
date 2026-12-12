@@ -71,8 +71,24 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
         anyhow::bail!("no ACP agent is named {name}; the agents: {}", settings.tasks.acp_agent_names().join(", "));
     };
     let checked = check_profile(paths, &settings, &name, profile, full).await;
-    nypi_core::acp_worker::HarnessCheck::record(paths, name, checked.is_ok())?;
-    checked
+    let report = match checked {
+        Ok(report) => report,
+        Err(error) => {
+            nypi_core::acp_worker::HarnessCheck::record(paths, name, false, None)?;
+            return Err(error);
+        }
+    };
+    let failed = report.lines.iter().filter(|line| !line.ok).count();
+    nypi_core::acp_worker::HarnessCheck::record(paths, name.clone(), failed == 0, report.signed_in)?;
+    let scrubber = nypi_core::shared::live_scrubber(&paths.home);
+    for line in report.lines {
+        println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, scrubber.scrub(&line.text));
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} check(s) failed: see tasks.{name} in settings, or run tasks on runner native");
+    }
+    println!("{name} works as NyPi uses it.");
+    Ok(())
 }
 
 async fn check_profile(
@@ -81,7 +97,7 @@ async fn check_profile(
     name: &str,
     profile: &nypi_core::config::AcpAgentSettings,
     full: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<nypi_core::acp_worker::CheckReport> {
     if !profile.enabled {
         anyhow::bail!("the coding harness {name} is disabled");
     }
@@ -106,19 +122,7 @@ async fn check_profile(
     .map_err(|error| anyhow::anyhow!(error))?;
     println!("Checking {name} ({}){}", profile.binary, if full { ", with a refused write" } else { "" });
     let fabric = settings.tasks.fabric.enabled.then_some(profile.mcp_transport);
-    let lines =
-        nypi_core::acp_worker::check(name, launch, std::sync::Arc::new(nypi_core::acp::connect), full, fabric).await;
-    let scrubber = nypi_core::shared::live_scrubber(&paths.home);
-    let mut failed = 0;
-    for line in &lines {
-        println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, scrubber.scrub(&line.text));
-        failed += usize::from(!line.ok);
-    }
-    if failed > 0 {
-        anyhow::bail!("{failed} check(s) failed: see tasks.{name} in settings, or run tasks on runner native");
-    }
-    println!("{name} works as NyPi uses it.");
-    Ok(())
+    Ok(nypi_core::acp_worker::check(name, launch, std::sync::Arc::new(nypi_core::acp::connect), full, fabric).await)
 }
 
 fn on(yes: bool) -> &'static str {

@@ -183,6 +183,9 @@ pub enum ToNode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessDeclaration {
+    /// Additional facts when the machine takes a fleet sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<HarnessProfile>,
     /// The profile's name: `agy`, `codex`, or a name under `tasks.acpAgents` on that device.
     pub name: String,
     /// The protocol it speaks: `acp`.
@@ -193,6 +196,21 @@ pub struct HarnessDeclaration {
     /// How it reaches a Fabric endpoint, as the device's own profile says (decision D111).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_transport: Option<FabricTransport>,
+}
+
+/// A machine's own profile and the result of its last explicit sign-in and message check.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HarnessProfile {
+    pub installed: bool,
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub fallback: bool,
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub signed_in: Option<bool>,
+    pub passed: Option<bool>,
 }
 
 /// How a harness on a node reaches the task's Fabric MCP endpoint on that node's loopback.
@@ -460,11 +478,46 @@ pub struct Identity {
     pub home: Option<String>,
 }
 
+/// Sampled with a link heartbeat, never on a tool call. Older nodes omit the sample.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MachineHealth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_one: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_memory: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk: Option<u64>,
+}
+
+/// Only the node's own user settings describe how it runs tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePolicy {
+    pub approval: DeviceApproval,
+    pub sandbox: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceApproval {
+    Off,
+    Risky,
+    All,
+}
+
 /// What a node tells the hub when it connects, and again when it changes: the hub's register of
 /// nodes (devices.md section 8) is the last report of each.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Box<MachineHealth>>,
+    /// Operational policy read on the device that executes its calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<DevicePolicy>,
     pub identity: Identity,
     pub tools: Vec<ToolDeclaration>,
     /// The calls it is carrying out now.
@@ -524,6 +577,8 @@ mod tests {
     #[test]
     fn a_node_declares_what_it_is_and_what_it_can_do() {
         let report = Report {
+            health: None,
+            policy: None,
             relay: false,
             identity: Identity {
                 name: "laptop".into(),
@@ -676,8 +731,13 @@ mod tests {
         });
         let report: Report = serde_json::from_value(older).unwrap();
         assert!(report.harnesses.is_empty());
-        let declared =
-            HarnessDeclaration { name: "agy".into(), protocol: "acp".into(), available: true, mcp_transport: None };
+        let declared = HarnessDeclaration {
+            profile: None,
+            name: "agy".into(),
+            protocol: "acp".into(),
+            available: true,
+            mcp_transport: None,
+        };
         let report = Report { harnesses: vec![declared.clone()], ..report };
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["harnesses"], json!([{ "name": "agy", "protocol": "acp", "available": true }]));

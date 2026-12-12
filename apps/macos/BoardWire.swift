@@ -91,7 +91,8 @@ func liveBody(_ name: String, _ json: [String: Any]) -> [String: Any]? {
 /// The devices of the home screen (`Now.devices`) that are connected now.
 func devicesLinked(_ now: [String: Any]) -> Int {
     let devices = now["devices"] as? [[String: Any]] ?? []
-    return devices.filter { $0["connected"] as? Bool ?? false }.count
+    // The hub itself is online even with no other device linked to it.
+    return devices.filter { ($0["connected"] as? Bool ?? false) && $0["role"] as? String != "hub" }.count
 }
 
 /// One item of the home screen's inbox (`nypi_board_proto::InboxItem`), read as far as the app

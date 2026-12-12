@@ -64,6 +64,7 @@ struct PlayedAgent {
 impl HarnessHost for PlayedAgent {
     fn declarations(&self) -> Vec<HarnessDeclaration> {
         vec![HarnessDeclaration {
+            profile: None,
             name: "agy".into(),
             protocol: "acp".into(),
             available: true,

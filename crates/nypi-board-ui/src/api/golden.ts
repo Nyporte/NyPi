@@ -7,6 +7,11 @@ import type * as wire from "./generated";
 export const golden = {
   Action: [
     {
+      "action": "cancelBlocked",
+      "since": "2026-11-30T09:00:00Z",
+      "task": "t1"
+    },
+    {
       "action": "approve",
       "id": "ap-1"
     },
@@ -518,6 +523,16 @@ export const golden = {
     "succeeds",
     "changes"
   ] satisfies wire.CommandWhen[],
+  DeviceAdmission: [
+    "personal",
+    "exec-only",
+    "browser"
+  ] satisfies wire.DeviceAdmission[],
+  DeviceRole: [
+    "hub",
+    "node",
+    "interface"
+  ] satisfies wire.DeviceRole[],
   EvidenceAction: [
     "command",
     "write",
@@ -529,6 +544,11 @@ export const golden = {
     "request",
     "other"
   ] satisfies wire.EvidenceAction[],
+  FleetApproval: [
+    "off",
+    "risky",
+    "all"
+  ] satisfies wire.FleetApproval[],
   GoalTerm: [
     "short",
     "medium",
@@ -1019,6 +1039,11 @@ export const golden = {
       "traces": []
     }
   ] satisfies wire.LiveEvent[],
+  MachineKind: [
+    "computer",
+    "android",
+    "iphone"
+  ] satisfies wire.MachineKind[],
   ModelSlot: [
     "chat",
     "lookup",
@@ -1121,17 +1146,56 @@ export const golden = {
       "devices": [
         {
           "connected": true,
+          "harnesses": [],
+          "heartbeat": "2026-11-30T09:00:00Z",
+          "hubPid": 12,
+          "kind": "computer",
+          "name": "hub-computer",
+          "paired": [],
+          "role": "hub",
+          "running": 0,
+          "since": "2026-11-30T08:00:00Z",
+          "system": "macOS",
+          "tools": [],
+          "version": "0.4.0"
+        },
+        {
+          "connected": true,
           "harnesses": [
             {
               "available": true,
-              "name": "agy"
+              "name": "agy",
+              "profile": {
+                "checkedAt": "2026-11-30T08:00:00Z",
+                "enabled": true,
+                "fallback": true,
+                "installed": true,
+                "model": null,
+                "passed": true,
+                "signedIn": true,
+                "thinking": null
+              },
+              "sessions": 1
             }
           ],
+          "health": {
+            "availableMemory": null,
+            "freeDisk": 1073741824,
+            "loadOne": 1.0,
+            "memoryBytes": 8589934592
+          },
+          "heartbeat": "2026-11-30T09:00:00Z",
           "kind": "computer",
           "name": "laptop",
           "paired": [
-            "node"
+            "personal"
           ],
+          "policy": {
+            "approval": "risky",
+            "sandbox": true
+          },
+          "relayed": false,
+          "role": "node",
           "running": 1,
           "since": "2026-11-30T08:00:00Z",
           "system": "macOS 15",
@@ -1507,6 +1571,21 @@ export const golden = {
       "code": "notKept"
     }
   ] satisfies wire.Outcome[],
+  Overview: [
+    {
+      "apiCostToday": 0.12,
+      "apiPlanesToday": [
+        "chat"
+      ],
+      "chatModel": "example/chat",
+      "principalAgent": "agy",
+      "principalFallback": true,
+      "wechatBound": true,
+      "wechatLastInbound": "2026-11-30T09:00:00Z",
+      "wechatPush": true,
+      "workerRunner": "codex"
+    }
+  ] satisfies wire.Overview[],
   Plane: [
     "chat",
     "principal",

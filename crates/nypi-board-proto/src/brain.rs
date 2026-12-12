@@ -277,6 +277,10 @@ pub struct SchedulesView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleItem {
+    /// The device on which this schedule acts, absent for the hub.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub id: String,
     /// What sets it off, in its parts: the page says it in words (decision D148).
     pub trigger: ScheduleTrigger,

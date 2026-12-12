@@ -154,6 +154,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: SecretsCommand,
     },
+    /// Bind the user's own WeChat account by scanning an iLink QR code on the hub.
+    WechatLogin,
     /// Check the notification channels: list them and send a test notice.
     Notify {
         #[command(subcommand)]

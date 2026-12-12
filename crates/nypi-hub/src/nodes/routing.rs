@@ -293,6 +293,8 @@ impl NodeLink for ByName {
             Some(node) => node.report(),
             None => {
                 self.nodes.known.lock().unwrap().get(&self.name).map(|known| known.report.clone()).unwrap_or(Report {
+                    health: None,
+                    policy: None,
                     identity: nypi_node::proto::Identity {
                         name: self.name.clone(),
                         kind: nypi_node::proto::DeviceKind::Computer,
