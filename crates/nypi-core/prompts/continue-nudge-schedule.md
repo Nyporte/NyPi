@@ -1,1 +1,1 @@
-If the rest truly has to wait (a long job, a time of day, an outside event), set a schedule with the `schedule` tool that brings you back to it, a command condition where you can test for the thing you wait on, then end with Continuing: and say when you will be back.
+If the rest truly has to wait (a long job, a time of day, an outside event), use the `schedule` tool to set a prompt that brings you back to the work, with a command condition where you can test for the thing you wait on, then end with Continuing: and say when you will be back.

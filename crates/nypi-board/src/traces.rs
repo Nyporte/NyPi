@@ -1435,8 +1435,13 @@ mod tests {
     fn traces_without_a_user_turn_and_the_filters() {
         use principal::Priority::{P1, P2};
         let home = Home::new();
-        let schedule =
-            Trigger::SchedulePrompt { schedule: "s-1".into(), text: "Morning check".into(), goal: None, focus: None };
+        let schedule = Trigger::SchedulePrompt {
+            occurrence: None,
+            schedule: "s-1".into(),
+            text: "Morning check".into(),
+            goal: None,
+            focus: None,
+        };
         home.activation(
             "a-s",
             &[

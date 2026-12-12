@@ -372,7 +372,46 @@ impl Runner {
     }
 
     /// Take a wake into the queue, by priority, as long as there is room.
-    pub(super) fn enqueue(&mut self, wake: Wake) {
+    pub(super) fn enqueue(&mut self, mut wake: Wake) {
+        if let Some((schedule, number)) = wake.trigger.occurrence() {
+            // A full queue leaves the occurrence on disk. After a restart the same accepted
+            // activation is put back until the runner actually starts it.
+            if self.queued.iter().any(|a| a.id == wake.id)
+                || (self.queued.len() >= self.parts.max_queued.max(1)
+                    && !self.queued.iter().any(|a| a.priority == Priority::P2))
+            {
+                return;
+            }
+            let store = ScheduleStore::new(self.parts.paths.schedules());
+            let admission = match store.accept(schedule, number) {
+                Ok(Some(state)) => state,
+                Ok(None) => return,
+                Err(error) => return self.handoff_error(schedule, error),
+            };
+            // Keep the admitted prompt and focus if its story was already written. The
+            // scheduler may have rendered a newer template while this activation was queued.
+            let saved = match admission {
+                crate::schedule::Handoff::Triggered => None,
+                crate::schedule::Handoff::Accepted => {
+                    read_activation(&self.parts.paths, &wake.id).into_iter().find_map(|event| match event {
+                        ActivationEvent::Created { trigger, .. }
+                            if trigger.occurrence() == Some((schedule, number)) =>
+                        {
+                            Some(*trigger)
+                        }
+                        _ => None,
+                    })
+                }
+            };
+            let activation = if let Some(trigger) = saved {
+                wake.trigger = trigger;
+                Activation::of(wake)
+            } else {
+                self.created(wake)
+            };
+            self.insert(activation);
+            return;
+        }
         let review = matches!(wake.trigger, Trigger::Idle { .. });
         // A `direct` task's Done needs no review: chat tells the user now (decision D105).
         if let Trigger::TaskSettled(settled) = &wake.trigger
@@ -818,6 +857,14 @@ impl Runner {
         pack.render_with(&crate::prompt_book::PromptBook::new(&self.parts.paths))
     }
 
+    /// A failed durable transition leaves the occurrence available to the next scheduler tick.
+    fn handoff_error(&self, schedule: &str, error: std::io::Error) {
+        self.parts.inspector.alert(crate::inspector::Alert::new(
+            crate::inspector::AlertLevel::Error,
+            format!("Could not hand off schedule {schedule}: {error}"),
+        ));
+    }
+
     /// Run `activation` until it ends or the user's signal suspends it.
     pub(super) async fn activate(
         &mut self,
@@ -825,6 +872,17 @@ impl Runner {
         waking: &mut mpsc::UnboundedReceiver<Wake>,
         open: &mut bool,
     ) {
+        // Starting the activation consumes its durable queue entry. A suspension continues
+        // this activation in memory and must not claim the occurrence a second time.
+        if !activation.started
+            && let Some((schedule, number)) = activation.trigger.occurrence()
+        {
+            match ScheduleStore::new(self.parts.paths.schedules()).start(schedule, number) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => return self.handoff_error(schedule, error),
+            }
+        }
         *self.current.lock().unwrap() = Some(Current {
             id: activation.id.clone(),
             trace_id: activation.trace_id.clone(),

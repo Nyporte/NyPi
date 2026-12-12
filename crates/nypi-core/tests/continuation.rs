@@ -141,3 +141,140 @@ async fn the_word_is_taken_as_given_when_the_rule_is_off_and_a_resume_then_holds
     assert_eq!(user_texts(&faux, 0).last().unwrap(), &nudge(home.path()), "the resume asks it to go on");
     assert_eq!(second.ledger().get(&id).unwrap().state, TaskState::Done);
 }
+
+/// Pause delivery of one scripted reply. The first rendezvous proves that the worker is inside
+/// its run; the second releases it after the other task has committed its changes.
+fn pause_reply(runtime: &mut Runtime, which: usize) -> std::sync::Arc<tokio::sync::Barrier> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let sync = gate.clone();
+    let requests = AtomicUsize::new(0);
+    let stream = runtime.agent.config.stream_fn.clone();
+    runtime.agent.config.stream_fn = Arc::new(move |model, context, options| {
+        let mut source = stream(model, context, options);
+        if requests.fetch_add(1, Ordering::Relaxed) != which {
+            return source;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sync = sync.clone();
+        tokio::spawn(async move {
+            sync.wait().await;
+            sync.wait().await;
+            while let Some(event) = source.recv().await {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    });
+    gate
+}
+
+/// An overdue one-shot keeps tests independent of the clock and the scheduler's interval.
+fn follow_up(action: &str) -> FauxResponse {
+    FauxResponse::tool_call(
+        "add",
+        "schedule",
+        json!({
+            "action": "add", "trigger": {"kind": "at", "at": "2000-01-01T00:00:00Z"},
+            "then": action, "text": "Check the result."
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_concurrent_worker_cannot_claim_its_siblings_schedule() {
+    use nypi_core::watchdog::{Finding, check_waiting};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    std::fs::write(paths.settings(), r#"{ "maxContinuations": 0 }"#).unwrap();
+    let store = ScheduleStore::new(paths.schedules());
+    let promise = FauxResponse::text("Continuing: waiting for the result.");
+    let mut a = runtime(home.path(), home.path(), &FauxProvider::new(vec![promise.clone()]), SessionMode::Ephemeral);
+    let mut b = runtime(
+        home.path(),
+        home.path(),
+        &FauxProvider::new(vec![follow_up("prompt"), promise]),
+        SessionMode::Ephemeral,
+    );
+    let gate = pause_reply(&mut a, 0);
+    let (sink, _rx) = mpsc::unbounded_channel();
+    let (a, b) = tokio::join!(a.prompt("Observe.", &sink), async {
+        gate.wait().await;
+        let outcome = b.prompt("Schedule a follow-up.", &sink).await;
+        gate.wait().await;
+        outcome
+    });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let ledger = nypi_core::ledger::Ledger::new(paths.ledger());
+    let (observer, creator) = (ledger.get(&a.task.unwrap()).unwrap(), ledger.get(&b.task.unwrap()).unwrap());
+    assert_eq!(a.status.kind, StatusKind::Continuing);
+    assert!(a.wake.is_empty() && observer.wake.is_empty());
+    assert_eq!(observer.state, TaskState::Running);
+    let firing = store.due(chrono::Utc::now(), &mut Default::default()).await.pop().unwrap();
+    let id = &firing.schedule.id;
+    assert_eq!(creator.wake, std::slice::from_ref(id));
+    let number = store.record_fired(&firing).unwrap().unwrap();
+    assert_eq!(check_waiting(&creator, &store.load_all()), None);
+    store.accept(id, number).unwrap();
+    assert_eq!(check_waiting(&creator, &store.load_all()), Some(Finding::Continued { schedule: id.clone() }));
+    assert_eq!(check_waiting(&observer, &store.load_all()), None);
+}
+
+#[tokio::test]
+async fn settling_after_its_schedule_fired_or_was_cancelled() {
+    use nypi_core::runtime::{Job, RunRequest};
+    use nypi_core::schedule::ScheduleEvent;
+    use nypi_core::watchdog::{Finding, check_waiting};
+    for (action, cancel, accept) in
+        [("prompt", false, false), ("prompt", false, true), ("prompt", true, false), ("notify", false, true)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().into() };
+        std::fs::write(paths.settings(), r#"{ "maxContinuations": 0 }"#).unwrap();
+        let store = ScheduleStore::new(paths.schedules());
+        let promise = FauxResponse::text("Continuing: checking the result.");
+        let faux = FauxProvider::new(vec![follow_up(action), promise.clone(), promise]);
+        let mut worker = runtime(home.path(), home.path(), &faux, SessionMode::Ephemeral);
+        let gate = pause_reply(&mut worker, 1);
+        let (sink, _rx) = mpsc::unbounded_channel();
+        let (outcome, id) = tokio::join!(worker.prompt("Check back.", &sink), async {
+            gate.wait().await;
+            let firing = store.due(chrono::Utc::now(), &mut Default::default()).await.pop().unwrap();
+            let id = firing.schedule.id.clone();
+            if cancel {
+                store.append(&ScheduleEvent::Cancelled { id: id.clone(), at: now(), by: "user".into() }).unwrap();
+                assert_eq!(store.record_fired(&firing).unwrap(), None, "cancellation beat the due scan");
+            } else {
+                let number = store.record_fired(&firing).unwrap().unwrap();
+                if accept {
+                    store.accept(&id, number).unwrap();
+                }
+            }
+            gate.wait().await;
+            id
+        });
+        let outcome = outcome.unwrap();
+        let task = outcome.task.unwrap();
+        let record = worker.ledger().get(&task).unwrap();
+        if action == "notify" || cancel {
+            assert!(outcome.wake.is_empty());
+            assert_eq!(record.state, TaskState::Running);
+        } else {
+            assert_eq!(outcome.wake, std::slice::from_ref(&id));
+            assert_eq!(record.state, TaskState::Waiting);
+            assert_eq!(
+                check_waiting(&record, &store.load_all()),
+                accept.then_some(Finding::Continued { schedule: id })
+            );
+        }
+        // The same task, sent back for another round, owns none of the first round's adds.
+        let request = RunRequest { task: Some(task), round: 1, ..Default::default() };
+        let again = worker.run_job(&Job::Prompt("Check again.".into()), request, &sink).await.unwrap();
+        assert!(again.wake.is_empty());
+    }
+}

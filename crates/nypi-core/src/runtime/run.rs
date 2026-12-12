@@ -321,7 +321,6 @@ impl Runtime {
         if model {
             self.sync_transcript();
         }
-        let schedules_before = self.active_schedules();
         let mut new_messages = self.run_agent(message, scope, sink).await;
         if let Some(recovery) = self.recovery_for(&new_messages) {
             new_messages.extend(self.recover(recovery, scope, sink).await);
@@ -350,11 +349,9 @@ impl Runtime {
         // Continuing is a promise, and the turn that made it is over (decision D59): it stands
         // only with a schedule set during this run to bring the agent back. Otherwise the agent
         // is told to go on, a bounded number of times, and then the user is told it is stuck.
-        let mut wake = Vec::new();
         let mut nudges = 0;
         while let Some(promise) = status.clone().filter(|s| s.kind == status::StatusKind::Continuing) {
-            wake = self.active_schedules().difference(&schedules_before).cloned().collect();
-            if !wake.is_empty() || self.settings.max_continuations == 0 {
+            if self.settings.max_continuations == 0 || !self.continuations().is_empty() {
                 break;
             }
             if nudges == self.settings.max_continuations {
@@ -437,6 +434,9 @@ impl Runtime {
             Some(pulse.clone()),
             PulsePayload::RunSettled { status: status.clone(), answer: answer.clone() },
         );
+        // A final dossier turn can itself schedule a follow-up and settle Continuing.
+        // Bind the way back from the status and tool receipts of the whole round.
+        let wake = if status.kind == status::StatusKind::Continuing { self.continuations() } else { Vec::new() };
         let outcome = RunOutcome {
             final_stop: last.as_ref().map(|a| a.stop_reason),
             error: last.as_ref().and_then(|a| a.error_message.clone()),
@@ -511,9 +511,12 @@ impl Runtime {
         Some(crate::prompt_book::PromptBook::new(&self.paths).render("report-nudge", &[("path", &path), ("why", why)]))
     }
 
-    /// Ids of the schedules that can still fire.
-    fn active_schedules(&self) -> std::collections::BTreeSet<String> {
-        crate::schedule::ScheduleStore::new(self.paths.schedules()).active().into_iter().map(|s| s.id).collect()
+    /// Only this task round's successful calls can supply its way back. A prompt can already
+    /// have fired by the time the model finishes its reply.
+    pub(super) fn continuations(&self) -> Vec<String> {
+        let task = self.task.lock().unwrap().clone();
+        let Some(record) = task.and_then(|id| self.ledger.get(&id)) else { return Vec::new() };
+        crate::schedule::ScheduleStore::new(self.paths.schedules()).continuations(&record.created_schedules)
     }
 
     /// Whether the agent has the `schedule` tool, its only way to come back later on its own.

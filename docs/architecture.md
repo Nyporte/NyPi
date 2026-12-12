@@ -590,11 +590,13 @@ makes the task out of date, a stale temporary worktree or branch, an ordinary to
 around an error by another approach, and when its task no longer applies it removes a temporary worktree or branch it
 made itself that holds no changes and reports what it found as `Done`, with the facts, for its principal to decide.
 
-**Continuing needs a way back** (decision D59). A run that ends `Continuing` is over unless something brings the agent
-back, so the status stands only when the run set a schedule that is still active; its task then goes to `Waiting` in
-the ledger. Otherwise the runtime tells the agent its turn is over
+**Continuing needs a way back** (decisions D59, D160). A worker's successful `schedule add` result names the schedule
+in `ToolOutput.details`. Its `toolFinished` ledger event records that id and the task round. A resume keeps these ids
+and a send-back starts with its own empty set. On `Continuing`, the worker records `Waiting` with its prompt schedules
+that can still fire, have an outstanding occurrence, or have already handed off work. Otherwise the runtime tells the agent its turn is over
 (`status::continue_nudge`): finish now, set a schedule, or say Done, Blocked, or Failed. After `maxContinuations` (3)
-such promises the run becomes a synthesized `Blocked` with an alert.
+such promises the run becomes a synthesized `Blocked` with an alert. At zero the runtime keeps an unsupported
+`Continuing` as a running task subject to the ordinary stall check.
 
 **Stuck runs** (decision D73). A run with no progress at all (no reply text, no tool call starting, ending, or writing
 output; a tool repeating the same output does not count; waiting for an approval is not stuck) for `stuckMinutes` (30)
@@ -890,10 +892,16 @@ one place (`Schedule::due_at`), so what is shown of an overdue one is what the s
 is `notify` (a notice) or `prompt` (work for the conversation, at the folder and device the schedule was set at; a
 command condition set at a device is run on that device and left alone while it is away).
 
-- The scheduler is a module of the hub and runs nowhere else (decision D153): it checks every 30 s, publishes
-  `triggered` (source `timer` or `condition`), and records the firing before acting on it, so a crash can drop a
-  firing but never repeat one. While no hub runs nothing fires; what came due meanwhile fires, once and late, when
-  one runs again.
+- The hub checks every 30 s. A due observation commits one `fired` event containing its occurrence number, then
+  publishes a `triggered` pulse. The schedule id and number identify that firing everywhere. Cancellation before
+  this commit prevents it. After the commit it is owed, even if the schedule finishes or later firings come due.
+  Every round also offers outstanding occurrences, including finished one-shots (D160).
+- The Principal durably accepts a prompt when it admits it to its queue. A full queue leaves it owed. The activation
+  has id `a-<schedule>-<number>`, including after a restart while queued. The saved activation keeps its admitted prompt and focus. Its start consumes the accepted entry.
+  The outbox admits a notice under `n-<schedule>-<number>` before the scheduler acknowledges it. Reoffering that
+  occurrence finds the same notice. Delivery attempts to a channel still follow the outbox's retry rules (§4.8).
+- A firing written before D160 retains its time, observation and count. It has no acceptance receipt. A finished
+  historical firing stays finished, and an active recurring schedule uses the next number on its next firing.
 - The agent sets schedules with the `schedule` tool; a command condition passes the guard and approval policy as the
   `bash` call it will become. The tool steers toward the cheapest form (decision D41): text to wait for belongs in a
   command condition that tests for it, and a prompt on a trigger that can fire often gets a note that each firing is
@@ -1962,12 +1970,9 @@ many times a minute, and it is copied only when an event arrives while one of th
   ("Interrupted: ... not run again", or "Not run"), an errored half-reply is dropped, and the run continues from the
   transcript. After `RESTART_LIMIT` (5) attempts in one round the task fails instead. `nypi tasks resume <id>` opens a task's
   session and runs it to the end, or leaves it to the hub when the conversation holds it.
-- **What a waiting task waits on** (decision D150). `Waiting` names the schedules the run set to bring the agent back
-  (`schedules`), and the watchdog judges it by one rule (`watchdog::check_waiting`): one of them fired, the task
-  continued; none of them still pending, it is abandoned. Nothing else is waited on: the tokens and predicates of
-  decisions D75, D79, and D129 (another task, an approval, a join, a race) had no writer left. A line an older
-  version wrote may still carry its predicate (`on`), which is not read; its ids are, and one that names no schedule
-  (a task `t-…`, a background specialist `d-…`) counts as gone, so such a task is handed to the user as Blocked.
+- **What a waiting task waits on** (D150, D160). The ledger's `waiting.schedules` names the prompt schedules
+  created in the task's own round (§3.6). An older ledger's ids still read, including a legacy `on` predicate
+  which the watchdog ignores. Its only rule for these tasks is `watchdog::check_waiting` below.
 - `nypi tasks` lists open tasks (`--all` for finished), `show <id>` one with its trace, `cancel <id>` closes one.
 
 **The watchdog** (decision D23; rules in `nypi-core/src/watchdog.rs`, acting in `nypi-hub/src/watchdog.rs`). A
@@ -1982,9 +1987,10 @@ is abandoned. Per open task:
   slept is taken out of a heartbeat's age, and for `WAKE_GRACE` (90 s, three of a task's heartbeats) after a wake or
   a clock set no task is found stalled, since the task's own heartbeat timer stood still through the sleep as the
   watchdog's did;
-- `Waiting`: judged by the schedules it names. Done ("continued by schedule ...") when one fired, since the work
-  went on as that schedule's own task; nothing while one is pending; `BlockedOnUser` with an alert when none is
-  pending and none fired (all cancelled, or an older ledger's wait on something that is no schedule);
+- `Waiting`: the Principal's durable acceptance of any named prompt closes the original task as `Done`. An active
+  prompt or one triggered and pending handoff keeps it waiting. With no such way back it becomes `BlockedOnUser`
+  with an alert. This covers notices, cancelled schedules with no outstanding occurrence, unknown ids and historical
+  one-shots without a receipt;
 - `Running` with a `Continuing` note and no way back: the user is alerted once while its process lives, and it is
   resumed once the process is gone;
 - its process died: after `resumeAfterSeconds` (120), so a user restarting NyPi resumes it in place, the hub takes it

@@ -136,6 +136,7 @@ async fn the_owners_signal_suspends_an_event_which_resumes_told_what_was_decided
     let (chat, mut events) = chat::start(runtime(home.path(), work.path()), options(&chat_model, &principal_model));
     let principal = chat.principal().clone();
     let event = principal.wake(Trigger::SchedulePrompt {
+        occurrence: None,
         schedule: "s-1".into(),
         text: "Review the goals.".into(),
         goal: None,
@@ -218,6 +219,7 @@ async fn waiting_activations_run_by_priority() {
     // A review, then an event, while the user's runs: neither preempts it.
     let idle = principal.wake(Trigger::Idle { why: "quiet".into(), digest: "Nothing open.".into() });
     let fired = principal.wake(Trigger::SchedulePrompt {
+        occurrence: None,
         schedule: "s-2".into(),
         text: "Check the backup.".into(),
         goal: None,
@@ -693,6 +695,7 @@ async fn a_steer_can_stop_the_command_a_worker_is_stuck_on() {
     until("the command runs", || chat.pool().describe(None).contains("bash sleep 30 (running for")).await;
     let started = Instant::now();
     principal.wake(Trigger::SchedulePrompt {
+        occurrence: None,
         schedule: "s-1".into(),
         text: "Look in on the fetch.".into(),
         goal: None,

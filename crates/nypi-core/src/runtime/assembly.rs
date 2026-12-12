@@ -93,6 +93,7 @@ impl ToolObserver for CitationObserver {
 /// Writes tool intents to the ledger after the Inspector allowed them and before they run, and
 /// their completion after (decision D22).
 struct TaskObserver {
+    run: Arc<Mutex<RunState>>,
     ledger: Arc<Ledger>,
     task: Arc<Mutex<Option<TaskId>>>,
     inspector: Arc<Inspector>,
@@ -126,6 +127,13 @@ impl ToolObserver for TaskObserver {
             at: ledger::now(),
             call_id: call.id.clone(),
             is_error: output.is_error,
+            schedule: (call.name == "schedule" && !output.is_error)
+                .then(|| crate::tools::schedule::ScheduleTool::added(&output))
+                .flatten()
+                .map(|id| crate::ledger::CreatedSchedule {
+                    round: self.run.lock().unwrap().request.round,
+                    id: id.into(),
+                }),
         });
         output
     }
@@ -771,8 +779,13 @@ impl Runtime {
             reflections,
             ..
         } = harness;
-        let task_observer =
-            Arc::new(TaskObserver { ledger: ledger.clone(), task: task.clone(), inspector: inspector.clone() });
+        let run = Arc::default();
+        let task_observer = Arc::new(TaskObserver {
+            run: Arc::clone(&run),
+            ledger: ledger.clone(),
+            task: task.clone(),
+            inspector: inspector.clone(),
+        });
         let config = AgentConfig {
             api_key: resolve_model_key(&model, &paths.auth()),
             model,
@@ -903,7 +916,7 @@ impl Runtime {
             parent_task,
             active_tasks: options.active_tasks,
             device,
-            run: Arc::default(),
+            run,
             made_from: options,
             observing: false,
             engine,

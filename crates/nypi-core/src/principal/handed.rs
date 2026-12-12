@@ -17,7 +17,7 @@ use crate::review_log::Why;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A schedule fired.
-    Schedule,
+    Schedule { occurrence: Option<u64> },
     /// Material came in through the inbound webhook.
     Material,
     /// A Global Duty Review asked for by hand, by either command.
@@ -42,14 +42,14 @@ pub struct Handed {
 pub fn trigger(paths: &Paths, handed: Handed) -> Trigger {
     let Handed { kind, text, source, focus, note } = handed;
     match kind {
-        Kind::Schedule => {
+        Kind::Schedule { occurrence } => {
             let schedule = match source {
                 PulseSource::Timer { schedule } => schedule,
                 PulseSource::Condition { condition } => condition,
                 _ => String::new(),
             };
             let goal = crate::schedule::ScheduleStore::new(paths.schedules()).get(&schedule).and_then(|s| s.goal);
-            Trigger::SchedulePrompt { schedule, text, goal, focus }
+            Trigger::SchedulePrompt { schedule, occurrence, text, goal, focus }
         }
         Kind::Material => {
             let note = note.unwrap_or_default();
@@ -129,7 +129,7 @@ mod tests {
         let paths = Paths { home: home.path().to_path_buf() };
         let fired = Handed {
             source: PulseSource::Timer { schedule: "s-1".into() },
-            ..handed(Kind::Schedule, "Check the build")
+            ..handed(Kind::Schedule { occurrence: None }, "Check the build")
         };
         assert!(matches!(
             trigger(&paths, fired),

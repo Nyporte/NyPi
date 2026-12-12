@@ -197,6 +197,9 @@ pub enum LedgerEvent {
         at: String,
         call_id: String,
         is_error: bool,
+        /// A successful schedule add, with the round that executed the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<CreatedSchedule>,
     },
     /// The user's verdict on the result, as `nypi rate` wrote it before decision D151 retired
     /// it with the scorecard. Nothing writes one now and nothing reads what it says (its
@@ -206,6 +209,13 @@ pub enum LedgerEvent {
         task: TaskId,
         at: String,
     },
+}
+
+/// The schedule id in a completed tool result belongs to exactly one round of its task.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreatedSchedule {
+    pub round: u32,
+    pub id: String,
 }
 
 impl LedgerEvent {
@@ -275,6 +285,9 @@ pub struct TaskRecord {
     pub dispatches: u32,
     /// The schedules a waiting task counts on to bring the agent back.
     pub wake: Vec<String>,
+    /// The current round's successful adds, kept across a resume until it is sent back.
+    #[serde(skip)]
+    pub created_schedules: Vec<String>,
     /// The task's workspace in the vault, when it has one (decision D78).
     pub workspace: Option<String>,
     /// The goal (`g-…`) the task serves, when it serves one (decision D85).
@@ -578,6 +591,23 @@ impl Ledger {
         Ok(())
     }
 
+    /// A watchdog snapshot may precede a cancellation or a send-back. Close only the waiting
+    /// round it actually checked, then tell the board about that committed transition.
+    pub fn settle_waiting(&self, seen: &TaskRecord, state: TaskState, note: String) -> std::io::Result<bool> {
+        let changed = self.tasks.append_with(|tasks| {
+            let same = tasks
+                .0
+                .get(&seen.id)
+                .is_some_and(|t| t.state == TaskState::Waiting && t.round == seen.round && t.wake == seen.wake);
+            let event = same.then(|| LedgerEvent::State { task: seen.id.clone(), at: now(), state, note });
+            (event.into_iter().collect(), same)
+        })?;
+        if changed {
+            crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![seen.id.0.clone()]);
+        }
+        Ok(changed)
+    }
+
     /// Look at every task, by id, without copying them. Only what was appended to the log since
     /// the last look is read. Unreadable lines (a crash mid-write) are skipped. `look` must not
     /// come back to the ledger.
@@ -658,6 +688,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 dispatched_at: None,
                 dispatches: 0,
                 wake: Vec::new(),
+                created_schedules: Vec::new(),
                 workspace: None,
                 goal_id: None,
                 spawned_by_activation: None,
@@ -684,6 +715,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.dispatches = 0;
             record.dispatched_at = None;
             record.open_tools.clear();
+            record.created_schedules.clear();
             record.wake.clear();
         }
         LedgerEvent::Resumed { at, pid, pulse, .. } => {
@@ -728,7 +760,12 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.open_tools.push(OpenTool { call_id, tool, summary });
             recover(record);
         }
-        LedgerEvent::ToolFinished { at, call_id, .. } => {
+        LedgerEvent::ToolFinished { at, call_id, schedule, .. } => {
+            if let Some(created) = schedule
+                && created.round == record.round
+            {
+                record.created_schedules.push(created.id);
+            }
             record.heartbeat_at = at;
             record.open_tools.retain(|t| t.call_id != call_id);
             recover(record);
@@ -769,6 +806,7 @@ pub(crate) mod testing {
             dispatched_at: None,
             dispatches: 0,
             wake: Vec::new(),
+            created_schedules: Vec::new(),
             workspace: None,
             goal_id: None,
             spawned_by_activation: None,
@@ -975,7 +1013,13 @@ mod tests {
         ledger.append(&tool(&dead, "c1")).unwrap();
         ledger.append(&tool(&dead, "c2")).unwrap();
         ledger
-            .append(&LedgerEvent::ToolFinished { task: dead.clone(), at: now(), call_id: "c1".into(), is_error: false })
+            .append(&LedgerEvent::ToolFinished {
+                task: dead.clone(),
+                at: now(),
+                call_id: "c1".into(),
+                is_error: false,
+                schedule: None,
+            })
             .unwrap();
         let done = created(&ledger, i32::MAX as u32 - 1);
         ledger.append(&state(&done, TaskState::Done)).unwrap();

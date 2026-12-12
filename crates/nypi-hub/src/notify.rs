@@ -550,12 +550,22 @@ pub struct Notice<'a> {
 /// all leaves the notice open instead of lost. Returns the channels that failed.
 pub async fn post(paths: &Paths, notifier: Option<&Notifier>, notice: Notice<'_>) -> Vec<String> {
     let (id, text) = queue(paths, notice);
+    send_queued(paths, notifier, id.as_deref(), &text).await
+}
+
+/// Deliver an already recorded notice. The outbox owns retries if the hub stops while sending.
+pub(crate) async fn send_queued(
+    paths: &Paths,
+    notifier: Option<&Notifier>,
+    id: Option<&str>,
+    text: &str,
+) -> Vec<String> {
     let sent = match notifier {
-        Some(notifier) => notifier.send_all(&text).await,
+        Some(notifier) => notifier.send_all(text).await,
         // Nowhere to send it from here: it waits in the outbox for a process that has.
         None => Sent::default(),
     };
-    if let Some(id) = &id
+    if let Some(id) = id
         && (!sent.delivered.is_empty() || !sent.failed.is_empty())
     {
         let _ = Outbox::new(paths.outbox()).record_attempt(id, sent.delivered, sent.failed.clone());
@@ -587,8 +597,9 @@ pub fn queue(paths: &Paths, notice: Notice<'_>) -> (Option<String>, String) {
 /// Take what the user heard of long ago out of a large outbox (decision D136). A failure costs
 /// nothing but the room: the next round tries again.
 async fn compact(paths: &Paths) {
-    let (outbox, lock) = (paths.outbox(), paths.home.join("run").join("outbox.lock"));
-    let compacting = tokio::task::spawn_blocking(move || Outbox::new(outbox).compact(chrono::Utc::now(), &lock));
+    let paths = paths.clone();
+    let compacting =
+        tokio::task::spawn_blocking(move || Outbox::new(paths.outbox()).compact(chrono::Utc::now(), &paths));
     if let Ok(Ok(Some(compacted))) = compacting.await {
         tokio::time::sleep(COMPACTED_WATCH).await;
         // Dropping it looks at the replaced file once more.

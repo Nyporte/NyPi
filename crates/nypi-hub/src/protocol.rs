@@ -34,6 +34,7 @@ pub(crate) struct Sourced {
     pub(crate) origin: Option<Origin>,
     /// The pulse that led to it: the timer firing in the hub, for the causal chain.
     pub(crate) cause: Option<PulseId>,
+    pub(crate) occurrence: Option<u64>,
     /// Where it works: the place its schedule or task recorded.
     pub(crate) focus: Option<Focus>,
     /// The vault note material handed in was saved as (the inbound webhook's).
@@ -48,9 +49,16 @@ impl Sourced {
         if matches!(source, PulseSource::UserInput { .. } | PulseSource::UserTyping { .. }) {
             return Err("a sourced prompt cannot claim to be the user's".into());
         }
-        let Prompt { message, focus, origin, cause, note, .. } = prompt;
-        let sourced =
-            Sourced { text: message, source, origin, cause: cause.map(PulseId), focus: focus.map(place), note };
+        let Prompt { message, focus, origin, cause, note, occurrence, .. } = prompt;
+        let sourced = Sourced {
+            text: message,
+            source,
+            origin,
+            occurrence,
+            cause: cause.map(PulseId),
+            focus: focus.map(place),
+            note,
+        };
         if sourced.text.trim().is_empty() && sourced.handed() != Some(Kind::Review) {
             return Err("message is required".into());
         }
@@ -62,7 +70,7 @@ impl Sourced {
     /// else, which runs as a task.
     pub(crate) fn handed(&self) -> Option<Kind> {
         match self.origin.as_ref()? {
-            Origin::Timer => Some(Kind::Schedule),
+            Origin::Timer => Some(Kind::Schedule { occurrence: self.occurrence }),
             Origin::Inbox => Some(Kind::Material),
             Origin::Review | Origin::GoalsReview => Some(Kind::Review),
             Origin::Other(_) => None,
@@ -497,7 +505,7 @@ mod tests {
         let fired = sourced(json!({ "type": "prompt", "message": "Check", "source": { "type": "timer", "schedule": "s-1" },
                                     "origin": "timer", "cause": "p-1", "focus": { "device": "mini", "cwd": "/srv/app" } }))
         .unwrap();
-        assert_eq!(fired.handed(), Some(Kind::Schedule));
+        assert_eq!(fired.handed(), Some(Kind::Schedule { occurrence: None }));
         assert_eq!(
             (fired.cause, fired.focus.unwrap().to_string()),
             (Some(PulseId("p-1".into())), "/srv/app on mini".into())

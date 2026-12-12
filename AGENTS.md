@@ -80,8 +80,11 @@ before changing what a rule protects. Code is named only where a change must go 
   and a review are chosen per task. Add no default that brings them back.
 - **Nothing counts failures to make the agent persist** (D78): no error counters, no file-type gates. A rule of the
   "after N failures do X" kind needs a decision first.
-- **A waiting task waits on schedules and nothing else**, by one rule, `watchdog::check_waiting` (D150): one fired, it
-  continues; none pending, it is abandoned and the user is told. Never add a kind of wait.
+- **A waiting task waits on its own round's prompt schedules** (D150, D160). Record the schedule id from the
+  successful tool result. Only `watchdog::check_waiting` judges the wait. Acceptance by the Principal continues it;
+  while a prompt can still be handed off it waits, and otherwise the user is told. A notice cannot continue work.
+- **A firing stays owed until its receiver accepts it** (D160). Identify it by schedule and occurrence number through
+  retries and restart. Restore queued prompts under the same activation id and notices under the same outbox id.
 - **Nothing without a writer or a caller** (D150): a variant, a `pub` item, or a field comes with what writes or calls
   it, in the same change, and goes with its last one.
 - **Facts stay typed** (D150). A model's words are read once, where they come in (`status.rs`, `MarkerFilter`); from

@@ -132,7 +132,7 @@ impl ThreePlanes {
     /// with is the Principal's own policy (`principal::handed`).
     fn wake_principal(&mut self, records: &Records, sourced: Sourced) -> Result<(Taken, String), String> {
         let kind = sourced.handed().ok_or("nothing here decides a prompt from there")?;
-        let Sourced { text, source, origin, cause, focus, note } = sourced;
+        let Sourced { text, source, origin, cause, focus, note, .. } = sourced;
         // One Global Duty Review at a time (decision D145). The Principal lets a second one go
         // too; refused here, whoever asked hears why.
         if kind == Kind::Review && self.chat.principal().reviewing() {
@@ -140,7 +140,9 @@ impl ThreePlanes {
         }
         let handed = Handed { kind, text, source, focus, note };
         let trigger = handed::trigger(&self.paths, handed);
-        let activation = nypi_core::principal::new_activation_id();
+        let activation = trigger
+            .occurrence()
+            .map_or_else(nypi_core::principal::new_activation_id, |(id, number)| format!("a-{id}-{number}"));
         // What it begins is of the trace it continues, else of its own (decision D121).
         let trace = trigger.trace_id().unwrap_or(&activation).to_string();
         self.chat.principal().wake_caused(activation.clone(), trigger, cause);

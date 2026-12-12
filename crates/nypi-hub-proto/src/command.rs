@@ -189,6 +189,9 @@ impl Serialize for Request {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prompt {
+    /// The hub scheduler's persisted occurrence. Only its in-process order can carry this.
+    #[serde(skip)]
+    pub occurrence: Option<u64>,
     #[serde(default)]
     pub message: String,
     /// How it joins a run under way, when one is.

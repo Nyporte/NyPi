@@ -123,6 +123,9 @@ pub enum Trigger {
     /// A schedule fired with a prompt, for the goal it serves, where it was set.
     SchedulePrompt {
         schedule: String,
+        /// The scheduler's occurrence; absent on older stories and ordinary sourced prompts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<u64>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal: Option<String>,
@@ -294,6 +297,14 @@ impl Trigger {
             Trigger::TaskSettled(settled) => settled.brief.trace_id.as_deref(),
             Trigger::TaskSettledBatch { tasks } => tasks.iter().find_map(|settled| settled.brief.trace_id.as_deref()),
             Trigger::Inbound { .. } | Trigger::SchedulePrompt { .. } | Trigger::Idle { .. } => None,
+        }
+    }
+
+    /// A firing that the hub must hand off exactly once, even when the order is offered again.
+    pub fn occurrence(&self) -> Option<(&str, u64)> {
+        match self {
+            Trigger::SchedulePrompt { schedule, occurrence: Some(number), .. } => Some((schedule, *number)),
+            _ => None,
         }
     }
 

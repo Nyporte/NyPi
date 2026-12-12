@@ -722,6 +722,7 @@ mod tests {
             )
             .unwrap();
         let trigger = nypi_core::principal::Trigger::SchedulePrompt {
+            occurrence: None,
             schedule: every.clone(),
             text: "Check orders".into(),
             goal: None,
@@ -733,7 +734,12 @@ mod tests {
         );
         // An older firing's activation is not its last one, and one that only notified started none.
         for (id, ago) in [(&every, 31), (&file, 4000)] {
-            let fired = nypi_core::schedule::ScheduleEvent::Fired { id: id.clone(), at: home.ago(ago), observed: None };
+            let fired = nypi_core::schedule::ScheduleEvent::Fired {
+                id: id.clone(),
+                at: home.ago(ago),
+                observed: None,
+                occurrence: None,
+            };
             store.append(&fired).unwrap();
         }
         let view = schedules(&ReadCache::new(), &home.paths, home.now);

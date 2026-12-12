@@ -1,8 +1,8 @@
 //! Runs timers and condition triggers (nypi-core/src/schedule.rs) and the `nypi schedule`
 //! command. The scheduler is a module of the hub, and only the hub runs it (decision D153): it
 //! checks the schedules every 30 s, and one that came due while no hub ran fires once the hub is
-//! back. A firing is recorded before it is acted on, so a crash can lose a firing but never repeat
-//! one. A notice goes to the interfaces and the notification channels. A prompt is handed to the
+//! back. Each firing stays on disk until its receiver takes the occurrence by its stable identity.
+//! A notice goes to the interfaces and the notification channels. A prompt is handed to the
 //! hub as an order (jobs.rs), for its conversation, where it is the Principal's to decide and chat
 //! says what comes of it (decisions D85, D152). The scheduler starts no review of Lucia's own:
 //! when a Global Duty Review is due is the Principal's to know (decision D145,
@@ -17,7 +17,7 @@ use nypi_core::config::{KeptSettings, Paths};
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
 use nypi_core::prompt_book::PromptBook;
 use nypi_core::pulse::{PulseBus, PulsePayload, PulseSource};
-use nypi_core::schedule::{Action, CommandWhen, Firing, ScheduleEvent, ScheduleStore, Trigger};
+use nypi_core::schedule::{Action, CommandWhen, Schedule, ScheduleEvent, ScheduleStore, Trigger};
 
 use crate::jobs::{Jobs, Order};
 use crate::notify::{self, Notice, Notifier};
@@ -29,6 +29,14 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(30);
 pub struct Round {
     pub reports: Vec<(AlertLevel, String)>,
     pub orders: Vec<Order>,
+}
+
+/// A notice here already has its durable outbox id. Errors still have to be reported.
+#[derive(Debug, Default)]
+struct ScheduleRound {
+    errors: Vec<String>,
+    notices: Vec<(String, String)>,
+    orders: Vec<Order>,
 }
 
 /// Check the schedules in the background for as long as the hub runs. What fires is told to the
@@ -50,12 +58,16 @@ pub fn spawn(
         let mut interval = tokio::time::interval(CHECK_EVERY);
         loop {
             interval.tick().await;
-            let round = run_once(&paths, &kept, &mut checked, Some(&bus), devices.clone());
-            let round = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, round).await.unwrap_or_default();
-            for (level, message) in round.reports {
+            let round = run_once(&paths, &kept, &mut checked, Some(&bus), devices.clone()).await;
+            for message in round.errors {
+                let level = AlertLevel::Error;
                 inspector.alert(Alert::new(level, message.clone()));
                 let notice = Notice { source: "scheduler", level, text: &message, task: None, shown_in: None };
                 notify::post(&paths, notifier.as_ref(), notice).await;
+            }
+            for (id, text) in round.notices {
+                inspector.alert(Alert::new(AlertLevel::Notice, text.clone()));
+                notify::send_queued(&paths, notifier.as_ref(), Some(&id), &text).await;
             }
             for order in round.orders {
                 jobs.take(order);
@@ -71,52 +83,81 @@ async fn run_once(
     checked: &mut BTreeMap<String, chrono::DateTime<Utc>>,
     bus: Option<&PulseBus>,
     devices: Option<Arc<dyn nypi_core::place::DeviceLookup>>,
-) -> Round {
+) -> ScheduleRound {
     // A command condition was written by the agent and runs here unattended: under the tool
     // sandbox, built from the user's own settings (never a project's).
     let settings = kept.now(|why| crate::daemon::log(&format!("warning: {why}")));
     let protected = nypi_core::protected::Protected::new(paths, &settings.env_files);
     let (sandbox, _) = nypi_core::sandbox::Sandbox::detect(&settings.sandbox, &protected);
     let store = ScheduleStore::new(paths.schedules()).sandboxed(sandbox).with_devices(devices);
-    let mut reports = Vec::new();
-    let mut orders = Vec::new();
-    for firing in store.due(Utc::now(), checked).await {
-        if let Err(error) = store.record_fired(&firing) {
-            reports.push((AlertLevel::Error, format!("Could not record schedule {}: {error}", firing.schedule.id)));
-            continue;
+    let mut round = ScheduleRound::default();
+    let mut causes = BTreeMap::new();
+    // Bound the condition scan alone. Even a round of slow device checks must offer work
+    // already committed by an earlier tick.
+    let scan = tokio::time::timeout(crate::watchdog::ROUND_LIMIT, store.due(Utc::now(), checked)).await;
+    let firings = scan.unwrap_or_else(|_| {
+        round.errors.push("Schedule condition checks timed out.".to_owned());
+        Vec::new()
+    });
+    for firing in firings {
+        let schedule = &firing.schedule;
+        match store.record_fired(&firing) {
+            Ok(Some(number)) => {
+                if let Some(bus) = bus {
+                    let pulse = bus.publish(
+                        source(schedule),
+                        None,
+                        PulsePayload::Triggered {
+                            schedule: schedule.id.clone(),
+                            text: schedule.action.text().to_owned(),
+                        },
+                    );
+                    causes.insert((schedule.id.clone(), number), pulse);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => round.errors.push(format!("Could not record schedule {}: {error}", schedule.id)),
         }
-        // Said on the hub's bus: the run it leads to, in whichever thread, names it as its cause.
-        let fired = bus.map(|bus| {
-            bus.publish(
-                source(&firing),
-                None,
-                PulsePayload::Triggered {
-                    schedule: firing.schedule.id.clone(),
-                    text: firing.schedule.action.text().to_string(),
-                },
-            )
-        });
-        match &firing.schedule.action {
-            Action::Notify { text } => reports.push((AlertLevel::Notice, format!("⏰ {text}"))),
-            // The conversation takes it: what comes of it is chat's to say, so nothing is posted
-            // beside it.
-            Action::Prompt { .. } => {
-                let (cwd, prompt) = prompt_of(paths, &firing.schedule);
-                let schedule = firing.schedule.id.clone();
-                let remote = firing.schedule.remote.clone();
-                let source = source(&firing);
-                orders.push(Order::Prompt { schedule, cwd, remote, text: prompt, source, cause: fired });
+    }
+    // Includes earlier rounds and finished one-shots. Merely returning an order, or writing
+    // it into a channel, leaves its entry here for the receiver.
+    for schedule in store.outstanding() {
+        for &number in schedule.outstanding.keys() {
+            match &schedule.action {
+                Action::Notify { text } => {
+                    let text = nypi_core::shared::live_scrubber(&paths.home).scrub(&format!("⏰ {text}"));
+                    let queued =
+                        nypi_core::outbox::Outbox::new(paths.outbox()).queue_scheduled(&schedule.id, number, &text);
+                    match queued.and_then(|id| store.accept(&schedule.id, number).map(|before| before.and(id))) {
+                        Ok(Some(id)) => round.notices.push((id, text)),
+                        Ok(None) => {}
+                        Err(error) => round.errors.push(format!("Could not hand off notice {}: {error}", schedule.id)),
+                    }
+                }
+                Action::Prompt { .. } => {
+                    let (cwd, text) = prompt_of(paths, &schedule);
+                    round.orders.push(Order::Prompt {
+                        schedule: schedule.id.clone(),
+                        occurrence: number,
+                        cwd,
+                        remote: schedule.remote.clone(),
+                        text,
+                        source: source(&schedule),
+                        cause: causes.remove(&(schedule.id.clone(), number)),
+                    });
+                }
             }
         }
     }
-    Round { reports, orders }
+    round
 }
 
-pub fn source(firing: &Firing) -> PulseSource {
-    if firing.schedule.trigger.is_condition() {
-        PulseSource::Condition { condition: firing.schedule.id.clone() }
+/// The hub's pulse identifies what brought this schedule due.
+fn source(schedule: &Schedule) -> PulseSource {
+    if schedule.trigger.is_condition() {
+        PulseSource::Condition { condition: schedule.id.clone() }
     } else {
-        PulseSource::Timer { schedule: firing.schedule.id.clone() }
+        PulseSource::Timer { schedule: schedule.id.clone() }
     }
 }
 
@@ -224,6 +265,158 @@ pub fn cancel(paths: &Paths, id: &str) -> anyhow::Result<i32> {
 mod tests {
     use super::*;
 
+    /// Each phase has a fresh runtime: dropping it destroys the shell, the Principal, its
+    /// in-memory queue, the Jobs channel and any unconsumed orders at the chosen boundary.
+    #[test]
+    fn a_one_shot_survives_restart_before_trigger_before_acceptance_and_in_the_accepted_queue() {
+        use crate::daemon::tests::{primary, runtime};
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep};
+        use nypi_core::schedule::Handoff;
+        use nypi_hub_proto::{Command, FromHub, Origin, Prompt, Request};
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().into() };
+        let store = || ScheduleStore::new(paths.schedules());
+        let id = store()
+            .add(
+                Trigger::At { at: "2000-01-01T00:00:00Z".into() },
+                Action::Prompt { text: "Inspect the result.".into() },
+                "user",
+                home.path(),
+                false,
+            )
+            .unwrap();
+        let restart = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let tick = || async {
+            let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
+            assert!(round.errors.is_empty(), "{:?}", round.errors);
+            round.orders
+        };
+        let conversation = |model: &FauxProvider| {
+            let thread = primary(runtime(home.path(), home.path(), model));
+            let jobs = Jobs::new(
+                paths.clone(),
+                thread.clone(),
+                Arc::new(|_, _, _, _, _| {
+                    Box::pin(async { anyhow::bail!("scheduled prompts belong to the Principal") })
+                }),
+            );
+            (thread, jobs)
+        };
+        restart().block_on(async {
+            assert_eq!(store().due(Utc::now(), &mut Default::default()).await.len(), 1);
+            assert_eq!(store().get(&id).unwrap().fired, 0);
+        });
+        restart().block_on(async {
+            assert!(matches!(tick().await.as_slice(), [Order::Prompt { occurrence: 1, .. }]));
+            assert!(store().active().is_empty());
+            assert_eq!(store().get(&id).unwrap().outstanding[&1], Handoff::Triggered);
+        });
+        restart().block_on(async {
+            // Occupy the Principal, so the real receiver can accept but cannot start this wake.
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let busy = FauxProvider::answering({
+                let entered = entered.clone();
+                move |_| {
+                    entered.notify_one();
+                    let mut held = FauxResponse::text("Waiting.");
+                    held.steps.insert(0, FauxStep::Hold(Arc::default()));
+                    Some(held)
+                }
+            });
+            let (primary, jobs) = conversation(&busy);
+            let blocker = Prompt {
+                source: Some(serde_json::to_value(PulseSource::Timer { schedule: "other".into() }).unwrap()),
+                origin: Some(Origin::Timer),
+                ..Prompt::said("Other work.")
+            };
+            assert!(primary.thread().send(Request::new(None, Command::Prompt(blocker))));
+            tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.unwrap();
+            for order in tick().await {
+                jobs.take(order);
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while store().get(&id).unwrap().outstanding[&1] != Handoff::Accepted {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the busy Principal admitted it to its durable queue");
+        });
+        restart().block_on(async {
+            // An accepted activation retains the trigger its first receiver recorded.
+            let changed = "New template: {{trigger}}, {{by}}, {{set}}. {{text}}";
+            PromptBook::new(&paths).save("scheduled-task", changed).unwrap();
+            let args = serde_json::json!({ "disposition": "completed", "reason": "checked" });
+            let model = FauxProvider::new(vec![
+                FauxResponse::tool_call("done", "conclude_activation", args),
+                FauxResponse::text("Checked."),
+            ]);
+            let (primary, jobs) = conversation(&model);
+            let mut records = primary.thread().records();
+            // Two outstanding offers for the same accepted work must resolve to one start.
+            let first = tick().await;
+            let second = tick().await;
+            assert_eq!((first.len(), second.len()), (1, 1));
+            for order in first.into_iter().chain(second) {
+                jobs.take(order);
+            }
+            let activation = format!("a-{id}-1");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let record = records.recv().await.unwrap();
+                    if matches!(&record.record.body, FromHub::ActivationFinished(end) if end.activation_id == activation) {
+                        break;
+                    }
+                }
+            }).await.expect("the restored activation finished");
+            let opening = model.requests().into_iter().next().unwrap();
+            assert!(opening.messages.iter().any(|message| matches!(message,
+                nypi_ai::Message::User(u) if nypi_ai::text_of(&u.content).contains("This task was scheduled")
+            )));
+        });
+        restart().block_on(async {
+            assert!(tick().await.is_empty(), "a dispatched one-shot stays dispatched");
+            let events = nypi_vault::jsonl::records::<ScheduleEvent>(&paths.schedules());
+            assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Fired { .. })).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Accepted { .. })).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e, ScheduleEvent::Started { .. })).count(), 1);
+            let story = nypi_core::principal::read_activation(&paths, &format!("a-{id}-1"));
+            use nypi_core::principal::ActivationEvent;
+            assert_eq!(story.iter().filter(|e| matches!(e, ActivationEvent::Created { .. })).count(), 1);
+            assert_eq!(story.iter().filter(|e| matches!(e, ActivationEvent::Started { .. })).count(), 1);
+        });
+    }
+
+    /// A crash after the outbox accepted but before the schedule acknowledgement must not
+    /// enqueue a second notice. The outbox and scheduler access their normal persisted logs.
+    #[tokio::test]
+    async fn replay_finds_the_same_outbox_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().into() };
+        let store = ScheduleStore::new(paths.schedules());
+        let id = store
+            .add(
+                Trigger::At { at: "2000-01-01T00:00:00Z".into() },
+                Action::Notify { text: "Check the result.".into() },
+                "user",
+                home.path(),
+                false,
+            )
+            .unwrap();
+        let firing = store.due(Utc::now(), &mut Default::default()).await.pop().unwrap();
+        let number = store.record_fired(&firing).unwrap().unwrap();
+        let outbox = nypi_core::outbox::Outbox::new(paths.outbox());
+        let receipt = outbox.queue_scheduled(&id, number, "⏰ Check the result.").unwrap().unwrap();
+        outbox.mark_seen(&receipt, "terminal").unwrap();
+        let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
+        assert!(round.errors.is_empty());
+        assert!(round.notices.is_empty(), "a notice already shown stays shown");
+        assert_eq!(outbox.load().len(), 1);
+        assert!(store.outstanding().is_empty());
+        assert_eq!(store.get(&id).unwrap().continuation(), None);
+    }
+
     #[tokio::test]
     async fn a_due_notice_fires_once() {
         let home = tempfile::tempdir().unwrap();
@@ -244,12 +437,12 @@ mod tests {
 
         let mut checked = BTreeMap::new();
         let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, Some(&bus), None).await;
-        assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
+        assert_eq!(round.notices.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["⏰ Call the dentist"]);
         assert!(round.orders.is_empty(), "a notice is nothing to carry out");
         let pulse = triggered.try_recv().unwrap();
         assert_eq!(pulse.source, PulseSource::Timer { schedule: id.clone() });
         assert!(
-            run_once(&paths, &KeptSettings::home(&paths), &mut checked, Some(&bus), None).await.reports.is_empty(),
+            run_once(&paths, &KeptSettings::home(&paths), &mut checked, Some(&bus), None).await.notices.is_empty(),
             "recorded, so never twice"
         );
         assert!(store.get(&id).unwrap().finished);
@@ -265,7 +458,7 @@ mod tests {
         let id = store.add(Trigger::At { at: past }, action, "user", work.path(), false).unwrap();
 
         let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
-        assert!(round.reports.is_empty(), "the conversation says what comes of it: {:?}", round.reports);
+        assert!(round.notices.is_empty(), "the conversation says what comes of it: {:?}", round.notices);
         let [Order::Prompt { schedule, cwd, text, source, cause: None, .. }] = round.orders.as_slice() else {
             panic!("one prompt to carry out: {:?}", round.orders)
         };
@@ -289,7 +482,7 @@ mod tests {
         set(Action::Prompt { text: "run the backup".into() });
         set(Action::Notify { text: "Call the dentist".into() });
         let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
-        assert_eq!(round.reports, [(AlertLevel::Notice, "⏰ Call the dentist".to_string())]);
+        assert_eq!(round.notices.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["⏰ Call the dentist"]);
         assert!(matches!(round.orders.as_slice(), [Order::Prompt { .. }]), "still carried out: {:?}", round.orders);
     }
 
@@ -355,14 +548,14 @@ mod tests {
         let mut checked = BTreeMap::new();
         // Not there yet, as mini's own folder says (the file exists on this side under no name).
         let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await;
-        assert!(round.reports.is_empty(), "{:?}", round.reports);
+        assert!(round.notices.is_empty(), "{:?}", round.notices);
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
         // While mini is away nothing is observed, and what was last seen stays.
         devices.1.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(site.path().join("ready.flag"), "").unwrap();
         checked.clear();
-        assert!(run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await.reports.is_empty());
+        assert!(run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await.notices.is_empty());
         assert!(store.get(&id).unwrap().observed.unwrap().starts_with("failed"));
 
         // Back, and the file is there on mini: the schedule fires.
@@ -370,9 +563,9 @@ mod tests {
         checked.clear();
         let round = run_once(&paths, &KeptSettings::home(&paths), &mut checked, None, lookup()).await;
         assert!(
-            round.reports.iter().any(|(_, text)| text.contains("the build on mini is ready")),
+            round.notices.iter().any(|(_, text)| text.contains("the build on mini is ready")),
             "{:?}; last observed {:?}",
-            round.reports,
+            round.notices,
             store.get(&id).map(|schedule| (schedule.observed, schedule.fired))
         );
     }
@@ -391,7 +584,7 @@ mod tests {
         for file in files {
             std::fs::write(paths.settings(), file).unwrap();
             let round = run_once(&paths, &KeptSettings::home(&paths), &mut BTreeMap::new(), None, None).await;
-            assert!(round.orders.is_empty() && round.reports.is_empty(), "{file}: {round:?}");
+            assert!(round.orders.is_empty() && round.notices.is_empty(), "{file}: {round:?}");
         }
         assert!(!paths.dmn_passes().exists(), "and nothing was recorded as a pass");
     }

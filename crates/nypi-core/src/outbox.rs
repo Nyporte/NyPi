@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::Paths;
 use crate::inspector::AlertLevel;
 use crate::ledger::TaskId;
+use crate::schedule::{Action, ScheduleStore};
 
 /// Sends tried before a notice is left for the next front end to show.
 pub const MAX_ATTEMPTS: u32 = 8;
@@ -187,6 +189,11 @@ impl Drop for Compacted {
     }
 }
 
+/// The outbox and its compactor use the same receiver identity for a firing.
+fn scheduled_notice_id(schedule: &str, occurrence: u64) -> String {
+    format!("n-{schedule}-{occurrence}")
+}
+
 impl Outbox {
     pub fn new(path: PathBuf) -> Self {
         let notices = crate::jsonl::Folded::shared(&path);
@@ -214,6 +221,26 @@ impl Outbox {
             task: task.cloned(),
         })?;
         Ok(id)
+    }
+
+    /// Admit a scheduler occurrence by its stable id. A restart between the outbox write and
+    /// the schedule acknowledgement finds the same notice, including any delivery attempts.
+    pub fn queue_scheduled(&self, schedule: &str, occurrence: u64, text: &str) -> std::io::Result<Option<String>> {
+        let id = scheduled_notice_id(schedule, occurrence);
+        self.notices.append_with(|notices| {
+            if let Some(existing) = notices.list.iter().find(|n| n.id == id) {
+                return (Vec::new(), existing.retry_due(Utc::now()).then_some(id));
+            }
+            let event = OutboxEvent::Queued {
+                notice: id.clone(),
+                at: crate::ledger::now(),
+                level: AlertLevel::Notice,
+                source: "scheduler".into(),
+                text: text.to_owned(),
+                task: None,
+            };
+            (vec![event], Some(id))
+        })
     }
 
     /// Record one round of sending. A round with no channel at all is not an attempt.
@@ -249,25 +276,42 @@ impl Outbox {
     /// half of it, so what a rewrite costs is paid for by as many notices added since the last one.
     /// What is kept stays line for line: every open notice, however old, every recent one, and
     /// lines this version cannot read. The new file is written whole and renamed under the log's
-    /// write lock, so a crash leaves one or the other; `lock` keeps other processes from rewriting
-    /// it at once. None when there was nothing to do, or another process is at it.
-    pub fn compact(&self, now: DateTime<Utc>, lock: &Path) -> std::io::Result<Option<Compacted>> {
-        self.compact_above(COMPACT_ABOVE_BYTES, now, lock)
+    /// write lock, so a crash leaves one or the other; the home's round lock keeps other processes from rewriting
+    /// it at once. A schedule still owed its acknowledgement keeps its outbox receipt. None when there was nothing to do, or another process is at it.
+    pub fn compact(&self, now: DateTime<Utc>, paths: &Paths) -> std::io::Result<Option<Compacted>> {
+        self.compact_above(COMPACT_ABOVE_BYTES, now, paths)
     }
 
-    fn compact_above(&self, bytes: u64, now: DateTime<Utc>, lock: &Path) -> std::io::Result<Option<Compacted>> {
+    fn compact_above(&self, bytes: u64, now: DateTime<Utc>, paths: &Paths) -> std::io::Result<Option<Compacted>> {
         // One look at its size is all a small outbox costs.
         if std::fs::metadata(&self.path).map_or(0, |meta| meta.len()) <= bytes {
             return Ok(None);
         }
+        // A long shutdown can outlast notice retention between the two receivers' writes.
+        // Only consider the schedule log once there are receipts old enough to compact.
+        let protected = std::cell::OnceCell::new();
         let worth_it = |notices: &Notices| {
-            let goes = notices.long_heard(now);
+            let mut goes = notices.long_heard(now);
+            if !goes.is_empty() {
+                let keep = protected.get_or_init(|| {
+                    let mut ids = HashSet::new();
+                    for schedule in ScheduleStore::new(paths.schedules()).outstanding() {
+                        if matches!(schedule.action, Action::Notify { .. }) {
+                            ids.extend(schedule.outstanding.keys().map(|n| scheduled_notice_id(&schedule.id, *n)));
+                        }
+                    }
+                    ids
+                });
+                goes.retain(|id| !keep.contains(id));
+            }
             (!goes.is_empty() && goes.len() * 2 >= notices.list.len()).then_some(goes)
         };
         if self.notices.read(|notices| worth_it(notices).is_none()) {
             return Ok(None);
         }
-        let Some(round) = nypi_vault::round_lock::RoundLock::try_take(lock) else { return Ok(None) };
+        let Some(round) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/outbox.lock")) else {
+            return Ok(None);
+        };
         let rewritten = nypi_vault::atomic::update(&self.path, true, |before| {
             // Opened before it is replaced: its late lines are read from this handle.
             let replaced = std::fs::File::open(&self.path)?;
@@ -421,7 +465,7 @@ mod tests {
     #[test]
     fn compaction_takes_out_only_what_was_heard_of_long_ago() {
         let (dir, outbox) = outbox();
-        let lock = dir.path().join("run/outbox.lock");
+        let paths = Paths { home: dir.path().into() };
         let old: String = (0..6).map(|n| lines(&format!("n-old{n}"), 200 + n, true)).collect();
         let kept = lines("n-open", 400, false) + "{\"event\":\"later\",\"x\":1}\n" + &lines("n-new", 3, true);
         std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
@@ -429,13 +473,13 @@ mod tests {
         outbox.mark_seen("n-late", "terminal").unwrap();
         let late_seen = outbox.load().pop().unwrap();
 
-        assert!(outbox.compact(Utc::now(), &lock).unwrap().is_none(), "a small outbox is left alone");
-        assert!(outbox.compact_above(0, Utc::now() - chrono::Duration::days(100), &lock).unwrap().is_none());
+        assert!(outbox.compact(Utc::now(), &paths).unwrap().is_none(), "a small outbox is left alone");
+        assert!(outbox.compact_above(0, Utc::now() - chrono::Duration::days(100), &paths).unwrap().is_none());
         assert_eq!(ids(&outbox).len(), 9);
 
-        let compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap().expect("most of it is old");
+        let compacted = outbox.compact_above(0, Utc::now(), &paths).unwrap().expect("most of it is old");
         assert_eq!(compacted.dropped, 6);
-        assert!(outbox.compact_above(0, Utc::now(), &lock).unwrap().is_none(), "nothing more to take out");
+        assert!(outbox.compact_above(0, Utc::now(), &paths).unwrap().is_none(), "nothing more to take out");
         drop(compacted);
         assert_eq!(ids(&outbox), ["n-open", "n-new", "n-late"]);
         assert_eq!(outbox.open()[0].id, "n-open");
@@ -449,17 +493,45 @@ mod tests {
         assert_eq!(ids(&outbox), ["n-open", "n-new", "n-late", added.as_str()]);
     }
 
+    /// A hub that was away past retention can still recognise the receipt written just before
+    /// it stopped. Only after acknowledgement may the heard notice be compacted.
+    #[tokio::test]
+    async fn compaction_keeps_an_unacknowledged_schedule_receipt() {
+        use crate::schedule::Trigger;
+        let (dir, outbox) = outbox();
+        let paths = Paths { home: dir.path().into() };
+        let store = ScheduleStore::new(paths.schedules());
+        let schedule = store
+            .add(
+                Trigger::At { at: "2000-01-01T00:00:00Z".into() },
+                Action::Notify { text: "Reminder".into() },
+                "user",
+                dir.path(),
+                false,
+            )
+            .unwrap();
+        let due = store.due(Utc::now(), &mut Default::default()).await.pop().unwrap();
+        let number = store.record_fired(&due).unwrap().unwrap();
+        let notice = outbox.queue_scheduled(&schedule, number, "Reminder").unwrap().unwrap();
+        outbox.mark_seen(&notice, "terminal").unwrap();
+        let later = Utc::now() + chrono::Duration::days(KEEP_DAYS + 1);
+        assert!(outbox.compact_above(0, later, &paths).unwrap().is_none());
+        store.accept(&schedule, number).unwrap();
+        assert!(outbox.compact_above(0, later, &paths).unwrap().is_some());
+        assert!(outbox.load().is_empty());
+    }
+
     /// Another process that had the file open when it was replaced loses nothing.
     #[test]
     fn a_line_written_to_the_replaced_file_reaches_the_new_one() {
         use std::io::Write;
         let (dir, outbox) = outbox();
-        let lock = dir.path().join("run/outbox.lock");
+        let paths = Paths { home: dir.path().into() };
         std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
         std::fs::write(outbox.path(), lines("n-old", 300, true)).unwrap();
         let mut theirs = std::fs::OpenOptions::new().append(true).open(outbox.path()).unwrap();
 
-        let mut compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap().unwrap();
+        let mut compacted = outbox.compact_above(0, Utc::now(), &paths).unwrap().unwrap();
         assert!(ids(&outbox).is_empty());
         theirs.write_all(lines("n-first", 0, false).as_bytes()).unwrap();
         assert_eq!(compacted.catch_up().unwrap(), 1);
@@ -477,7 +549,7 @@ mod tests {
     #[test]
     fn notices_queued_while_it_is_rewritten_are_kept() {
         let (dir, outbox) = outbox();
-        let lock = dir.path().join("run/outbox.lock");
+        let paths = Paths { home: dir.path().into() };
         std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
         let old: String = (0..200).map(|n| lines(&format!("n-old{n}"), 300, true)).collect();
         std::fs::write(outbox.path(), old).unwrap();
@@ -486,7 +558,7 @@ mod tests {
             let outbox = Outbox::new(path);
             (0..40).map(|_| outbox.queue(AlertLevel::Notice, "run", "x", None).unwrap()).collect::<Vec<_>>()
         });
-        let compacted = outbox.compact_above(0, Utc::now(), &lock).unwrap();
+        let compacted = outbox.compact_above(0, Utc::now(), &paths).unwrap();
         let queued = queued.join().unwrap();
         assert_eq!(compacted.expect("most of it is old").dropped, 200);
         assert_eq!(ids(&outbox), queued);

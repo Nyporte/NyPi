@@ -363,6 +363,7 @@ pub fn task(id: &str, state: TaskState, parent: Option<&str>, session: &str) -> 
         dispatched_at: None,
         dispatches: 0,
         wake: Vec::new(),
+        created_schedules: Vec::new(),
         workspace: None,
         goal_id: None,
         spawned_by_activation: None,

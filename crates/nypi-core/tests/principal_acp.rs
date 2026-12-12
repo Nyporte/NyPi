@@ -381,7 +381,13 @@ impl Planes {
     }
 
     fn fires(&self, text: &str) -> String {
-        let trigger = Trigger::SchedulePrompt { schedule: "s-1".into(), text: text.into(), goal: None, focus: None };
+        let trigger = Trigger::SchedulePrompt {
+            occurrence: None,
+            schedule: "s-1".into(),
+            text: text.into(),
+            goal: None,
+            focus: None,
+        };
         self.chat.principal().wake(trigger)
     }
 

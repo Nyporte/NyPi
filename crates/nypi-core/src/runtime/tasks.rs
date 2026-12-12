@@ -386,7 +386,9 @@ impl Runtime {
             Some(Message::Assistant(last)) if last.tool_calls().is_empty() => {
                 let last = last.clone();
                 let status = status::parse(&last.text()).unwrap_or_else(|| status::synthesize(Some(&last)));
-                if status.kind == status::StatusKind::Continuing && self.settings.max_continuations > 0 {
+                let continuing = status.kind == status::StatusKind::Continuing;
+                let wake = if continuing { self.continuations() } else { Vec::new() };
+                if continuing && wake.is_empty() && self.settings.max_continuations > 0 {
                     // It promised to go on and its process died: hold it to its word (D59).
                     let prompts = crate::prompt_book::PromptBook::new(&self.paths);
                     let nudge = Message::user_text(status::continue_nudge(&prompts, self.can_schedule()));
@@ -400,7 +402,7 @@ impl Runtime {
                     status,
                     pulse: pulse.clone(),
                     task: None,
-                    wake: Vec::new(),
+                    wake,
                     citations: Default::default(),
                 })
             }

@@ -1,7 +1,7 @@
 //! Runs the watchdog (nypi-core/src/watchdog.rs) and acts on what it finds: a stalled task is
 //! marked and alerted, a task a dead process left is handed to the hub to be taken up again
 //! (an order, jobs.rs), one that cannot be resumed is failed with an alert, and a task waiting
-//! on a schedule is closed when the schedule fires or handed to the user when it is cancelled.
+//! on a schedule is closed when the Principal accepts its prompt or handed to the user when it is cancelled.
 //! The watchdog is a module of the hub; the supervisor runs it while no hub does, and then leaves
 //! an interrupted task to the hub that comes back, which alone takes work up (decision D153). A
 //! hub may start at any moment beside the supervisor's round (the daemon, or a terminal holding
@@ -133,21 +133,28 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
     let state = |state, note: String| LedgerEvent::State { task: task.id.clone(), at: ledger::now(), state, note };
     Ok(Some(match finding {
         Finding::Continued { schedule } => {
-            // The work went on as a task of its own, the schedule's, which reports for itself.
-            ledger.append(&state(TaskState::Done, format!("continued by schedule {schedule}, which fired")))?;
+            // Chat reports what the Principal does with the follow-up.
+            ledger.settle_waiting(
+                task,
+                TaskState::Done,
+                format!("continued by schedule {schedule}, whose prompt the Principal accepted"),
+            )?;
             return Ok(None);
         }
         Finding::Abandoned => {
             let waited_on = task.wake.join(", ");
-            ledger.append(&state(
+            if !ledger.settle_waiting(
+                task,
                 TaskState::BlockedOnUser,
-                format!("its way back (schedule {waited_on}) is gone without having fired"),
-            ))?;
+                format!("its way back (schedule {waited_on}) cannot hand off a follow-up prompt"),
+            )? {
+                return Ok(None);
+            }
             (
                 AlertLevel::Warning,
                 format!(
-                    "Blocked: task {} said it would continue ({}) and waited on schedule {waited_on}, which is gone \
-                     without having fired, so nothing will bring it back. Goal: {goal}. Ask Lucia to pick it up, or \
+                    "Blocked: task {} said it would continue ({}) and waited on schedule {waited_on}, which can no longer hand off a \
+                     follow-up prompt. Goal: {goal}. Ask Lucia to pick it up, or \
                      close it with nypi tasks cancel {}.",
                     task.id,
                     task.note.trim_start_matches("Continuing:").trim(),
@@ -425,7 +432,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_waiting_task_ends_when_its_schedule_fires_and_goes_to_the_user_when_it_is_cancelled() {
+    async fn a_waiting_task_ends_on_prompt_acceptance_or_alerts_when_cancelled() {
         use nypi_core::schedule::{Action, Firing, ScheduleEvent, Trigger};
         let home = tempfile::tempdir().unwrap();
         let paths = Paths { home: home.path().to_path_buf() };
@@ -455,8 +462,37 @@ mod tests {
             "every schedule is pending: the scheduler owns it"
         );
 
+        // A stale finding from before a send-back cannot settle the next round.
+        let (reopened, _) = wait("Continuing: first round");
+        let stale = ledger.get(&reopened).unwrap();
+        ledger
+            .append(&LedgerEvent::Reopened {
+                task: reopened.clone(),
+                at: ledger::now(),
+                round: 1,
+                prompt: "second round".into(),
+                pid: std::process::id(),
+                pulse: None,
+            })
+            .unwrap();
+        ledger
+            .append(&LedgerEvent::Waiting {
+                task: reopened.clone(),
+                at: ledger::now(),
+                schedules: stale.wake.clone(),
+                note: "second round".into(),
+            })
+            .unwrap();
+        assert!(act(&ledger, &stale, Finding::Abandoned).unwrap().is_none());
+        assert!(act(&ledger, &stale, Finding::Continued { schedule: stale.wake[0].clone() }).unwrap().is_none());
+        assert_eq!(ledger.get(&reopened).unwrap().state, TaskState::Waiting);
+
         let schedule = store.get(&fired_schedule).unwrap();
-        store.record_fired(&Firing { schedule, observed: None, at: chrono::Utc::now() }).unwrap();
+        let occurrence =
+            store.record_fired(&Firing { schedule, observed: None, at: chrono::Utc::now() }).unwrap().unwrap();
+        run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await;
+        assert_eq!(ledger.get(&fired).unwrap().state, TaskState::Waiting, "trigger persisted, still owed");
+        store.accept(&fired_schedule, occurrence).unwrap();
         let gone = ScheduleEvent::Cancelled { id: cancelled_schedule.clone(), at: ledger::now(), by: "user".into() };
         store.append(&gone).unwrap();
         let reports = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await.reports;

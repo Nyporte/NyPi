@@ -34,6 +34,7 @@ pub enum Order {
     /// A fired schedule's prompt, for the folder it was set in (on another device: `remote`).
     Prompt {
         schedule: String,
+        occurrence: u64,
         cwd: PathBuf,
         remote: Option<DeviceFolder>,
         text: String,
@@ -227,11 +228,12 @@ impl Jobs {
     async fn carry_out(&self, order: Order) -> anyhow::Result<()> {
         let inner = &self.0;
         match order {
-            Order::Prompt { cwd, remote, text, source, cause, .. } => {
+            Order::Prompt { occurrence, cwd, remote, text, source, cause, .. } => {
                 // The hub's conversation takes it, after whatever runs, and works where the
                 // schedule was set: in that folder, or at that device's folder.
                 let focus = inner.primary.focus_at(Some(&cwd), remote.as_ref());
                 let prompt = Prompt {
+                    occurrence: Some(occurrence),
                     source: Some(serde_json::to_value(source)?),
                     origin: Some(Origin::Timer),
                     cause: cause.map(|cause| cause.0),
@@ -462,17 +464,30 @@ mod tests {
             Arc::new(|_, _, _, _, _| Box::pin(async { anyhow::bail!("a job runtime was asked for") }));
         let jobs = Jobs::new(paths.clone(), threads.clone(), none);
         let mut hub = threads.bus().subscribe("test", &[]);
+        let store = nypi_core::schedule::ScheduleStore::new(paths.schedules());
+        let schedule = store
+            .add(
+                nypi_core::schedule::Trigger::At { at: "2000-01-01 09:00".into() },
+                nypi_core::schedule::Action::Prompt { text: "check the links".into() },
+                "user",
+                &site,
+                false,
+            )
+            .unwrap();
+        let firing = store.due(chrono::Utc::now(), &mut Default::default()).await.pop().unwrap();
+        let occurrence = store.record_fired(&firing).unwrap().unwrap();
         let fired = threads.bus().publish(
-            PulseSource::Timer { schedule: "s-2".into() },
+            PulseSource::Timer { schedule: schedule.clone() },
             None,
-            nypi_core::pulse::PulsePayload::Triggered { schedule: "s-2".into(), text: "check the links".into() },
+            nypi_core::pulse::PulsePayload::Triggered { schedule: schedule.clone(), text: "check the links".into() },
         );
         jobs.take(Order::Prompt {
-            schedule: "s-2".into(),
+            occurrence,
+            schedule: schedule.clone(),
             cwd: site.clone(),
             remote: None,
             text: "check the links".into(),
-            source: PulseSource::Timer { schedule: "s-2".into() },
+            source: PulseSource::Timer { schedule: schedule.clone() },
             cause: Some(fired.clone()),
         });
         jobs.wait().await;

@@ -159,6 +159,19 @@ pub enum ScheduleEvent {
         at: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observed: Option<String>,
+        /// Older firings had no recoverable identity and cannot safely be replayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<u64>,
+    },
+    /// The outbox or the Principal accepted this occurrence. A queued Principal activation
+    /// remains recoverable until the runner takes it up.
+    Accepted {
+        id: String,
+        occurrence: u64,
+    },
+    Started {
+        id: String,
+        occurrence: u64,
     },
     Cancelled {
         id: String,
@@ -197,9 +210,39 @@ pub struct Schedule {
     pub goal: Option<String>,
     /// The Principal's activation (`a-…`) that set it.
     pub spawned_by_activation: Option<String>,
+    /// Still owed to a receiver, including work accepted into the Principal's durable queue.
+    #[serde(skip)]
+    pub outstanding: BTreeMap<u64, Handoff>,
+    /// Kept across later occurrences and cancellation, so even a late settlement sees its handoff.
+    #[serde(skip)]
+    pub accepted: bool,
+}
+
+/// Outstanding occurrences of a schedule. Only the receiver changes Triggered to Accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    Triggered,
+    Accepted,
+}
+
+/// What a prompt can still do for the task which scheduled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Continuation {
+    Pending,
+    Accepted,
 }
 
 impl Schedule {
+    pub fn continuation(&self) -> Option<Continuation> {
+        if !matches!(self.action, Action::Prompt { .. }) {
+            return None;
+        }
+        if self.accepted {
+            return Some(Continuation::Accepted);
+        }
+        (!self.finished || !self.outstanding.is_empty()).then_some(Continuation::Pending)
+    }
+
     pub fn is_one_shot(&self) -> bool {
         matches!(self.trigger, Trigger::At { .. }) || (self.trigger.is_condition() && !self.repeat)
     }
@@ -246,6 +289,12 @@ struct All {
     place: std::collections::HashMap<String, usize>,
 }
 
+impl All {
+    fn get(&self, id: &str) -> Option<&Schedule> {
+        self.place.get(id).map(|index| &self.list[*index])
+    }
+}
+
 impl crate::jsonl::LogFold for All {
     fn apply(&mut self, line: &str, _: u64) {
         take_in(self, line);
@@ -273,6 +322,8 @@ fn take_in(all: &mut All, line: &str) {
                 finished: false,
                 goal: None,
                 spawned_by_activation: None,
+                outstanding: BTreeMap::new(),
+                accepted: false,
             };
             match known(all, &id) {
                 Some(index) => all.list[index] = schedule,
@@ -287,15 +338,37 @@ fn take_in(all: &mut All, line: &str) {
                 all.list[index].observed = Some(observed);
             }
         }
-        ScheduleEvent::Fired { id, at, observed } => {
+        ScheduleEvent::Fired { id, at, observed, occurrence } => {
             if let Some(index) = known(all, &id) {
                 let s = &mut all.list[index];
                 s.last_fired = Some(at);
                 s.fired += 1;
+                if let Some(number) = occurrence {
+                    s.outstanding.insert(number, Handoff::Triggered);
+                }
                 if observed.is_some() {
                     s.observed = observed;
                 }
                 s.finished |= s.is_one_shot();
+            }
+        }
+        ScheduleEvent::Accepted { id, occurrence } => {
+            if let Some(index) = known(all, &id) {
+                let schedule = &mut all.list[index];
+                if let Some(state) = schedule.outstanding.get_mut(&occurrence) {
+                    schedule.accepted = true;
+                    match schedule.action {
+                        Action::Notify { .. } => {
+                            schedule.outstanding.remove(&occurrence);
+                        }
+                        Action::Prompt { .. } => *state = Handoff::Accepted,
+                    }
+                }
+            }
+        }
+        ScheduleEvent::Started { id, occurrence } => {
+            if let Some(index) = known(all, &id) {
+                all.list[index].outstanding.remove(&occurrence);
             }
         }
         ScheduleEvent::Cancelled { id, .. } => {
@@ -365,7 +438,19 @@ impl ScheduleStore {
     }
 
     pub fn get(&self, id: &str) -> Option<Schedule> {
-        self.read(|all| all.iter().find(|s| s.id == id).cloned())
+        self.schedules.read(|all| all.get(id).cloned())
+    }
+
+    /// The schedules from this round's successful add calls which can bring its worker back.
+    pub(crate) fn continuations(&self, ids: &[String]) -> Vec<String> {
+        self.schedules.read(|all| {
+            ids.iter().filter(|id| all.get(id).and_then(Schedule::continuation).is_some()).cloned().collect()
+        })
+    }
+
+    /// Even a finished one-shot may still have work awaiting the hub.
+    pub fn outstanding(&self) -> Vec<Schedule> {
+        self.read(|all| all.iter().filter(|s| !s.outstanding.is_empty()).cloned().collect())
     }
 
     pub fn add(&self, trigger: Trigger, action: Action, by: &str, cwd: &Path, repeat: bool) -> anyhow::Result<String> {
@@ -476,9 +561,43 @@ impl ScheduleStore {
         firings
     }
 
-    pub fn record_fired(&self, firing: &Firing) -> std::io::Result<()> {
-        let at = firing.at.to_rfc3339();
-        self.append(&ScheduleEvent::Fired { id: firing.schedule.id.clone(), at, observed: firing.observed.clone() })
+    /// Persist the observation and its identity together. A cancellation or another firing
+    /// that won the race with the due scan invalidates the snapshot.
+    pub fn record_fired(&self, firing: &Firing) -> std::io::Result<Option<u64>> {
+        self.schedules.append_with(|all| {
+            let id = &firing.schedule.id;
+            let Some(s) = all.get(id).filter(|s| !s.finished && s.fired == firing.schedule.fired) else {
+                return (vec![], None);
+            };
+            let occurrence = s.fired as u64 + 1;
+            let event = ScheduleEvent::Fired {
+                id: id.clone(),
+                at: firing.at.to_rfc3339(),
+                observed: firing.observed.clone(),
+                occurrence: Some(occurrence),
+            };
+            (vec![event], Some(occurrence))
+        })
+    }
+
+    /// Admit once. Reoffering a queued prompt restores that same activation after a restart.
+    /// None means the occurrence has already left the queue or never existed.
+    pub fn accept(&self, id: &str, number: u64) -> std::io::Result<Option<Handoff>> {
+        self.schedules.append_with(|all| {
+            let before = all.get(id).and_then(|s| s.outstanding.get(&number)).copied();
+            let event = (before == Some(Handoff::Triggered))
+                .then(|| ScheduleEvent::Accepted { id: id.to_owned(), occurrence: number });
+            (event.into_iter().collect(), before)
+        })
+    }
+
+    /// Only the Principal taking the activation off its queue may consume the durable entry.
+    pub(crate) fn start(&self, id: &str, number: u64) -> std::io::Result<bool> {
+        self.schedules.append_with(|all| {
+            let ready = all.get(id).and_then(|s| s.outstanding.get(&number)) == Some(&Handoff::Accepted);
+            let event = ready.then(|| ScheduleEvent::Started { id: id.to_owned(), occurrence: number });
+            (event.into_iter().collect(), ready)
+        })
     }
 }
 
@@ -644,6 +763,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ScheduleStore::new(dir.path().join("schedules.jsonl"));
         (dir, store)
+    }
+
+    /// A pre-D160 firing is history with no delivery receipt. Its count still determines the
+    /// next occurrence of a repeating timer; replaying an old one-shot could execute it twice.
+    #[tokio::test]
+    async fn old_schedule_lines_keep_their_clock_but_never_invent_a_receipt() {
+        let (_dir, store) = store();
+        let old = r#"{"event":"added","id":"once","at":"2000-01-01T00:00:00Z","trigger":{"kind":"at","at":"2000-01-01T00:00:00Z"},"action":{"kind":"prompt","text":"check"},"by":"user","cwd":"/work"}
+{"event":"fired","id":"once","at":"2000-01-01T01:00:00Z"}
+{"event":"added","id":"again","at":"2000-01-01T00:00:00Z","trigger":{"kind":"every","minutes":60},"action":{"kind":"prompt","text":"check"},"by":"user","cwd":"/work"}
+{"event":"fired","id":"again","at":"2000-01-01T01:00:00Z"}
+"#;
+        std::fs::write(store.path(), old).unwrap();
+        assert!(store.outstanding().is_empty());
+        let once = store.get("once").unwrap();
+        assert!(once.finished && once.fired == 1);
+        assert_eq!(once.continuation(), None);
+        assert_eq!(store.get("again").unwrap().continuation(), Some(Continuation::Pending));
+        let mut time = parse_time("2000-01-01T02:00:00Z").unwrap();
+        // Both occurrences are owed even when a third tick precedes acceptance of the first.
+        for number in [2, 3] {
+            let due = store.due(time, &mut BTreeMap::new()).await;
+            assert_eq!(due.len(), 1);
+            assert_eq!(store.record_fired(&due[0]).unwrap(), Some(number));
+            assert_eq!(store.record_fired(&due[0]).unwrap(), None);
+            time += chrono::Duration::hours(1);
+        }
+        for number in [3, 2] {
+            assert_eq!(store.accept("again", number).unwrap(), Some(Handoff::Triggered));
+            assert_eq!(store.accept("again", number).unwrap(), Some(Handoff::Accepted));
+            assert!(store.start("again", number).unwrap());
+            assert!(!store.start("again", number).unwrap());
+            assert_eq!(store.accept("again", number).unwrap(), None);
+        }
+        assert!(store.outstanding().is_empty());
+        assert_eq!(store.get("again").unwrap().continuation(), Some(Continuation::Accepted));
     }
 
     #[tokio::test]
