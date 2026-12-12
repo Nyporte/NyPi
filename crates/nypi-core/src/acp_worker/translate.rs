@@ -185,6 +185,32 @@ impl Translate {
         call
     }
 
+    /// Record a harness call once its identity and result are known. A Principal bridge
+    /// result can never collide with a harness name or a harness-supplied id.
+    pub(crate) fn harness_result(
+        &mut self,
+        turn: &mut AcpTurn<'_>,
+        mut call: Value,
+        started: Instant,
+        failed: bool,
+        scrubber: &LiveScrubber,
+    ) {
+        scrubber.scrub_value(&mut call);
+        let id = format!("acp-{}", call["toolCallId"].as_str().unwrap_or_default());
+        // The same transcript can reach a provider with a 64-character tool-name limit.
+        let native: String = tool_name(&call)
+            .chars()
+            .take(60)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .collect();
+        call["name"] = json!(format!("acp_{native}"));
+        self.start_tool(turn, &id, &call, scrubber);
+        if let Some((mut run, output)) = self.end_tool(&id, &call, failed, scrubber) {
+            run.started = started;
+            self.finish_tool(turn, &id, run, output);
+        }
+    }
+
     /// Begin a call this side carries out itself (the Principal's, over MCP), so nothing of it is
     /// read from the agent's updates. `end_own` ends it.
     pub(crate) fn begin_own(&mut self, turn: &mut AcpTurn<'_>, call: &ToolCall) {
@@ -398,11 +424,11 @@ pub(crate) fn raw_input(call: &Value) -> Option<&Value> {
 }
 
 /// A call's arguments, or its title while it has none.
-pub(super) fn arguments_of(call: &Value) -> Value {
+pub(crate) fn arguments_of(call: &Value) -> Value {
     raw_input(call).cloned().unwrap_or_else(|| json!({ "title": call["title"].as_str().unwrap_or_default() }))
 }
 
-pub(super) fn locations_of(call: &Value) -> Vec<String> {
+pub(crate) fn locations_of(call: &Value) -> Vec<String> {
     call["locations"]
         .as_array()
         .map(|items| items.iter().filter_map(|item| item["path"].as_str().map(str::to_string)).collect())

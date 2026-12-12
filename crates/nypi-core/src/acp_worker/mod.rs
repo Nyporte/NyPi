@@ -53,7 +53,49 @@ pub use launch::{LaunchInputs, LaunchRole, launch, resolve_binary};
 pub use session::SessionWants;
 pub(crate) use session::{CANCEL_GRACE, configure, handshake, new_session};
 pub(crate) use translate::{ARGUMENTS_DETAIL, AcpTurn, Translate, chunk_text, raw_input, usage_of};
-use translate::{ToolRun, arguments_of, finish_failed, locations_of, output_text, summary_of, tool_name};
+use translate::{ToolRun, finish_failed, output_text, summary_of};
+pub(crate) use translate::{arguments_of, locations_of, tool_name};
+
+/// The same call metadata reaches the Inspector from either ACP plane.
+pub(crate) fn permission_request(
+    call: &Value,
+    agent: &str,
+    origin: ApprovalOrigin,
+    cwd: &std::path::Path,
+    target: Option<crate::place::CallTarget>,
+    scrubber: &nypi_vault::secrets::LiveScrubber,
+) -> ExternalApprovalRequest {
+    let tool = tool_name(call);
+    let arguments = arguments_of(call);
+    let kind = call["kind"].as_str().map(str::to_string);
+    let summary = scrubber.scrub(&summary_of(call, &tool, &arguments));
+    let what = kind.as_deref().unwrap_or("tool");
+    ExternalApprovalRequest {
+        origin,
+        call_id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
+        policy_reason: format!("{agent} asks before this {what} action"),
+        tool,
+        kind,
+        summary,
+        arguments,
+        locations: locations_of(call),
+        cwd: cwd.into(),
+        target,
+    }
+}
+
+/// Select a once-only option. Withdrawal or a missing option cancels the request.
+pub(crate) fn permission_answer(options: &Value, allowed: Option<bool>) -> Value {
+    let selected = allowed.and_then(|allow| {
+        let kind = if allow { "allow_once" } else { "reject_once" };
+        options.as_array()?.iter().find(|o| o["kind"] == kind)?["optionId"].as_str()
+    });
+    let outcome = match selected {
+        Some(id) => json!({"outcome": "selected", "optionId": id}),
+        None => json!({"outcome": "cancelled"}),
+    };
+    json!({ "outcome": outcome })
+}
 
 /// The protocol version spoken.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -598,61 +640,27 @@ impl AcpWorker {
     /// prompt that ends first cancels the question.
     fn ask(&self, client: &Arc<AcpClient>, request: Value, params: Value, questions: CancellationToken) {
         let call = &params["toolCall"];
-        let options = params["options"].as_array().cloned().unwrap_or_default();
-        let pick = |kind: &str| {
-            options
-                .iter()
-                .find(|option| option["kind"] == kind)
-                .and_then(|option| option["optionId"].as_str())
-                .map(str::to_string)
-        };
-        // Only ever this call: an "always" answer would let later calls past NyPi's gate.
-        let (allow, reject) = (pick("allow_once"), pick("reject_once"));
-        let kind = call["kind"].as_str().map(str::to_string);
-        let arguments = arguments_of(call);
-        let locations = locations_of(call);
-        let tool = tool_name(call);
-        // A tool of this session's own Fabric server, by its name or through agy's lazy wrapper
-        // (decision D140): the hub's Fabric gate judges the call when it arrives (guard,
-        // reviewer, user), so asking here too would ask the user twice. Only the session's
-        // unguessable server name counts; any other server is judged as usual.
-        if let Some(allow) = allow.as_ref()
-            && self.is_fabric(&tool, &arguments)
-        {
-            client.respond(request, json!({ "outcome": { "outcome": "selected", "optionId": allow } }));
+        // The hub inspects its own Fabric calls at dispatch.
+        if self.is_fabric(&tool_name(call), &arguments_of(call)) {
+            client.respond(request, permission_answer(&params["options"], Some(true)));
             return;
         }
-        let summary = self.scrubber.scrub(&summary_of(call, &tool, &arguments));
-        let what = kind.clone().unwrap_or_else(|| "tool".into());
-        let req = ExternalApprovalRequest {
-            origin: self.origin(),
-            call_id: call["toolCallId"].as_str().unwrap_or_default().to_string(),
-            tool,
-            kind,
-            summary,
-            arguments,
-            locations,
-            policy_reason: format!("{} asks before this {what} action", self.setup.agent),
-            cwd: self.setup.launch.cwd.clone(),
-            target: self.setup.target.clone(),
-        };
+        let req = permission_request(
+            call,
+            &self.setup.agent,
+            self.origin(),
+            &self.setup.launch.cwd,
+            self.setup.target.clone(),
+            &self.scrubber,
+        );
         let (inspector, client) = (self.setup.inspector.clone(), client.clone());
         tokio::spawn(async move {
             let decision = tokio::select! {
                 decision = inspector.approve_external(req) => Some(decision),
                 _ = questions.cancelled() => None,
             };
-            let outcome = match (decision, allow, reject) {
-                (Some(ExternalDecision::Approve), Some(allow), _) => {
-                    json!({ "outcome": "selected", "optionId": allow })
-                }
-                (Some(ExternalDecision::Deny(_)), _, Some(reject)) => {
-                    json!({ "outcome": "selected", "optionId": reject })
-                }
-                // No answer, or no option that says just that: the question is withdrawn.
-                _ => json!({ "outcome": "cancelled" }),
-            };
-            client.respond(request, json!({ "outcome": outcome }));
+            let allowed = decision.map(|decision| matches!(decision, ExternalDecision::Approve));
+            client.respond(request, permission_answer(&params["options"], allowed));
         });
     }
 

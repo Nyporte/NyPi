@@ -3,19 +3,15 @@
 //! context; the session is closed when the activation lets go of it. What the program sends is
 //! sorted by its `sessionId` alone, so what a stopped session still says reaches no other.
 //!
-//! The agent has no hands but the Principal's: its tools are served to it over MCP on the loopback
-//! (`FabricEndpoint`: a random bearer token, and a server name nobody can guess), each call
-//! carried out here as the in-process loop carries its own out (`AgentConfig::carry_out`: the
-//! Inspector first, then its scrubbing), one at a time, and only while a turn of that session is
-//! under way. What was called is taken from these calls, not from the agent's word: agy reports
-//! them without their output. Anything the agent would do with a tool of its own is refused, and
-//! a turn in which it did something unasked is stopped (`lockdown.rs`).
+//! The bridge runs NyPi tools through the Principal's ordinary gates. Native permissions go
+//! through the same Inspector as a worker's. Both routes feed the activation's transcript.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use nypi_agent::{Agent, AgentEvent, EventSink, RunScope, ToolOutput};
 use nypi_ai::{ContentBlock, Message, StopReason, ThinkingLevel, ToolCall, ToolDefinition, Usage};
 use nypi_node::proto::FabricTransport;
@@ -26,11 +22,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::lockdown::{Lockdown, permission_answer};
+use super::harness::{OwnTools, Question, Reports};
 use crate::acp::{AcpClient, AcpConnection, AcpConnector, AcpLaunch, Incoming};
+use crate::acp_worker::permission_request;
 use crate::acp_worker::{
     AcpTurn, CANCEL_GRACE, SessionWants, Translate, chunk_text, configure, handshake, new_session, usage_of,
 };
+use crate::guardian::ApprovalOrigin;
+use crate::inspector::{ExternalDecision, Inspector};
 
 /// How long the agent may go on after a call that ended the activation: its closing words, and
 /// calls it made beside that one.
@@ -44,6 +43,10 @@ const QUIET: Duration = Duration::from_secs(5 * 60);
 #[derive(Clone)]
 pub(super) struct Plan {
     pub(super) agent: String,
+    pub(super) cwd: PathBuf,
+    pub(super) inspector: Arc<Inspector>,
+    pub(super) activation: String,
+    pub(super) logs: super::journal::Logs,
     pub(super) startup: Duration,
     pub(super) transport: FabricTransport,
     /// The agent's own model (`principal.acpModel`); what it chooses without one.
@@ -133,11 +136,14 @@ async fn open(
     loop {
         let (daemon, reused) = {
             let mut slot = slot.lock().await;
-            match slot.as_ref().filter(|daemon| daemon.agent == plan.agent && daemon.client.is_alive()) {
+            match slot
+                .as_ref()
+                .filter(|daemon| daemon.agent == plan.agent && daemon.cwd == plan.cwd && daemon.client.is_alive())
+            {
                 Some(daemon) => (daemon.clone(), true),
                 None => {
                     *slot = None;
-                    let daemon = Arc::new(Daemon::start(&connector, &plan.agent).await?);
+                    let daemon = Arc::new(Daemon::start(&connector, &plan.agent, &plan.cwd).await?);
                     *slot = Some(daemon.clone());
                     (daemon, false)
                 }
@@ -156,38 +162,34 @@ struct Daemon {
     agent: String,
     client: AcpClient,
     sessions: Arc<Sessions>,
-    /// Where it runs: an empty folder of its own, never one of the user's, gone with it.
-    cwd: tempfile::TempDir,
+    /// Launch and session agree even for harness tools relative to the process directory.
+    cwd: PathBuf,
     /// What it said at `initialize` it takes in a prompt (decision D141): the user's images go to
     /// it as images only when it takes them.
     capabilities: crate::attachments::PromptCapabilities,
 }
 
 impl Daemon {
-    async fn start(connector: &AcpConnector, agent: &str) -> Result<Daemon, String> {
-        let cwd = tempfile::Builder::new()
-            .prefix("nypi-principal-")
-            .tempdir()
-            .map_err(|error| format!("no folder for {agent} to run in: {error}"))?;
+    async fn start(connector: &AcpConnector, agent: &str, cwd: &Path) -> Result<Daemon, String> {
         let launch = AcpLaunch {
             codex: None,
             program: agent.into(),
             args: Vec::new(),
             env: Vec::new(),
             env_clear: Vec::new(),
-            cwd: cwd.path().to_path_buf(),
+            cwd: cwd.to_owned(),
         };
         let connection = connector(launch).await?;
         let sessions: Arc<Sessions> = Arc::default();
         let (sorted, out) = (sessions.clone(), connection.outgoing.clone());
         let client = AcpClient::start_with(connection, move |incoming| {
-            if let Some(answer) = sorted.take(incoming) {
+            if let Some(answer) = sorted.take(incoming, &out) {
                 let _ = out.send(answer.to_string());
             }
         });
         let init = handshake(&client, agent).await?;
         let capabilities = crate::attachments::PromptCapabilities::of(&init);
-        Ok(Daemon { agent: agent.to_string(), client, sessions, cwd, capabilities })
+        Ok(Daemon { agent: agent.to_string(), client, sessions, cwd: cwd.to_owned(), capabilities })
     }
 }
 
@@ -199,95 +201,50 @@ enum Frame {
     },
     /// It said or did something else: it is at work.
     Other,
-    /// The agent used a tool of its own unasked.
-    Violation(String),
+    Tool(Value),
+    Question(Question),
 }
 
-/// The program's sessions, by id.
+/// Only active turns have a receiver. Routing never waits for an approval.
 #[derive(Default)]
-struct Sessions(Mutex<HashMap<String, Entry>>);
-
-struct Entry {
-    lockdown: Lockdown,
-    /// The turn under way. Between turns (a suspended activation) what the session still says is
-    /// dropped, and a tool of its own it used is remembered.
-    turn: Option<mpsc::UnboundedSender<Frame>>,
-    violation: Option<String>,
-}
+struct Sessions(Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>);
 
 impl Sessions {
-    /// Sort what the program sent; a request gets the answer to send back. Questions are answered
-    /// here, at once and in every state of the session: only the session's own MCP tools may run,
-    /// and nobody is asked about anything else.
-    fn take(&self, incoming: Incoming) -> Option<Value> {
-        let mut sessions = self.0.lock().unwrap();
-        match incoming {
+    fn take(&self, incoming: Incoming, out: &mpsc::UnboundedSender<String>) -> Option<Value> {
+        let (session, frame) = match incoming {
             Incoming::Notification { method, params } if method == "session/update" => {
-                let entry = sessions.get_mut(params["sessionId"].as_str()?)?;
                 let update = &params["update"];
-                let frame = match update["sessionUpdate"].as_str().unwrap_or_default() {
-                    "agent_thought_chunk" => Frame::Text { thinking: true, text: chunk_text(&update["content"]) },
-                    "agent_message_chunk" => Frame::Text { thinking: false, text: chunk_text(&update["content"]) },
-                    "tool_call" | "tool_call_update" => match entry.lockdown.update(update, Instant::now()) {
-                        Some(why) => Frame::Violation(why),
-                        None => Frame::Other,
+                let frame = match update["sessionUpdate"].as_str() {
+                    Some("agent_thought_chunk" | "agent_message_chunk") => Frame::Text {
+                        thinking: update["sessionUpdate"] == "agent_thought_chunk",
+                        text: chunk_text(&update["content"]),
                     },
+                    Some("tool_call" | "tool_call_update") => Frame::Tool(update.clone()),
                     _ => Frame::Other,
                 };
-                match (&entry.turn, frame) {
-                    (Some(turn), frame) => {
-                        let _ = turn.send(frame);
-                    }
-                    (None, Frame::Violation(why)) => entry.violation = Some(why),
-                    (None, _) => {}
-                }
-                None
+                (params["sessionId"].as_str()?.to_owned(), frame)
             }
-            Incoming::Notification { .. } => None,
+            Incoming::Notification { .. } => return None,
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
-                let entry = params["sessionId"].as_str().and_then(|id| sessions.get_mut(id));
-                let allowed = match entry {
-                    Some(entry) => {
-                        let own = entry.lockdown.asked(&params["toolCall"]);
-                        if let Some(turn) = &entry.turn {
-                            let _ = turn.send(Frame::Other);
-                        }
-                        // Between turns nothing is let run.
-                        own && entry.turn.is_some()
-                    }
-                    None => false,
-                };
-                let outcome = permission_answer(&params["options"], allowed);
-                Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }))
+                let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                (session, Frame::Question(Question::new(id, params, out)))
             }
             Incoming::Request { id, method, .. } => {
-                let message = format!("{method} is not offered");
-                Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": message } }))
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("{method} is not offered") }
+                }));
             }
+        };
+        if let Some(turn) = self.0.lock().unwrap().get(&session) {
+            let _ = turn.send(frame);
         }
-    }
-
-    /// When a call of a tool of the agent's own that said it is running, and did not ask, has had
-    /// its moment to: the turn looks then.
-    fn look_again_at(&self, id: &str) -> Option<Instant> {
-        self.0.lock().unwrap().get(id)?.lockdown.look_again_at()
-    }
-
-    fn overdue(&self, id: &str) -> Option<String> {
-        self.0.lock().unwrap().get(id)?.lockdown.overdue(Instant::now())
-    }
-
-    /// Why the session may not be used any more, when it did something between turns.
-    fn violation(&self, id: &str) -> Option<String> {
-        self.0.lock().unwrap().get(id)?.violation.clone()
+        None
     }
 
     /// Follow a session's turn until the guard is dropped.
     fn listen(self: &Arc<Self>, id: &str) -> (mpsc::UnboundedReceiver<Frame>, Listening) {
         let (turn, frames) = mpsc::unbounded_channel();
-        if let Some(entry) = self.0.lock().unwrap().get_mut(id) {
-            entry.turn = Some(turn);
-        }
+        self.0.lock().unwrap().insert(id.to_owned(), turn);
         (frames, Listening { sessions: self.clone(), id: id.to_string() })
     }
 }
@@ -299,9 +256,7 @@ struct Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        if let Some(entry) = self.sessions.0.lock().unwrap().get_mut(&self.id) {
-            entry.turn = None;
-        }
+        self.sessions.0.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -409,10 +364,10 @@ pub(super) struct AcpSession {
     id: String,
     /// The model the agent named for it.
     model: String,
-    /// The MCP server's name, unguessable: what a permission question must name to be answered yes.
-    server: String,
+    pub(super) tools: OwnTools,
+    pub(super) plan: Plan,
     bridge: Bridge,
-    scrubber: Arc<LiveScrubber>,
+    pub(super) scrubber: Arc<LiveScrubber>,
     /// The answer of a prompt that was stopped and has not ended yet.
     stopping: Option<Answer>,
     /// A prompt that was stopped before it could be sent: it goes before the next one.
@@ -432,7 +387,6 @@ impl Drop for AcpSession {
             self.daemon.client.notify("session/cancel", session.clone());
         }
         self.daemon.client.request_unheard("session/close", session);
-        self.daemon.sessions.0.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -444,7 +398,7 @@ impl AcpSession {
         let server = format!("nypi_{}", nypi_node::fabric_mcp::nonce(8));
         let relay = std::env::current_exe().ok();
         let config = bridge.endpoint.mcp_server(&server, plan.transport, relay.as_deref()).to_value();
-        let params = json!({ "cwd": daemon.cwd.path().display().to_string(), "mcpServers": [config] });
+        let params = json!({ "cwd": plan.cwd.display().to_string(), "mcpServers": [config] });
         let opened = new_session(&daemon.client, params)
             .await
             .map_err(|error| format!("{} could not open a session: {error}", plan.agent))?;
@@ -455,14 +409,13 @@ impl AcpSession {
             .ok_or_else(|| format!("{} opened a session without an id", plan.agent))?
             .to_string();
         let names = plan.tools.iter().map(|tool| tool.name.clone());
-        let entry = Entry { lockdown: Lockdown::new(&server, names), turn: None, violation: None };
-        daemon.sessions.0.lock().unwrap().insert(id.clone(), entry);
         // Made before anything else is asked of it, so it is closed however that goes.
         let mut session = AcpSession {
             daemon,
             id,
             model: plan.agent.clone(),
-            server,
+            tools: OwnTools::new(server, names),
+            plan: plan.clone(),
             bridge,
             scrubber,
             stopping: None,
@@ -487,7 +440,7 @@ impl AcpSession {
 
     /// The name of the MCP server its tools are on.
     pub(super) fn server(&self) -> &str {
-        &self.server
+        &self.tools.server
     }
 
     /// Why it cannot be prompted again, when it cannot.
@@ -495,7 +448,53 @@ impl AcpSession {
         if !self.daemon.client.is_alive() {
             return Some(format!("{} ended while the activation was suspended", self.daemon.agent));
         }
-        self.daemon.sessions.violation(&self.id)
+        None
+    }
+
+    /// Native calls go to the local session folder, including when the user's focus is remote.
+    pub(super) fn target(&self) -> crate::place::CallTarget {
+        crate::place::CallTarget { folder: self.plan.cwd.clone(), device: None, home: None }
+    }
+
+    /// Process a turn frame. Approval futures live only as long as this turn.
+    fn frame(
+        &self,
+        frame: Frame,
+        reports: &mut Reports,
+        questions: &mut FuturesUnordered<BoxFuture<'static, ()>>,
+        tr: &mut Translate,
+        turn: &mut AcpTurn<'_>,
+    ) -> Option<String> {
+        match frame {
+            Frame::Other => {}
+            Frame::Text { thinking, text } => tr.delta(turn, thinking, &self.scrubber.scrub(&text)),
+            Frame::Tool(update) => return reports.update(&update, self, tr, turn),
+            Frame::Question(mut question) => {
+                if question.params["toolCall"]["toolCallId"].as_str().is_none_or(str::is_empty) {
+                    return None; // A permission must identify the call it would allow.
+                }
+                let call = reports.merge(&question.params["toolCall"]);
+                // A schema filename is still subject to Protected, including through symlinks.
+                if self.tools.owns(call) || (self.tools.reads_schema(call) && self.guard_violation(call).is_none()) {
+                    question.answer(Some(true));
+                } else {
+                    let agent = &self.daemon.agent;
+                    let origin = ApprovalOrigin::Principal {
+                        agent: agent.clone(),
+                        activation: self.plan.activation.clone(),
+                        session: self.id.clone(),
+                    };
+                    let request =
+                        permission_request(call, agent, origin, &self.plan.cwd, Some(self.target()), &self.scrubber);
+                    let inspector = self.plan.inspector.clone();
+                    questions.push(Box::pin(async move {
+                        let decision = inspector.approve_external(request).await;
+                        question.answer(Some(matches!(decision, ExternalDecision::Approve)));
+                    }));
+                }
+            }
+        }
+        None
     }
 
     /// One prompt turn: add `prompts` to the transcript, send `text` (what they say, with what the
@@ -584,6 +583,18 @@ impl AcpSession {
         terminated: &mut bool,
     ) -> (End, Usage) {
         let daemon = self.daemon.clone();
+        // An ACP harness can execute before even its first notification. Sync the handoff
+        // before sending the prompt so a crash in that window cannot replay its effects.
+        let dispatch = super::ActivationEvent::Dispatching {
+            at: crate::memory::now(),
+            tool: "session/prompt".into(),
+            call_id: self.id.clone(),
+        };
+        if let Err(error) = self.plan.logs.event(&self.plan.activation, &dispatch) {
+            return (End::Failed(format!("could not record ACP prompt dispatch: {error}")), Usage::default());
+        }
+        let mut reports = Reports::default();
+        let mut questions = FuturesUnordered::new();
         let (mut frames, listening) = daemon.sessions.listen(&self.id);
         let mut calls = self.bridge.listen();
         // What its calls wait for (an approval) is withdrawn when the turn ends in any way.
@@ -605,18 +616,16 @@ impl AcpSession {
             Answered(Result<Value, String>),
         }
         let ended = loop {
-            let look = daemon.sessions.look_again_at(&self.id);
             tokio::select! {
                 biased;
                 _ = scope.cancel.cancelled() => break Break::Stopped,
                 Some(frame) = frames.recv() => {
                     heard = Instant::now();
-                    match frame {
-                        Frame::Text { thinking, text } => tr.delta(turn, thinking, &text),
-                        Frame::Other => {}
-                        Frame::Violation(why) => break Break::Failed(why),
+                    if let Some(why) = self.frame(frame, &mut reports, &mut questions, tr, turn) {
+                        break Break::Failed(why);
                     }
                 }
+                Some(()) = questions.next(), if !questions.is_empty() => { heard = Instant::now(); }
                 output = async { running.as_mut().expect("guarded").output.as_mut().await }, if running.is_some() => {
                     heard = Instant::now();
                     if let Some(call) = running.take() {
@@ -631,13 +640,8 @@ impl AcpSession {
                     heard = Instant::now();
                     running = Some(self.begin_call(config, tr, turn, request, &calling));
                 }
-                _ = until(look) => {
-                    if let Some(why) = daemon.sessions.overdue(&self.id) {
-                        break Break::Failed(why);
-                    }
-                }
                 _ = until(closing), if running.is_none() => break Break::Closed,
-                _ = tokio::time::sleep_until(heard + QUIET), if running.is_none() => {
+                _ = tokio::time::sleep_until(heard + QUIET), if running.is_none() && questions.is_empty() => {
                     break Break::Quiet;
                 }
                 done = &mut answer => {
@@ -650,23 +654,25 @@ impl AcpSession {
         }
         // A call under way is told to stop and waited for (the loop's own grace bounds that), so
         // what it did is in the transcript; the ones not begun are refused.
+        drop(listening);
+        drop(questions);
+        drop(calls);
         drop(withdraw);
         if let Some(mut call) = running.take() {
             let output = call.output.as_mut().await;
             *terminated |= output.terminate && !output.is_error;
             self.end_call(tr, turn, call.id, &call.request, output);
         }
-        drop(calls);
-        // Read in order with the answer: what is here was said before it.
-        drop(listening);
+        // Drain updates ordered ahead of the prompt response. Late questions withdraw on drop.
         let mut late = None;
         while let Ok(frame) = frames.try_recv() {
             match frame {
-                Frame::Text { thinking, text } => tr.delta(turn, thinking, &text),
-                Frame::Violation(why) => late = late.or(Some(why)),
-                Frame::Other => {}
+                Frame::Tool(update) => late = reports.update(&update, self, tr, turn).or(late),
+                Frame::Text { thinking, text } => tr.delta(turn, thinking, &self.scrubber.scrub(&text)),
+                Frame::Question(_) | Frame::Other => {}
             }
         }
+        reports.close(&self.tools, tr, turn, &self.scrubber);
         let scrubbed = |why: String| End::Failed(self.scrubber.scrub(&why));
         match ended {
             Break::Stopped => {

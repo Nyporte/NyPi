@@ -23,7 +23,7 @@ sessions.
     device) and changes nothing; when something needs doing it signals the Principal.
   - **The Principal** decides. It plans, keeps the stores (goals, memory, the vault, schedules, assets), starts tasks
     in the pool with a brief that says what done means, and reviews each settled task by its dossier before the user
-    hears of it. Its only way to the user is through chat; it has no shell, device, or network tool.
+    hears of it. It speaks to the user through chat. On an ACP harness it can also check files and make small changes directly.
   - **The task pool's workers** act: files, the shell, the network, each task under its brief, keeping its workspace
     notes in the vault, with an observer that steers a run going wrong.
 - **Activations, not polling.** The user's messages, fired schedules, webhook material, and her own Global Duty

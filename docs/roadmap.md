@@ -301,6 +301,7 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 62. Transport replay safety, shared task capacity, session-scoped ACP faults, Codex app-server and harness health (D163). | A4, A5, B6 | done |
 | 63. Fail-closed state sync, verified and recoverable hub moves, macOS process identity and background harness discovery (D164). | A3, A4, A7, B6 | done |
 | 64. Rebuildable vault search, indexed trace and workspace lookups, reconnect baselines, goal-grouped open work, archived round reports, evidence and accepted specialist lessons (D165). | A1, A4, A5, B6 | done |
+| 65. ACP Principal native tools, scoped approval and recorded dispatch, protected shell operands, startup-only recovery of accepted schedules and ledger titles on report cards (D166). | A1, A4, A5, A7, B2 | done |
 
 ## Open items
 

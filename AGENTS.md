@@ -89,7 +89,7 @@ before changing what a rule protects. Code is named only where a change must go 
   successful tool result. Only `watchdog::check_waiting` judges the wait. Acceptance by the Principal continues it;
   while a prompt can still be handed off it waits, and otherwise the user is told. A notice cannot continue work.
 - **A firing stays owed until its receiver accepts it** (D160). Identify it by schedule and occurrence number through
-  retries and restart. Restore queued prompts under the same activation id and notices under the same outbox id.
+  retries and restart. Retry triggered prompts on each tick. Offer accepted prompts again at startup under the same activation id. Restore notices under the same outbox id.
 - **Nothing without a writer or a caller** (D150): a variant, a `pub` item, or a field comes with what writes or calls
   it, in the same change, and goes with its last one.
 - **Facts stay typed** (D150). A model's words are read once, where they come in (`status.rs`, `MarkerFilter`); from
@@ -123,8 +123,8 @@ before changing what a rule protects. Code is named only where a change must go 
 - **Chat's state is one state behind one lock** (`chat/state.rs`, D129); never add a flag beside it. A stimulus stays
   in `chat/stimuli.json` until the user was told, and every way telling one ends is a `Conveyed` (D133).
 - **The Principal** (`nypi-core/src/principal/`) decides. It holds the stores' tools, the task pool's, and
-  `stimulate_chat`, its only way to the user, and no shell, device, network, or MCP tool. Workers act: a tool that
-  touches a device or the network is a worker's; one that changes a store is the Principal's or a worker's.
+  `stimulate_chat`, its only way to the user. On ACP it also uses the harness's local tools for quick checks
+  and small changes (D166). Substantial, multi-step, risky and parallel work belongs in worker tasks.
 - **The one exception is chat's `web_fetch`** (D105): a GET of one public `https://` page, safe by code, not prompt:
   no credentials, every resolved address public and pinned, redirects checked again, 3.5 seconds at most, the result
   scrubbed. A device read of chat's never waits on an approval or longer than 1.5 seconds; `web_fetch` is refused
@@ -135,10 +135,11 @@ before changing what a rule protects. Code is named only where a change must go 
   typed trigger, joins and batch holds under the same activation id and trace. Reconcile decisions and ledger tasks;
   a tool dispatch with uncertain effects ends in a recorded interruption. Both Principal runners journal dispatch
   before a tool acts.
-- **Who runs the Principal** (D137): an ACP agent (`principal.runner`) or NyPi's own loop, which takes over when the
-  agent fails. The agent has the Principal's own tools and nothing else: every call goes through
-  `AgentConfig::carry_out`, no other permission question is answered yes or put to anybody, and a tool it ran unasked
-  stops its turn. A dropped activation is never done twice, and each has a session of its own. `runner`,
+- **Who runs the Principal** (D137, D166): open a session per activation in its local focus folder, falling back
+  to the hub's working directory. Journal the handoff before sending a prompt that can run native tools.
+  Serve NyPi tools through `AgentConfig::carry_out`. For the harness's own tools and MCP servers use the worker's
+  Inspector policy, check reported execution against the Guard, and record native results once in the transcript.
+  Withdraw permissions and refuse bridge calls between turns. NyPi's own loop can take over after a failure. `runner`,
   `fallbackToNative`, `fallbackCooldownSeconds`, and `acpModel` are in `USER_ONLY_SETTINGS`; `acpModel` is never
   `model`. Who runs it is read through `PrincipalSettings::runner_for` alone, and the board's actions take only what
   it offers.
@@ -389,7 +390,7 @@ before changing what a rule protects. Code is named only where a change must go 
   reasons. A turn failure ends its session; a broken process ends its connections.
 - **Every worker round takes a pool permit** (D163), including a send-back. A call with no progress listener
   requests only its final result.
-- **Codex speaks app-server on its node** (D163). Keep model selection, approvals, Fabric and Principal lockdown
+- **Codex speaks app-server on its node** (D163). Keep model selection, approvals, Fabric and Principal tool reporting
   on the same ACP interfaces as agy. Local executable discovery and a dated protocol check are distinct facts.
   Count external harness runs separately from NyPi's API spend. Preserve PATH precedence in background services and
   search the standard user and local bin directories for a bare harness name (D164).

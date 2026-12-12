@@ -18,8 +18,7 @@ use crate::protected::{Protected, lexical_path, real_path};
 /// the search tools): the path is resolved as the tool resolves it and followed through
 /// symlinks, then checked against `Protected`. A `bash` command only has text to check, which a
 /// shell can spell endlessly; where the tool sandbox is active the kernel does that job and the
-/// text is not second-guessed, elsewhere a mention of a protected folder beside anything that
-/// writes is refused.
+/// text is not second-guessed, elsewhere the guard checks file operands, redirections and indirect paths.
 pub struct Guard {
     dangerous_commands: Vec<(Regex, &'static str)>,
     /// Where the tools it checks run. On another device, paths are that device's and its own
@@ -69,7 +68,7 @@ impl Guard {
             (r"\bdiskutil\s+(erase|zeroDisk|secureErase)", "erasing a disk"),
         ];
         let dangerous_commands = rules.iter().map(|(pattern, why)| (Regex::new(pattern).unwrap(), *why)).collect();
-        let secret_spellings = secret_spellings(paths, &protected);
+        let secret_spellings = secret_spellings(paths, &protected, cwd);
         Guard {
             dangerous_commands,
             disk: Disk::Here,
@@ -98,6 +97,24 @@ impl Guard {
         real_path(&crate::tools::resolve_read_path(&self.cwd, raw))
     }
 
+    /// Changing directory changes the spelling of relative secret paths. Derive the
+    /// relevant suffixes once instead of pairing every argument with every directory.
+    fn reads_secret(&self, reading: &Reading) -> bool {
+        let mut relative = std::collections::HashSet::new();
+        for dir in &reading.directories {
+            let dir = dir.trim_end_matches('/').to_lowercase() + "/";
+            for name in &self.secret_spellings {
+                if let Some(suffix) = name.strip_prefix(&dir) {
+                    relative.insert(suffix);
+                }
+            }
+        }
+        reading.read_operands().any(|word| {
+            let text = word.to_lowercase();
+            mentions_secret(&text, self.secret_spellings.iter().map(String::as_str).chain(relative.iter().copied()))
+        })
+    }
+
     /// Why this call must not run, or None when it is allowed.
     pub fn check(&self, tool: &str, arguments: &Value) -> Option<String> {
         if let Some(command) = scheduled_command(tool, arguments) {
@@ -116,16 +133,14 @@ impl Guard {
                 if self.sandboxed || self.disk != Disk::Here {
                     return None;
                 }
-                // No sandbox: all there is to go on is the text. `.nypi` covers `~/.nypi`,
-                // `$HOME/.nypi`, `cd ~/.nypi`, and a project's folder alike; in any case, as macOS
-                // finds it, and also without the quotes a shell takes off (`~/.ny""pi`).
-                let text = format!("{command}\n{}", reading.unquoted).to_lowercase();
-                if mentions_secret(&text, &self.secret_spellings) {
+                // Shell data, input operands and write destinations have different roles.
+                if self.reads_secret(&reading) {
                     return Some("a command that names keys or tokens, which tools never read".to_string());
                 }
-                let mentions =
-                    text.contains(".nypi") || self.home_spellings.iter().any(|home| text.contains(home.as_str()));
-                (mentions && super::shell::may_write(command)).then(|| {
+                reading.writes_matching(|word| {
+                    let path = word.to_lowercase();
+                    path.contains(".nypi") || self.home_spellings.iter().any(|home| path.contains(home))
+                }).then(|| {
                     "a command that names NyPi's own folder (or a .nypi folder) and can write: those are changed only \
                      by the harness and the user"
                         .to_string()
@@ -220,9 +235,13 @@ pub(super) fn scheduled_command<'a>(tool: &str, arguments: &'a Value) -> Option<
         .flatten()
 }
 
-fn secret_spellings(paths: &Paths, protected: &Protected) -> Vec<String> {
+fn secret_spellings(paths: &Paths, protected: &Protected, cwd: &Path) -> Vec<String> {
     let mut out = Vec::new();
+    let cwd = real_path(cwd);
     for secret in &protected.secrets {
+        if let Ok(relative) = secret.strip_prefix(&cwd) {
+            out.push(relative.display().to_string());
+        }
         out.push(secret.display().to_string());
         if let Ok(rest) = secret.strip_prefix("/private") {
             out.push(Path::new("/").join(rest).display().to_string());
@@ -327,10 +346,10 @@ fn is_the_users_nypi(run: &Run) -> Option<&'static str> {
     )
 }
 
-fn mentions_secret(command: &str, spellings: &[String]) -> bool {
-    spellings.iter().any(|spelling| {
+fn mentions_secret<'a>(command: &str, mut spellings: impl Iterator<Item = &'a str>) -> bool {
+    spellings.any(|spelling| {
         !spelling.is_empty()
-            && command.match_indices(spelling.as_str()).any(|(idx, _)| {
+            && command.match_indices(spelling).any(|(idx, _)| {
                 let before = command[..idx].chars().next_back();
                 let after = command[idx + spelling.len()..].chars().next();
                 let left_ok = before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
@@ -511,6 +530,10 @@ mod tests {
         ] {
             assert!(bash(&open, sneaky).is_some(), "must be refused without a sandbox: {sneaky}");
         }
+        for redirect in [">/dev/null", "2>/dev/null", "1>/dev/null", "&>/dev/null", "2>&1", "1>&2", ">&2", ">&1"] {
+            assert!(bash(&open, &format!("ls ~/.nypi {redirect}")).is_none(), "{redirect}");
+        }
+        assert!(bash(&open, "cd ~/.nypi && cat auth.json").is_some());
         assert!(bash(&open, "cat ~/.nypi/settings.json").is_none(), "reading settings is fine");
         assert!(bash(&open, "ls -la .nypi").is_none());
         for secret in
@@ -521,7 +544,18 @@ mod tests {
         // With the sandbox the kernel judges the file, so the text is left alone.
         let sandboxed = guard_in(user.path(), user.path(), true);
         assert!(bash(&sandboxed, "grep -rn '.nypi' crates > /tmp/out.txt").is_none());
-        assert!(bash(&open, "grep -rn '.nypi' crates > /tmp/out.txt").is_some(), "the price of having only text");
+        assert!(bash(&open, "grep -rn '.nypi' crates > /tmp/out.txt").is_none());
+        // These read-only operations may discard diagnostics or measure text about NyPi.
+        for command in [
+            r"ls . && stat README.md && find . \( -name .git -o -name .nypi \) -prune -o -type f -exec stat {} \; 2>/dev/null",
+            "python3 - <<'PY'\nreport = \"\"\"Read the report about `~/.nypi`.\"\"\"\nprint(len(report.encode('utf-8')))\nPY",
+            "echo 'Keys live in ~/.nypi/auth.json' >&2",
+        ] {
+            assert!(bash(&open, command).is_none(), "{command}");
+        }
+        assert!(
+            bash(&open, "python3 - <<'PY'\nfrom pathlib import Path\nPath('.nypi/s').write_text('x')\nPY").is_some()
+        );
     }
 
     /// What never runs is found by what a command runs, however it is spelled; a command that
@@ -595,6 +629,9 @@ mod tests {
             "tar -xf s.tar -C ~/.nypi",
             "cat ~/.NYPI/auth.json",
             "cat ~/.nypi/'auth.json'",
+            // Assignments made by a wrapper or shell builtin still name file operands.
+            "env CONF=$HOME/.nypi/auth.json sh -c 'cat \"$CONF\"'",
+            "export OUT=.nypi/settings.json; echo x > \"$OUT\"",
         ] {
             assert!(bash(sneaky).is_some(), "must be refused without a sandbox: {sneaky}");
         }

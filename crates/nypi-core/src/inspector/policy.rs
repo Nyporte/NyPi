@@ -325,19 +325,18 @@ impl Policy {
                 if let Some(target) = reading.runs.iter().find_map(outside_project) {
                     return Some(format!("recursively deleting {target}, outside the working directory"));
                 }
-                if !super::shell::may_write(command) {
-                    return None;
-                }
-                // Without quotes as well, and in any case, as a case-insensitive disk finds it.
-                let text = format!("{command}\n{}", reading.unquoted).to_lowercase();
                 self.sensitive_files
                     .iter()
                     .find(|(abs, rel)| {
-                        let spelled = [format!("~/{rel}"), format!("$HOME/{rel}"), format!("${{HOME}}/{rel}")];
-                        spelled
-                            .into_iter()
-                            .chain([abs.display().to_string()])
-                            .any(|name| text.contains(&name.to_lowercase()))
+                        let spelled = [
+                            format!("~/{rel}"),
+                            format!("$HOME/{rel}"),
+                            format!("${{HOME}}/{rel}"),
+                            abs.display().to_string(),
+                        ];
+                        reading.writes_matching(|word| {
+                            spelled.iter().any(|name| word.to_lowercase().contains(&name.to_lowercase()))
+                        })
                     })
                     .map(|(abs, _)| format!("changing {}, which affects your shell or security setup", abs.display()))
             }

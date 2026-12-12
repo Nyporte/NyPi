@@ -501,8 +501,7 @@ she hands the work over.
 - With nobody attached, what chat tells you for the Principal arrives as a notice (Telegram, `notify.channels`).
 
 **The Principal.** It runs on a coding agent you already use (`agy`, the Antigravity CLI, by default), which spends
-that agent's plan, at high reasoning effort. The agent gets the Principal's own tools and no others: no shell, files,
-or web. When it cannot start, sign in, or finish, NyPi's own loop takes the work over on `principal.model` (the worker's
+that agent's plan, at high reasoning effort. The agent has NyPi’s Principal tools and its own tools and plugins. It can read local output and make small edits in the focused local folder, or in the hub’s working folder when the focus is remote or unavailable. Its native permission requests use the same approval settings as a worker’s. When it cannot start, sign in, or finish, NyPi's own loop takes the work over on `principal.model` (the worker's
 model unless you name one), without doing anything twice; you are told when that begins and when it is over.
 
 ```json

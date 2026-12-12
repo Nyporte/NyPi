@@ -320,13 +320,17 @@ impl Place {
         }
     }
 
-    /// Where `focus` is, as this place reaches it.
-    fn at(&self, focus: &Focus) -> Where {
-        let on_this_computer = match &focus.device {
+    /// Whether a focus names the hub machine, including its explicit device name.
+    pub(crate) fn focus_is_local(&self, focus: &Focus) -> bool {
+        match &focus.device {
             None => true,
             Some(device) => self.here_name().as_deref() == Some(device.as_str()),
-        };
-        if on_this_computer {
+        }
+    }
+
+    /// Where `focus` is, as this place reaches it.
+    fn at(&self, focus: &Focus) -> Where {
+        if self.focus_is_local(focus) {
             return match self.local && focus.folder == self.folder {
                 true => Where::Own,
                 false => Where::Here(focus.folder.clone()),

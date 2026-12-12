@@ -1,5 +1,5 @@
 //! How an ACP agent names a call of a tool on an MCP server it was given (decision D140), read in
-//! one place for the Principal's lockdown, the task's fabric, and the Inspector. An agent writes
+//! one place for the Principal's bridge, the task's fabric, and the Inspector. An agent writes
 //! such a call in one of two ways:
 //! - eagerly, by a name of its own that carries both: `mcp_<server>_<tool>`, `mcp__<server>__<tool>`;
 //! - lazily, as agy 1.5.26 does: one wrapper tool, `call_mcp_tool`, whose input names the server,

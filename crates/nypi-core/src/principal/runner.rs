@@ -1137,7 +1137,8 @@ impl Runner {
                 };
                 let joined = !handle.steering.is_empty();
                 if let Some(error) = failed {
-                    activation.acp = None;
+                    // The harness may have acted before it could report a tool.
+                    let sent_prompt = activation.acp.take().is_some_and(|session| !session.fresh);
                     self.agent_failed(acp, &activation, &agent.config.model.reference(), &error);
                     if terminated && !joined {
                         // Its last call had ended the activation: what failed is only the goodbye.
@@ -1162,7 +1163,7 @@ impl Runner {
                     if let Some(mut plane) = reporter.take() {
                         plane.cancel();
                     }
-                    if disposed {
+                    if disposed || sent_prompt {
                         // What it did stands: NyPi's own loop goes on from there.
                         let why = one_line(&error, 300);
                         let prompts_book = crate::prompt_book::PromptBook::new(&self.parts.paths);

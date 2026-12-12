@@ -304,7 +304,7 @@ pub fn activity(
         rows.push(ActivityRow {
             at: task.heartbeat_at.clone(),
             kind: ActivityKind::Task,
-            what: ActivityWhat::Task { goal: task.goal.clone() },
+            what: ActivityWhat::Task { goal: task.title() },
             detail: note_text(&task.note).to_string(),
             task: Some(TaskRef { id: task.id.0.clone(), goal: task.title() }),
             state: Some(standing(task.standing(&alive))),

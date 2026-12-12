@@ -137,9 +137,7 @@ impl Bridge {
                     return Vec::new();
                 };
                 let outcome = &message["result"]["outcome"];
-                let allowed = self.mode != CodexMode::Principal
-                    && outcome["outcome"] == "selected"
-                    && outcome["optionId"] == "allow";
+                let allowed = outcome["outcome"] == "selected" && outcome["optionId"] == "allow";
                 let decision = if allowed { "accept" } else { "decline" };
                 Frame::Server(json!({"id":original, "result":{"decision":decision}}))
             }
@@ -328,7 +326,10 @@ impl Bridge {
                         if !params["config"]["mcp_servers"][name].is_null() {
                             return vec![error(id, "session MCP name already configured")];
                         }
-                        params["config"]["mcp_servers"][name] = json!({"enabled":false});
+                        // Principal threads inherit the user's servers alongside their own bridge.
+                        if self.mode != CodexMode::Principal {
+                            params["config"]["mcp_servers"][name] = json!({"enabled":false});
+                        }
                     }
                 }
                 vec![self.request("thread/start", params, Some(Pending::Open(id)))]

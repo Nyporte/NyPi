@@ -85,9 +85,9 @@ Notable module folders:
 | `nypi-core/src/config.rs`, `config/` | The settings (decision D136): `config.rs` (`Settings`, its loading, models and keys), `surfaces.rs` (the sections of the parts around a run: notices, channels, the hub, the relay, the board, updates), `project.rs` (what a trusted folder may set, here and on another device), `read.rs` (what a file that does not read means, `SettingsError`, and `KeptSettings`, the one keep-going read, decision D156), `tests.rs`; how an embedding source is made from its setting is `embedding.rs`'s |
 | `nypi-core/src/inspector/` | The Inspector (§3.5, decision D124): `mod.rs` (the facade and the one gate every call passes), `audit.rs` (the audit log's writer), `alerts.rs` (alerts and the newest kept), `judge.rs` (where a call is judged: the runtime's own place or the target it is routed to), `shell.rs` (what a shell command would run, decision D134), `guard.rs` (what never runs), `policy.rs` (what needs a yes, and whose), `approval.rs` (the reviewer and the user's question) |
 | `nypi-core/src/mcp/` | MCP servers (decision D134): `mod.rs` (the client, its requests and lists), `transport.rs` (stdio, Streamable HTTP, legacy HTTP+SSE), `tools.rs` (a server's tools as NyPi's), `tests.rs` |
-| `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `mcp_call.rs` (how an agent names a call of an MCP tool, eagerly or through agy's lazy `call_mcp_tool`, for the lockdown, the fabric, and the Inspector; decision D140), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
+| `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `mcp_call.rs` (how an agent names a call of an MCP tool, eagerly or through agy's lazy `call_mcp_tool`, for the Principal, the fabric, and the Inspector; decision D140), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
 | `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history, the line a harness note opens with, and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it), `state.rs` (what chat is doing, one state behind one lock, decision D129) |
-| `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `lockdown.rs` (which of an agent's calls may run), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
+| `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `harness.rs` (native call reports and scoped permissions), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader: each audit file read once for every reader, the kept scans, the views), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes, kept as records come in, `Scanner`, decision D157), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `activations.rs` (the Principal's activations as the board and the economics read them, decision D135), `traces.rs` (the causal graph across the planes), `story.rs` (a worker's task as steps, decision D135), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes, and a text replaced with the version before it kept), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
@@ -439,7 +439,7 @@ powering off, `nypi`'s own commands, and the policy's built-in risks judge those
 push` is a push, `x=$(reboot)` powers off, and a commit message about either is neither. A command that nests too
 deeply to be read is refused. It is a check of what is said plainly: a variable, or a file written first, still gets
 past it, and the sandbox is what keeps files. Without a sandbox, `.nypi` and key files are found in any letter case and
-through quotes.
+through quotes. The guard distinguishes output targets, input operands and literal data. Redirecting to the null device or duplicating a descriptor does not change a file.
 
 - *Exact for tools that name a path* (decision D69). `write`, `edit`, `read`, `grep`, `find`, `ls`, and `delegate`'s
   `cwd` are resolved as the tool resolves them and then followed as the kernel does (`real_path`: component by
@@ -895,7 +895,7 @@ command condition set at a device is run on that device and left alone while it 
 - The hub checks every 30 s. A due observation commits one `fired` event containing its occurrence number, then
   publishes a `triggered` pulse. The schedule id and number identify that firing everywhere. Cancellation before
   this commit prevents it. After the commit it is owed, even if the schedule finishes or later firings come due.
-  Every round also offers outstanding occurrences, including finished one-shots (D160).
+  Each round retries triggered occurrences, including finished one-shots. Only the startup round also offers accepted prompts (D160, D166).
 - The Principal durably accepts a prompt when it admits it to its queue. A full queue leaves it owed. The activation
   has id `a-<schedule>-<number>`, including after a restart while queued. The saved activation keeps its admitted prompt and focus. Its start consumes the accepted entry.
   The outbox admits a notice under `n-<schedule>-<number>` before the scheduler acknowledges it. Reoffering that
@@ -1109,8 +1109,8 @@ way; everything below holds for both.
   planes is a scripted test model never starts a real agent; a test gives the Principal a connection of its own
   (`RuntimeOptions::principal_acp`).
 - **One warm program, a session for each activation** (`acp.rs`). This computer's node starts the agent as it does a
-  task's (the agent's own settings, NyPi's sandbox, NyPi's keys taken out), in an empty temporary folder. The program
-  is kept between activations. An unresponsive transport is closed and switching to `native` releases it. A process found ended is started
+  task's (the agent's own settings, NyPi's sandbox, NyPi's keys taken out), in the activation's local focus folder when it exists, otherwise the hub's working directory.
+  The warm program is reused for the same agent and directory. An unresponsive transport is closed and switching to `native` releases it. A process found ended is started
   again. Each activation opens its own session and closes it at its end, so nothing of one is in another's context;
   what the program sends is sorted by `sessionId` alone. A suspended activation keeps its session while the user's
   runs in another, and goes on in it. The first prompt is `principal-acp-opening`: the charter (the whole system
@@ -1123,26 +1123,18 @@ way; everything below holds for both.
   call waits on is withdrawn when the turn ends. What was called is taken from these calls, never from what the agent
   says of them. A call that ends the activation gives the agent 20 seconds for its closing words; an agent that says
   and calls nothing for five minutes counts as failed.
-- **Nothing but its tools** (decision D84, `lockdown.rs`). The client offers no files and no terminal. Of the agent's
-  permission questions only those for a tool of the session's own server are answered yes, for that call alone
-  (`allow_once`, never "always"), and only while a turn runs; every other is answered no at once, without asking
-  anybody. A tool of the agent's own that ran without asking, or in spite of a no, is found in what the agent reports,
-  and its turn is stopped as a failure. A call is the session's own by its name (`mcp_<server>_<tool>`,
-  `mcp__<server>__<tool>`) or, for an agent that loads MCP tools lazily (agy 1.5.26, decision D140), by what its wrapper
-  `call_mcp_tool` names (`ServerName` and `ToolName` in any case or separator, under `rawInput` or `arguments`): the
-  session's server exactly and one of the tools it lists; a wrapper naming another server (one of the user's own in the
-  agent's settings), another tool, or both unclearly is the agent's own. Such an agent reads a tool's schema from a file
-  of its own before it calls it, unasked: a call of kind `read` whose every path, in its input and its `locations`, is
-  `.../mcp/<server>/<tool>.json` for the session's server and a listed tool, with no `..`, is let run, asked or not;
-  any other read is the agent's own. Each call is judged as it stands after every report of it: what a later update
-  leaves out (agy repeats the name and drops the input when a call completes) stands as it was said, and a name, kind,
-  input, or path it says anew is judged again. A wrapper announced before it names its target is not timed, and is
-  the agent's own if it ends without naming one.
+- **Native harness tools (D166).** The ACP session also has its configured file, shell, browser, search, plugin,
+  MCP and subagent tools. NyPi answers a request for its own listed MCP tool (eager name or lazy wrapper) or a
+  read confined to its listed schema files with a one-time approval. Other requests go through
+  `Inspector::approve_external` with the activation, session and working folder. Each permission and bridge call
+  belongs to an active turn. A completed native action is checked against the Guard with its final arguments.
+  A failed declaration alone records an error for the agent to correct. The transcript and activation story show
+  native calls as `acp_<tool>` with provider-compatible names for fallback. Bridge calls retain their in-process result and appear once.
+  A harness can act before reporting its first tool. NyPi therefore syncs a dispatch record before sending each
+  ACP prompt. Recovery treats a crash after that handoff as an uncertain dispatch, even without a tool report.
 - **When the agent fails** (`principal.fallbackToNative`, default true). An agent that cannot start, sign in, or open
-  a session, that errs or falls silent, that breaks the lockdown, or that ends its turn without a word on something
-  left undone, gives the activation to NyPi's own loop on `principal.model`, and it stays there. One that had changed
-  nothing starts over, with all it was asked. One that had acted goes on from its transcript, every call with its
-  result, after `principal-handover`, which says what was done stands, so nothing is done twice. One whose last call
+  a session, that errs or falls silent, that executes a Guard violation, or that ends its turn without a word on something
+  left undone, gives the activation to NyPi's own loop on `principal.model`, and it stays there. When the harness never received a prompt, the native loop starts with the original request. After dispatch it continues from the transcript, after `principal-handover`, which says what was done stands, so nothing is done twice. One whose last call
   had ended the activation is finished. The agent is then left alone for `principal.fallbackCooldownSeconds` (300),
   doubled with each failure in a row up to an hour (0 tries it every time), so an outage costs one activation its wait
   for each new activation. Suspended sessions on a healthy transport can resume during cooldown (D163). The user is told once when an outage begins and
@@ -1157,7 +1149,7 @@ way; everything below holds for both.
   their last state and scrubbed),
   `continue_task { task_id, critique }`); `inspect_task_evidence`; `conclude_activation`; and
   `stimulate_chat { kind: result | question | update | alert, headline, must_convey, ask_user?, vault_ref?,
-  artifacts?, choices?, done? }`, its one way to the user. No shell, no device tool, no `http_request`, no MCP server.
+  artifacts?, choices?, done? }`, its one way to the user. The native loop uses this NyPi tool set. An ACP runner also has its harness tools.
 - **What chat is asked to say carries what can be opened** (decision D114). A `Stimulus` names the ledger tasks
   (`t-...`, never the pool's keys) it tells of in `task_ids`, filled in by the harness from the tasks the activation
   reviewed, started, or sent back (and, for a direct delivery or a review that failed twice, the tasks delivered),
@@ -1297,7 +1289,7 @@ way; everything below holds for both.
   asking; updates without a quiz, above), `<resources>` (facts, not rules: the pool and the coding agent each task
   runs on by default, whose compute is not rationed where verified output justifies it and which runs subagents and
   workflows of its own; the native worker and specialists; the evidence manifest; the stores), `<duty_review>`
-  (§4.2.6), `<operating_protocol>` (chat is the only way to the user, every device action is a task, each
+  (§4.2.6), `<operating_protocol>` (chat is the only way to the user, remote device actions go to tasks, each
   activation ends disposed of), and the shape of a project's `plan.md`. How to probe an unfamiliar system, run work
   in parallel, or land a change in a worktree is the workers' (`worker-rules`, the coding agent's envelope), not the
   charter's.
@@ -1424,8 +1416,7 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   `thinking` from the device's profile. The Principal uses `principal.acpModel` and `principal.thinking`.
   An existing `tasks.acpAgents.codex` profile takes precedence over the preset. A bare `codex` uses the newer working PATH or macOS ChatGPT-bundled executable. An explicit path selects that file.
   A worker allowed to skip questions uses the never-ask policy and full access inside NyPi's outer sandbox.
-  Other workers send command and file approvals to the Inspector. The Principal has an empty execution environment
-  and its session's MCP tools. Only ACP `end_turn` finishes normally. Unknown stop reasons retain their original text.
+  Other workers and the ACP Principal send command and file approvals to the Inspector. The ACP Principal inherits its configured capabilities and MCP servers alongside the session bridge. Only ACP `end_turn` finishes normally. Unknown stop reasons retain their original text.
 - **The device fabric** (decision D110, `fabric.rs`). Every session gets the task's Fabric MCP server: an endpoint the
   harness's node serves on its own loopback (`nypi_node::fabric_mcp`: HTTP/1.1 on `127.0.0.1` and a port of its own, a
   256-bit bearer compared in constant time, 404 to OAuth discovery, -32601 to `server/discover` and unknown methods,
@@ -1693,7 +1684,7 @@ it, what its bytes are, and its size. No log, history, record, or stream holds a
 - **What a coding agent sees** over ACP (`attachments::acp_prompt`): the same text, and each image as ACP's own
   `image` block when the agent said at `initialize` that it takes images (`promptCapabilities.image`, as agy 1.5.26
   does); without that, the text alone, which names every file already. The Principal on an agent sees the user's
-  screenshot this way with its lockdown unchanged: no file is read for it.
+  screenshot directly in the prompt.
 - **They go along.** Chat hands them up with the request (`Trigger::UserSignal { attachments }`, also when it fails
   and the message goes up as it was said; with no words, the topic names the files), and a message that joins an
   activation adds its own. The Principal's `start_task` gives a task the activation's attachments unless it names

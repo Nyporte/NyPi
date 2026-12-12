@@ -446,6 +446,7 @@ fn start_planes(
     }
     let principal = crate::principal::start(
         crate::principal::PrincipalParts {
+            cwd: settings_cwd.clone(),
             config: principal_config,
             live: Some(principal_live),
             acp: principal_acp,

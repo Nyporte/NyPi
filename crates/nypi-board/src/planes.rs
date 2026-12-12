@@ -228,7 +228,7 @@ pub(super) fn attachments(
                 out.push(TurnAttachment::Report {
                     task_id: id.0.clone(),
                     round: report.is_some().then_some(round),
-                    title: record.goal.lines().next().unwrap_or_default().chars().take(80).collect(),
+                    title: record.title(),
                     has_report_md: report.is_some(),
                     chars: u32::try_from(chars).unwrap_or(u32::MAX),
                 });
@@ -859,8 +859,10 @@ mod tests {
         let home = Home::new();
         let session = session(&home);
         let ledger = home.paths.ledger();
+        // Older ledger entries keep the worker envelope as the goal and have no titled event.
+        let goal = "You are carrying out a task for the user on behalf of NyPi, the user's personal agent.\n\nTopic: Run the tests";
         for event in [
-            json!({ "event": "created", "task": "t-1", "at": home.ago(100), "goal": "Run the tests",
+            json!({ "event": "created", "task": "t-1", "at": home.ago(100), "goal": goal,
                 "prompt": "Run the tests", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
                 "sessionPath": session, "cwd": "/work", "pid": 0, "pulse": "p-1" }),
             json!({ "event": "campaign", "task": "t-1", "at": home.ago(100), "activation": "a-1" }),

@@ -30,10 +30,15 @@ impl Run {
 }
 
 /// A command as read.
+#[derive(Default)]
 pub(super) struct Reading {
     pub(super) runs: Vec<Run>,
-    /// Every word of it without quotes, so `~/.ny""pi` is found as what it is.
-    pub(super) unquoted: String,
+    /// Operands that may be read or changed, and directories/variables used indirectly.
+    reads: Vec<String>,
+    pub(super) directories: Vec<String>,
+    writes: Vec<String>,
+    bases: Vec<String>,
+    may_write: bool,
     /// False when it nests so deeply that reading it was given up.
     pub(super) whole: bool,
 }
@@ -51,7 +56,7 @@ struct Piece {
 /// What a command says it would run. Never fails: what a shell would refuse is read as far as it
 /// goes.
 pub(super) fn read(command: &str) -> Reading {
-    let mut reading = Reading { runs: Vec::new(), unquoted: String::new(), whole: true };
+    let mut reading = Reading { whole: true, ..Default::default() };
     // Each piece is part of the one it came from, so this ends; the budget keeps a text of nothing
     // but `$(` from costing its length squared.
     let mut budget = (command.len() * 64).max(1 << 20);
@@ -64,7 +69,7 @@ pub(super) fn read(command: &str) -> Reading {
         budget = left;
         let (commands, nested) = scan(&piece.text);
         let layered: Vec<(Vec<Vec<String>>, &Command)> =
-            commands.iter().map(|command| (layers(&command.words), command)).collect();
+            commands.iter().map(|command| (layers(&command.words, &mut reading.bases), command)).collect();
         let runs_code = |layers: &[Vec<String>]| layers.iter().any(|words| executes(&words[0]));
         let fed = piece.fed || layered.iter().any(|(layers, _)| runs_code(layers));
         for text in nested {
@@ -72,7 +77,20 @@ pub(super) fn read(command: &str) -> Reading {
         }
         for (at, (layers, command)) in layered.iter().enumerate() {
             let after = || layered[at + 1..].iter().take_while(|(_, next)| next.pipeline == command.pipeline);
+            for (target, output) in &command.targets {
+                reading.reads.push(target.clone());
+                if *output {
+                    reading.may_write = true;
+                    reading.writes.push(target.clone());
+                }
+            }
             for words in layers {
+                // Text piped or written to another interpreter may become code there.
+                if TELLERS.contains(&words[0].as_str()) && fed {
+                    reading.bases.extend(words[1..].iter().chain(&command.data).cloned());
+                }
+                let pure = pure_python(words, &command.data);
+                reading.operands(words, &command.data, pure);
                 let mut push = |text: &String, certain: bool, foreign: bool| {
                     pieces.push(Piece { text: text.clone(), certain: certain && piece.certain, foreign, fed });
                 };
@@ -82,6 +100,8 @@ pub(super) fn read(command: &str) -> Reading {
                     push(&words[0], false, true);
                 } else if WRAPPERS.contains(&program) {
                     // What it runs is a layer of its own.
+                } else if pure {
+                    // Quoted prose in this expression is data.
                 } else if SHELLS.contains(&program) || executes(program) {
                     let foreign = !SHELLS.contains(&program) && !RUN_TEXT.contains(&program);
                     let code = words.windows(2).filter(|pair| takes_code(&pair[0])).map(|pair| &pair[1]);
@@ -103,10 +123,6 @@ pub(super) fn read(command: &str) -> Reading {
                     texts().chain(&command.data).for_each(|text| push(text, false, false));
                 }
                 reading.runs.push(Run { words: words.clone(), certain: piece.certain && !piece.foreign });
-            }
-            for word in command.words.iter().chain(&command.targets) {
-                reading.unquoted.push_str(word);
-                reading.unquoted.push(' ');
             }
         }
     }
@@ -232,7 +248,7 @@ fn file_name(word: &str) -> String {
 
 /// A command's words as the programs it runs: itself, and whatever a wrapper (`sudo -u root`,
 /// `timeout 5`, `find -exec`) starts. Where a wrapper's option may take a value, both readings.
-fn layers(words: &[String]) -> Vec<Vec<String>> {
+fn layers(words: &[String], bases: &mut Vec<String>) -> Vec<Vec<String>> {
     let assigned = |word: &String| {
         word.split_once('=').is_some_and(|(name, _)| {
             let name = name.trim_end_matches('+');
@@ -244,7 +260,10 @@ fn layers(words: &[String]) -> Vec<Vec<String>> {
     let mut starts = vec![0];
     while let Some(start) = starts.pop() {
         let skipped = words[start..].iter().take_while(|word| assigned(word) || RESERVED.contains(&word.as_str()));
-        let start = start + skipped.count();
+        // A path assigned before the program can become an operand by expansion.
+        let first = start + skipped.count();
+        bases.extend(words[start..first].iter().filter(|word| assigned(word)).cloned());
+        let start = first;
         // At most this many readings: a long run of options is not read in every way there is.
         if start >= words.len() || seen.len() > 64 || !seen.insert(start) {
             continue;
@@ -256,7 +275,10 @@ fn layers(words: &[String]) -> Vec<Vec<String>> {
             for (at, word) in words.iter().enumerate().skip(start + 1) {
                 if word.starts_with('-') {
                     after_option = true;
-                } else if !assigned(word) {
+                } else if assigned(word) {
+                    // env and sudo accept assignments between their options and their program.
+                    bases.push(word.clone());
+                } else {
                     starts.push(at);
                     let amount = word.starts_with(|c: char| c.is_ascii_digit());
                     if !after_option && !amount {
@@ -265,6 +287,9 @@ fn layers(words: &[String]) -> Vec<Vec<String>> {
                     after_option = false;
                 }
             }
+        }
+        if matches!(layer[0].as_str(), "export" | "declare" | "local" | "typeset" | "readonly") {
+            bases.extend(layer[1..].iter().filter(|word| assigned(word)).cloned());
         }
         if !is_text_only(&layer) {
             for (at, pair) in layer.windows(2).enumerate() {
@@ -316,7 +341,7 @@ struct Command {
     /// What it is given on its standard input in the text itself: here-documents and here-strings.
     data: Vec<String>,
     /// Files its redirections name.
-    targets: Vec<String>,
+    targets: Vec<(String, bool)>,
     /// Which pipeline it is in.
     pipeline: usize,
 }
@@ -324,7 +349,10 @@ struct Command {
 /// Where the next finished word goes.
 enum Slot {
     Word,
-    Target,
+    Target {
+        output: bool,
+        descriptor: bool,
+    },
     HereString,
     /// A here-document's end, and whether its lines may begin with tabs.
     Delimiter {
@@ -336,22 +364,29 @@ struct Scan {
     commands: Vec<Command>,
     current: Command,
     word: Option<String>,
+    word_quoted: bool,
     slot: Slot,
     /// Here-documents whose text begins after this line: their end, and the command they are for
     /// (an index into `commands`, where a command still open will be).
-    heredocs: Vec<(String, bool, usize)>,
+    heredocs: Vec<(String, bool, bool, usize)>,
 }
 
 impl Scan {
     fn end_word(&mut self) {
         let Some(word) = self.word.take() else { return };
+        let quoted = std::mem::take(&mut self.word_quoted);
         match std::mem::replace(&mut self.slot, Slot::Word) {
             Slot::Word => self.current.words.push(word),
-            Slot::Target => self.current.targets.push(word),
+            Slot::Target { output, descriptor } => {
+                // Descriptor duplication and the null device do not modify a file.
+                if !(descriptor && (word == "-" || word.parse::<u32>().is_ok())) && word != "/dev/null" {
+                    self.current.targets.push((word, output));
+                }
+            }
             Slot::HereString => self.current.data.push(word),
             Slot::Delimiter { tabs } => {
                 // The command is kept even without words, so the index holds.
-                self.heredocs.push((word, tabs, self.commands.len()));
+                self.heredocs.push((word, tabs, quoted, self.commands.len()));
             }
         }
     }
@@ -372,8 +407,14 @@ impl Scan {
 fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
     let chars: Vec<char> = text.chars().collect();
     let mut nested = Vec::new();
-    let mut scan =
-        Scan { commands: Vec::new(), current: Command::default(), word: None, slot: Slot::Word, heredocs: Vec::new() };
+    let mut scan = Scan {
+        commands: Vec::new(),
+        current: Command::default(),
+        word: None,
+        word_quoted: false,
+        slot: Slot::Word,
+        heredocs: Vec::new(),
+    };
     let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
     let mut i = 0;
     let mut quoted = false;
@@ -381,6 +422,8 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
         let c = chars[i];
         // What a double quote does not hide.
         if c == '\\' {
+            // A line continuation quotes no character of a heredoc delimiter.
+            scan.word_quoted |= at(i + 1) != '\n';
             match at(i + 1) {
                 '\n' => {}
                 next if quoted && !matches!(next, '"' | '\\' | '$' | '`') => {
@@ -394,8 +437,7 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
             continue;
         }
         if c == '`' {
-            let end = (i + 1..chars.len()).find(|&j| chars[j] == '`' && chars[j - 1] != '\\').unwrap_or(chars.len());
-            nested.push(chars[i + 1..end].iter().collect::<String>().replace("\\`", "`"));
+            let end = backticks(&chars, i, &mut nested);
             scan.word.get_or_insert_default().push_str("$()");
             i = end + 1;
             continue;
@@ -409,6 +451,7 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
         }
         if c == '"' {
             scan.word.get_or_insert_default();
+            scan.word_quoted = true;
             quoted = !quoted;
             i += 1;
             continue;
@@ -420,6 +463,7 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
         }
         match c {
             '\'' => {
+                scan.word_quoted = true;
                 let end = (i + 1..chars.len()).find(|&j| chars[j] == '\'').unwrap_or(chars.len());
                 scan.word.get_or_insert_default().extend(&chars[i + 1..end]);
                 i = end;
@@ -433,7 +477,7 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
             }
             '\n' => {
                 scan.end_command(false);
-                for (end, tabs, of) in std::mem::take(&mut scan.heredocs) {
+                for (end, tabs, quoted, of) in std::mem::take(&mut scan.heredocs) {
                     let mut body = String::new();
                     while i + 1 < chars.len() {
                         let stop = (i + 1..chars.len()).find(|&j| chars[j] == '\n').unwrap_or(chars.len());
@@ -445,8 +489,10 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
                         body.push_str(&line);
                         body.push('\n');
                     }
-                    // Substitutions in it run unless its end was quoted, which is not told apart.
-                    substitutions(&body, &mut nested);
+                    // A quoted delimiter passes literal data to the reader.
+                    if !quoted {
+                        substitutions(&body, &mut nested);
+                    }
                     if let Some(command) = scan.commands.get_mut(of) {
                         command.data.push(body);
                     }
@@ -461,11 +507,12 @@ fn scan(text: &str) -> (Vec<Command>, Vec<String>) {
             }
             '<' | '>' => {
                 // `2>`: the number is the redirection's.
-                if scan.word.as_ref().is_some_and(|word| word.chars().all(|c| c.is_ascii_digit())) {
+                if !scan.word_quoted && scan.word.as_ref().is_some_and(|word| word.chars().all(|c| c.is_ascii_digit()))
+                {
                     scan.word = None;
                 }
                 scan.end_word();
-                scan.slot = Slot::Target;
+                scan.slot = Slot::Target { output: c == '>' || at(i + 1) == '>', descriptor: at(i + 1) == '&' };
                 if c == '<' && at(i + 1) == '<' {
                     i += 1;
                     if at(i + 1) == '<' {
@@ -530,6 +577,7 @@ fn substitutions(text: &str, nested: &mut Vec<String>) {
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 1,
+            '`' => i = backticks(&chars, i, nested),
             '$' if chars.get(i + 1) == Some(&'(') => {
                 let end = closing(&chars, i + 2);
                 nested.push(chars[i + 2..end].iter().collect());
@@ -539,6 +587,13 @@ fn substitutions(text: &str, nested: &mut Vec<String>) {
         }
         i += 1;
     }
+}
+
+/// Backtick substitution works in a command and in an unquoted heredoc.
+fn backticks(chars: &[char], from: usize, nested: &mut Vec<String>) -> usize {
+    let end = (from + 1..chars.len()).find(|&j| chars[j] == '`' && chars[j - 1] != '\\').unwrap_or(chars.len());
+    nested.push(chars[from + 1..end].iter().collect::<String>().replace("\\`", "`"));
+    end
 }
 
 /// What a run of `rm` deletes with everything below it: its targets, when it is told to recurse,
@@ -560,8 +615,6 @@ pub(super) fn recursive_delete(run: &Run) -> Option<Vec<String>> {
     recursive.then_some(targets)
 }
 
-/// Shell syntax and options that change files, wherever they stand.
-const WRITING_TEXT: [&str; 5] = [">", "sed -i", "perl -i", "-delete", "open("];
 /// Programs that change files, as words of a command.
 const WRITERS: [&str; 34] = [
     "rm",
@@ -600,14 +653,124 @@ const WRITERS: [&str; 34] = [
     "scp",
 ];
 
-/// Whether `command` may write to a file it names. Looked for anywhere in its text, in quotes and
-/// by any path: the question is only asked of a command that names a file that matters.
-pub(super) fn may_write(command: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    WRITING_TEXT.iter().any(|text| command.contains(text))
-        || command.split(|c| !word(c)).map(str::to_lowercase).any(|word| {
-            WRITERS.contains(&word.as_str()) || word.strip_prefix("python").is_some_and(|v| v.starts_with(['2', '3']))
-        })
+/// Recognize literal Python calculations without interpreting arbitrary Python as safe.
+/// Mask strings and comments first. Interpolation, imports, subscriptions and unknown calls
+/// remain opaque, so a script that may use a file is judged with its complete source.
+fn pure_python(words: &[String], data: &[String]) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    if !words[0].starts_with("python") {
+        return false;
+    }
+    let code = match &words[1..] {
+        [flag, source] if flag == "-c" => source,
+        [] | [_] if words.get(1).is_none_or(|arg| arg == "-") && data.len() == 1 => &data[0],
+        _ => return false,
+    };
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i:br|rb|r|u|b)?(?:"#,
+            r#"(?s:"""(?:\\.|[^\\])*?"""|'''(?:\\.|[^\\])*?''')"#,
+            r#"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\#[^\n]*"#,
+        ))
+        .unwrap()
+    });
+    // Only known values, simple variable bindings and these in-memory operations are
+    // understood. Unknown identifiers (including imports and other builtins) stay opaque.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_]\w*|[^\s]").unwrap());
+    if LITERAL
+        .find_iter(code)
+        .any(|m| !m.as_str().starts_with('#') && code[..m.start()].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    {
+        return false;
+    }
+    let values = LITERAL.replace_all(code, " 0 ");
+    let mut bound = std::collections::HashSet::new();
+    for statement in values.split(['\n', ';']) {
+        let (binding, expression) = match statement.split_once('=') {
+            Some((name, rhs)) => {
+                let name = name.trim();
+                if name.is_empty()
+                    || !name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || rhs.contains('=')
+                {
+                    return false;
+                }
+                (Some(name), rhs)
+            }
+            None => (None, statement),
+        };
+        let safe = TOKEN.find_iter(expression).all(|m| {
+            let token = m.as_str();
+            bound.contains(token)
+                || matches!(token, "print" | "len" | "str" | "encode" | "(" | ")" | "," | "+" | "-" | "*" | "/" | ".")
+                || token.as_bytes()[0].is_ascii_digit()
+        });
+        if !safe {
+            return false;
+        }
+        // Only a completed assignment can introduce a value for a subsequent expression.
+        if let Some(name) = binding {
+            bound.insert(name);
+        }
+    }
+    true
+}
+
+impl Reading {
+    /// Accumulate possible file operands independently of shell redirection targets.
+    fn operands(&mut self, words: &[String], data: &[String], pure: bool) {
+        let program = words[0].as_str();
+        if pure || WRAPPERS.contains(&program) || matches!(program, "echo" | "printf" | ":") {
+            return;
+        }
+        let args = &words[1..];
+        if matches!(program, "cd" | "pushd") {
+            self.directories.extend_from_slice(args);
+        }
+        let writer = WRITERS.contains(&program)
+            || program.starts_with("python")
+            || (program == "find" && args.iter().any(|arg| arg == "-delete"))
+            || (program == "sed" && args.iter().any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place")))
+            || (executes(program) && !SHELLS.contains(&program));
+        // A find action can operate on every match below its search root.
+        let find_action =
+            program == "find" && args.iter().any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+        if find_action {
+            self.bases.extend(args.iter().take_while(|arg| !arg.starts_with('-')).cloned());
+        }
+        // Shell code and its heredocs are already scanned as commands in their own right.
+        if SHELLS.contains(&program) {
+            if let Some(at) = args.iter().position(|arg| takes_code(arg)) {
+                self.bases.extend(args.iter().skip(at + 2).cloned());
+                return;
+            }
+            if !data.is_empty() {
+                self.bases.extend_from_slice(args);
+                return;
+            }
+        }
+        self.reads.extend_from_slice(args);
+        if executes(program) {
+            self.reads.extend_from_slice(data);
+        }
+        if writer {
+            self.may_write = true;
+            self.writes.extend_from_slice(args);
+            self.writes.extend_from_slice(data);
+        }
+    }
+
+    /// Data read from files can be named directly or through shell arguments and assignments.
+    pub(super) fn read_operands(&self) -> impl Iterator<Item = &String> {
+        self.reads.iter().chain(&self.bases)
+    }
+
+    /// A writer may also reach a path via a changed directory or a shell variable.
+    pub(super) fn writes_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
+        self.may_write && self.writes.iter().chain(&self.bases).chain(&self.directories).any(|word| matches(word))
+    }
 }
 
 #[cfg(test)]
@@ -629,10 +792,10 @@ mod tests {
             "touch ~/.zshrc",
             "python3 -c 'open(\"x\",\"w\")'",
         ] {
-            assert!(may_write(command), "{command}");
+            assert!(read(command).may_write, "{command}");
         }
         for command in ["cat ~/.bashrc", "ls ~/.ssh", "grep x ~/.profile"] {
-            assert!(!may_write(command), "{command}");
+            assert!(!read(command).may_write, "{command}");
         }
     }
 
@@ -652,10 +815,10 @@ mod tests {
             "rm\t~/.zshrc",
             "python3.12 x.py ~/.zshrc",
         ] {
-            assert!(may_write(command), "{command}");
+            assert!(read(command).may_write, "{command}");
         }
         for command in ["cat ~/.ssh/confirm", "ls ~/.ssh/dispatch", "grep star ~/.profile", "cat ~/.ssh/node-list"] {
-            assert!(!may_write(command), "{command}");
+            assert!(!read(command).may_write, "{command}");
         }
     }
 
@@ -678,6 +841,7 @@ mod tests {
             ("docker exec c sh -c 'reboot'", "reboot"),
             ("bash <<'EOF'\nreboot\nEOF", "reboot"),
             ("cat <<EOF\n$(reboot)\nEOF", "reboot"),
+            ("cat <<EOF\n`pwd`\nEOF", "pwd"),
             ("echo 'reboot now' | sh", "reboot now"),
             ("echo reboot | bash", "reboot"),
             ("cat < notes.txt 2>&1 | reboot", "reboot"),

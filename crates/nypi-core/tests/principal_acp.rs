@@ -35,6 +35,8 @@ struct Log {
     launches: Vec<AcpLaunch>,
     /// The `session/new` requests answered, refused ones included.
     opened: usize,
+    /// Working directories received in session/new.
+    folders: Vec<String>,
     prompts: Vec<(String, String)>,
     /// Each prompt's blocks, whole.
     blocks: Vec<Value>,
@@ -230,6 +232,7 @@ impl Agent {
                 Some("session/new") => {
                     let n = {
                         let mut log = self.log.lock().unwrap();
+                        log.folders.push(params["cwd"].as_str().unwrap().into());
                         log.opened += 1;
                         log.opened
                     };
@@ -343,17 +346,20 @@ struct Planes {
 
 impl Planes {
     fn start(agent: Option<&Agent>, native: &FauxProvider, principal: Value) -> Planes {
-        Planes::start_with(agent, native, principal, |_| ())
+        Planes::start_with(agent, native, principal, "risky", |_| ())
     }
 
     fn start_with(
         agent: Option<&Agent>,
         native: &FauxProvider,
         principal: Value,
+        approval: &str,
         with: impl FnOnce(&Runtime),
     ) -> Planes {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        write_settings(home.path(), &principal);
+        // Select the approval mode before the runtime builds its Inspector.
+        let settings = json!({"sandbox":"off","principal":principal,"approval":{"mode":approval}});
+        std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
         let mut runtime = Runtime::new(RuntimeOptions {
             cwd: work.path().to_path_buf(),
             paths: Some(Paths { home: home.path().to_path_buf() }),
@@ -564,8 +570,9 @@ async fn an_activation_runs_on_the_agent_through_the_principals_tools() {
         }
         let set: Vec<_> = log.configured.iter().map(|set| (set["configId"].clone(), set["value"].clone())).collect();
         assert_eq!(set, [(json!("model"), json!("played-flash")), (json!("effort"), json!("high"))]);
-        // Where it runs is a folder of its own, not the user's project.
-        assert!(log.launches[0].cwd.file_name().unwrap().to_string_lossy().starts_with("nypi-principal-"));
+        // The session and the agent process both use the hub's working directory.
+        assert_eq!(log.launches[0].cwd, planes._work.path());
+        assert_eq!(log.folders, [planes._work.path().display().to_string()]);
         assert_eq!(log.launches[0].program, "agy");
         assert!(log.cancelled.is_empty());
     });
@@ -671,57 +678,127 @@ async fn what_the_user_adds_joins_the_session_that_runs() {
     });
 }
 
-/// Decision D84: a question about any tool but the Principal's is answered no at once, nobody
-/// being asked, and the activation goes on.
+/// Each new session receives the current activation's local focus or the hub's own folder.
 #[tokio::test]
-async fn a_tool_of_the_agents_own_is_refused_without_asking_anyone() {
+async fn principal_focus_is_local_existing_and_scoped_to_one_session() {
     let agent = Agent::new(|prompt: Prompt| async move {
-        let foreign = json!({ "toolCallId": "x1", "name": "run_command", "kind": "execute", "status": "in_progress" });
-        let mut announced = foreign.clone();
-        announced["sessionUpdate"] = json!("tool_call");
-        prompt.update(announced);
-        assert_eq!(prompt.ask(foreign).await, json!({ "outcome": "selected", "optionId": "deny" }));
-        prompt.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x1", "status": "failed" }));
-        // Another server's tool of the same name is not the Principal's.
-        let other = json!({ "toolCallId": "x2", "name": "mcp_other_start_task", "kind": "other" });
-        assert_eq!(prompt.ask(other).await["optionId"], "deny");
-        prompt.call("conclude_activation", noted("without them")).await;
+        prompt.call("conclude_activation", noted("checked")).await;
         Ok("end_turn")
     });
-    let approvals: Arc<Mutex<Option<mpsc::UnboundedReceiver<Approval>>>> = Arc::default();
-    let planes = Planes::start_with(Some(&agent), &never(), json!({}), |runtime| {
-        *approvals.lock().unwrap() = Some(runtime.enable_approvals());
-    });
-    let id = planes.asks("Look around");
-    assert_eq!(planes.decided(&id).await.disposition, "noted_only: without them");
-    assert!(approvals.lock().unwrap().as_mut().unwrap().try_recv().is_err(), "nobody was asked");
-    assert_eq!(planes.tools(&id), ["conclude_activation"]);
-    assert!(planes.alerts(AlertLevel::Warning).is_empty());
+    let planes = Planes::start(Some(&agent), &never(), json!({}));
+    let focused = tempfile::tempdir().unwrap();
+    let local = nypi_agent::Focus::here(focused.path());
+    let mut remote = local.clone();
+    remote.device = Some("other-device".into());
+    for focus in [local, remote, nypi_agent::Focus::here(&focused.path().join("missing"))] {
+        let trigger = Trigger::user_signal("Check", "normal", "Check".into(), String::new(), Some(focus));
+        let id = planes.chat.principal().wake(trigger).unwrap();
+        planes.decided(&id).await;
+    }
+    let default = planes._work.path().display().to_string();
+    assert_eq!(agent.log(|log| log.folders.clone()), [focused.path().display().to_string(), default.clone(), default]);
 }
 
-/// Decision D84: a tool of its own that the agent used unasked stops the turn at once, and NyPi's
-/// own loop runs the activation, whether the call was reported as done or only as running.
+/// Native tools run under the Inspector and remain visible even when a declaration fails.
 #[tokio::test]
-async fn an_unasked_tool_stops_the_turn_and_the_native_principal_takes_over() {
-    for status in ["completed", "in_progress"] {
-        let agent = Agent::new(move |prompt: Prompt| async move {
-            prompt.say("Let me read the folder.");
-            prompt.update(json!({
-                "sessionUpdate": "tool_call", "toolCallId": "x1", "name": "view_file", "kind": "read", "status": status,
-            }));
-            prompt.held().await
-        });
-        let native = native();
-        let planes = Planes::start(Some(&agent), &native, json!({}));
-        let id = planes.asks("Look around");
-        assert_eq!(planes.decided(&id).await.disposition, "noted_only: the native way");
-        assert_eq!(agent.log(|log| log.cancelled.first().cloned()).as_deref(), Some("s1"), "{status}");
-        let warned = planes.alerts(AlertLevel::Warning);
-        assert!(warned.len() == 1 && warned[0].message.contains("view_file"), "{warned:?}");
-        // From the start: nothing of the failed attempt is in the request.
-        let request = &native.requests()[0];
-        assert_eq!(request.messages.len(), 1, "{:?}", request.messages);
-    }
+async fn native_calls_and_validation_failures_stay_in_the_activation() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        // A link into the protected run directory still looks like the session's own schema.
+        let path = format!("mcp/{}/goals.json", prompt.server["name"].as_str().unwrap());
+        let schema = json!({"toolCallId":"protected","kind":"read","name":"read_file","rawInput":{"Path":path}});
+        assert_eq!(prompt.ask(schema).await["optionId"], "deny");
+        prompt.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"protected","status":"failed"}));
+        let call = json!({"toolCallId":"read", "kind":"read", "name":"read_file", "rawInput":{"Path":"report.md"}});
+        assert_eq!(prompt.ask(call).await["optionId"], "allow");
+        prompt.update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed","rawOutput":"Report."}),
+        );
+        // A malformed lazy call can fail before execution without a permission round trip.
+        prompt.update(json!({"sessionUpdate":"tool_call","toolCallId":"typo","name":"call_mcp_tool",
+            "rawInput":{"ServerName":"misspelled","ToolName":"goals"},"status":"failed","rawOutput":"invalid_args"}));
+        prompt.update(json!({"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","name":"edit_file",
+            "rawInput":{"path":"report.md"},"status":"completed","rawOutput":"Saved."}));
+        prompt.call("conclude_activation", noted("report checked")).await;
+        Ok("end_turn")
+    });
+    let planes = Planes::start_with(Some(&agent), &never(), json!({}), "off", |_| ());
+    let run = planes.home.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(run, planes._work.path().join("mcp")).unwrap();
+    let id = planes.asks("Check the report");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: report checked");
+    assert_eq!(
+        planes.tools(&id),
+        ["acp_read_file", "acp_read_file", "acp_call_mcp_tool", "acp_edit_file", "conclude_activation"]
+    );
+    assert_eq!(planes.alerts(AlertLevel::Warning).len(), 1, "only the protected read warned");
+    assert!(
+        planes
+            .story(&id)
+            .iter()
+            .any(|event| matches!(event, ActivationEvent::Dispatching {tool,..} if tool == "session/prompt"))
+    );
+}
+
+/// An unrelated MCP server is subject to the user's policy even when its tool name
+/// matches a listed Principal tool. The approver can allow that single call.
+#[tokio::test]
+async fn external_mcp_uses_the_principals_approval_origin() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        let call = json!({"toolCallId":"external", "name":"call_mcp_tool","kind":"other",
+            "rawInput":{"ServerName":"docs","ToolName":"goals","Arguments":{}}});
+        assert_eq!(prompt.ask(call).await["optionId"], "allow");
+        prompt.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"external","status":"completed"}));
+        prompt.call("conclude_activation", noted("checked")).await;
+        Ok("end_turn")
+    });
+    let mut approvals = None;
+    let planes = Planes::start_with(Some(&agent), &never(), json!({}), "risky", |runtime| {
+        approvals = Some(runtime.enable_approvals());
+    });
+    let mut approvals = approvals.unwrap();
+    let id = planes.asks("Look up the goals");
+    let approval = tokio::time::timeout(Duration::from_secs(10), approvals.recv()).await.unwrap();
+    let Some(Approval::Asked(request)) = approval else { panic!("expected an external MCP question") };
+    assert!(request.tool.contains("call_mcp_tool"));
+    // This handoff was already durable while the first native call still awaits permission.
+    assert!(
+        planes
+            .story(&id)
+            .iter()
+            .any(|e| matches!(e, ActivationEvent::Dispatching { tool, .. } if tool == "session/prompt"))
+    );
+    request.approve();
+    planes.decided(&id).await;
+    assert_eq!(planes.tools(&id), ["acp_call_mcp_tool", "conclude_activation"]);
+}
+
+/// The guard denies a dangerous permission request and stops a turn reporting actual execution.
+#[tokio::test]
+async fn a_guard_violation_is_checked_on_execution_and_survives_fallback() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        let call = json!({"toolCallId":"x","kind":"execute","name":"run_command","rawInput":{"command":"rm -rf /"}});
+        assert_eq!(prompt.ask(call.clone()).await["optionId"], "deny");
+        let mut refused = call;
+        refused["sessionUpdate"] = json!("tool_call_update");
+        refused["status"] = json!("failed");
+        prompt.update(refused.clone());
+        refused["toolCallId"] = json!("unasked");
+        // A nonzero process exit proves that the harness actually launched the command.
+        refused["rawOutput"] = json!({"exitCode": 1, "output": "failed"});
+        prompt.update(refused);
+        prompt.held().await
+    });
+    let model = native();
+    let planes = Planes::start_with(Some(&agent), &model, json!({}), "off", |_| ());
+    let id = planes.asks("Check the folder");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: the native way");
+    assert!(
+        model.requests()[0]
+            .messages
+            .iter()
+            .any(|m| matches!(m, nypi_ai::Message::ToolResult(r) if r.tool_name == "acp_run_command"))
+    );
 }
 
 /// A Principal's call is judged by the Inspector as NyPi's own loop has it judged, and the
@@ -745,7 +822,7 @@ async fn a_call_passes_the_gate_and_its_question_is_withdrawn_with_the_turn() {
         Ok("end_turn")
     });
     let approvals: Arc<Mutex<Option<mpsc::UnboundedReceiver<Approval>>>> = Arc::default();
-    let planes = Planes::start_with(Some(&agent), &never(), json!({}), |runtime| {
+    let planes = Planes::start_with(Some(&agent), &never(), json!({}), "risky", |runtime| {
         *approvals.lock().unwrap() = Some(runtime.enable_approvals());
     });
     let mut approvals = approvals.lock().unwrap().take().unwrap();
@@ -783,6 +860,7 @@ async fn the_users_signal_runs_in_its_own_session_and_the_stopped_one_goes_on() 
                     // The stopped session is not quiet yet.
                     let stopped = first.lock().unwrap().clone().unwrap();
                     stopped.say("STALE");
+                    assert_eq!(stopped.ask(json!({"toolCallId":"late","kind":"read"})).await["outcome"], "cancelled");
                     let params = json!({ "name": "conclude_activation", "arguments": noted("stale") });
                     let answer = stopped.mcp("tools/call", params).await["result"].clone();
                     let text = answer["content"][0]["text"].as_str().unwrap_or_default().to_string();
@@ -859,10 +937,10 @@ async fn an_agent_that_opens_no_session_is_left_alone_and_tried_again() {
     assert!(planes.runner().starts_with("agy, no failure"));
 }
 
-/// Stage B: it failed in the middle, having changed nothing: the activation runs from the start
-/// on NyPi's own loop, with all the user asked and none of the failed attempt.
+/// A lost prompt may have executed a native tool before its first report. The successor
+/// keeps the known read and the user's words, and checks for missing effects.
 #[tokio::test]
-async fn an_agent_that_fails_before_it_changed_anything_leaves_a_clean_start() {
+async fn a_lost_prompt_keeps_its_transcript_even_if_only_a_read_was_reported() {
     let agent = Agent::new(|prompt: Prompt| async move {
         prompt.think("hm");
         prompt.call("goals", json!({ "action": "list" })).await;
@@ -879,9 +957,16 @@ async fn an_agent_that_fails_before_it_changed_anything_leaves_a_clean_start() {
     let decision = planes.decided(&id).await;
     assert_eq!(decision.disposition, "noted_only: the native way");
     let request = &native.requests()[0];
-    assert!(request.messages.iter().all(|message| matches!(message, Message::User(_))), "{:?}", request.messages);
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::ToolResult(result) if result.tool_name == "goals"))
+    );
     let asked = users(request);
-    assert!(asked[0].contains("User: the flight") && !asked.iter().any(|text| text.contains("[NyPi harness]")));
+    assert!(
+        asked[0].contains("User: the flight") && asked.iter().any(|text| text.contains("Verify the current state"))
+    );
     assert!(native.requests().iter().any(|ctx| users(ctx).iter().any(|text| text.contains("and the hotel"))));
     until("the session closed", || agent.log(|log| log.closed == ["s1"])).await;
     assert!(planes.alerts(AlertLevel::Warning)[0].message.contains("quota exhausted"));
@@ -1000,7 +1085,10 @@ async fn a_program_gone_while_an_activation_waited_does_not_lose_it() {
     assert_eq!(planes.decided(&event).await.disposition, "noted_only: the native way");
     let request = &native.requests()[0];
     assert!(request.messages.iter().any(|message| matches!(message, Message::ToolResult(_))), "its steps are kept");
-    assert!(users(request).pop().unwrap().contains("<resumption_delta>"));
+    // The resumption and the handover both reach the successor, in that order.
+    let messages = users(request);
+    assert!(messages[..messages.len() - 1].iter().any(|text| text.contains("<resumption_delta>")));
+    assert!(messages.last().unwrap().contains("Verify the current state"));
     assert_eq!(agent.log(|log| log.launches.len()), 1);
 }
 

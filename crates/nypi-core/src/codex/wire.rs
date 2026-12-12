@@ -8,8 +8,7 @@ fn named(values: Vec<NamedValue>) -> Map<String, Value> {
     values.into_iter().map(|v| (v.name, Value::String(v.value))).collect()
 }
 
-/// A thread gets only the servers supplied with its session. A Principal thread has no
-/// execution environment. Command and file approvals still pass through the shared lockdown.
+/// Add the session's bridge to the Codex thread. Inspected tools ask for one-off approval.
 pub(super) fn thread_start(p: &Value, mode: CodexMode) -> Result<Value, String> {
     let mut servers = Map::new();
     for server in p["mcpServers"].as_array().into_iter().flatten() {
@@ -26,21 +25,11 @@ pub(super) fn thread_start(p: &Value, mode: CodexMode) -> Result<Value, String> 
         servers.insert(name, config);
     }
     let (approval, sandbox) = match mode {
-        CodexMode::Principal => ("untrusted", "read-only"),
-        CodexMode::Inspect => ("untrusted", "read-only"),
+        CodexMode::Principal | CodexMode::Inspect => ("untrusted", "read-only"),
         CodexMode::Skip => ("never", "danger-full-access"),
     };
-    let mut start = json!({"cwd":p["cwd"],"ephemeral":true,"approvalPolicy":approval,"sandbox":sandbox,
-        "approvalsReviewer":"user","config":{"mcp_servers":servers}});
-    if mode == CodexMode::Principal {
-        start["environments"] = json!([]);
-        start["selectedCapabilityRoots"] = json!([]);
-        start["config"]["web_search"] = json!("disabled");
-        start["config"]["features"] = json!({"shell_tool":false,"unified_exec":false,"apply_patch_freeform":false,
-            "multi_agent":false,"multi_agent_v2":false,"plugins":false,"apps":false,"hooks":false,
-            "browser_use":false,"computer_use":false,"image_generation":false,"js_repl":false});
-    }
-    Ok(start)
+    Ok(json!({"cwd":p["cwd"],"ephemeral":true,"approvalPolicy":approval,"sandbox":sandbox,
+        "approvalsReviewer":"user","config":{"mcp_servers":servers}}))
 }
 
 pub(super) fn offer(models: &[Value], thread: &Thread) -> Value {
@@ -78,7 +67,7 @@ fn chunk(kind: &str, text: &Value) -> Option<Value> {
     text.as_str().filter(|s| !s.is_empty()).map(|s| json!({"sessionUpdate":kind,"content":{"type":"text","text":s}}))
 }
 
-/// Unknown tool-bearing items are reported as foreign tools so the Principal's lockdown can judge them.
+/// Unknown tool-bearing items are reported as foreign tools so the Inspector can judge the reported action.
 pub(super) fn update(method: &str, p: &Value, thread: &mut Thread) -> Option<Value> {
     match method {
         "thread/tokenUsage/updated" => {
@@ -115,7 +104,12 @@ pub(super) fn update(method: &str, p: &Value, thread: &mut Thread) -> Option<Val
             "commandExecution".into(),
             "execute",
             json!({"command":item["command"],"cwd":item["cwd"]}),
-            item["aggregatedOutput"].clone(),
+            // A process exit distinguishes execution from a rejected declaration.
+            if item["exitCode"].is_number() {
+                json!({"output":item["aggregatedOutput"],"exitCode":item["exitCode"]})
+            } else {
+                item["aggregatedOutput"].clone()
+            },
         ),
         "fileChange" => ("fileChange".into(), "edit", json!({"changes":item["changes"]}), Value::Null),
         "mcpToolCall" => (

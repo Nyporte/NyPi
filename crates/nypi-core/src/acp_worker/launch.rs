@@ -87,8 +87,8 @@ pub async fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
     {
         args.push(flag.clone());
     }
-    if settings.protocol == crate::config::HarnessProtocol::Codex {
-        // Inherited MCP servers and plugins would provide paths outside the session's own gate.
+    if settings.protocol == crate::config::HarnessProtocol::Codex && !matches!(inputs.role, LaunchRole::Principal) {
+        // A worker receives the session's Fabric tools. Inherited MCP servers and plugins would provide paths outside the session's own gate.
         args.extend(
             [
                 "-c",

@@ -85,6 +85,12 @@ impl Risk {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ApprovalOrigin {
     Nypi,
+    /// A local ACP session acting for a particular Principal activation.
+    Principal {
+        agent: String,
+        activation: String,
+        session: String,
+    },
     /// An ACP agent, and the device it runs on when that is not the hub's (decision D110).
     Acp {
         agent: String,
@@ -99,6 +105,7 @@ impl ApprovalOrigin {
     pub fn tag(&self) -> String {
         match self {
             ApprovalOrigin::Nypi => "[nypi]".into(),
+            ApprovalOrigin::Principal { agent, .. } => format!("[Principal/{agent}]"),
             ApprovalOrigin::Acp { agent, device: Some(device), .. } => format!("[{agent}@{device}]"),
             ApprovalOrigin::Acp { agent, .. } => format!("[{agent}]"),
         }
@@ -346,6 +353,9 @@ impl Guardian {
         let task = if input.task_context.trim().is_empty() { "(not given)" } else { input.task_context };
         let origin = match input.origin {
             ApprovalOrigin::Nypi => "one of NyPi's own workers".to_string(),
+            ApprovalOrigin::Principal { agent, activation, session } => {
+                format!("the Principal on {agent}, activation {activation}, session {session}")
+            }
             ApprovalOrigin::Acp { agent, task_id, device: None } => {
                 format!("the coding agent {agent}, working task {task_id}")
             }

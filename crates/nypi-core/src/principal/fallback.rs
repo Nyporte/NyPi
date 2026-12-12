@@ -2,8 +2,8 @@
 //! own loop, and what happens when the agent fails. The choice is read from the settings at the
 //! start of every activation. An agent that failed is left alone for a while (`Standing`), so an
 //! outage costs one activation its wait and not every one; the first activation after that tries
-//! it again. An activation the agent dropped goes on in NyPi's own loop: from the start when it
-//! had changed nothing, else from what was done, so nothing is done twice. One that has moved
+//! it again. An activation the agent dropped goes on in NyPi's own loop: from the start before prompt dispatch,
+//! otherwise from the transcript, so nothing is done twice. One that has moved
 //! there stays there.
 
 use std::collections::HashSet;
@@ -187,7 +187,23 @@ impl Runner {
             .live
             .as_ref()
             .and_then(|live| live.settings().thinking_of(crate::live_settings::SlotId::Principal));
+        // ACP runs on the hub machine. A remote folder can have the same spelling here.
+        let cwd = activation
+            .trigger
+            .focus()
+            .filter(|focus| self.parts.place.focus_is_local(focus))
+            .map(|focus| std::path::PathBuf::from(focus.folder))
+            .filter(|path| {
+                path.is_absolute()
+                    && path.is_dir()
+                    && self.parts.inspector.refused_unasked_at(None, "edit", &json!({"path":path}), &[]).is_none()
+            })
+            .unwrap_or_else(|| self.parts.cwd.clone());
         let plan = Plan {
+            cwd,
+            inspector: self.parts.inspector.clone(),
+            logs: self.logs.clone(),
+            activation: activation.id.clone(),
             agent: name,
             startup: Duration::from_secs(profile.startup_timeout_seconds.max(1)),
             // A connection given in memory has no profile to say otherwise.

@@ -33,8 +33,8 @@ use crate::task_pool::{Review, TaskBrief, TaskPool};
 mod acp;
 mod fallback;
 pub mod handed;
+mod harness;
 mod journal;
-mod lockdown;
 mod recovery;
 mod runner;
 mod tools;
@@ -818,6 +818,8 @@ pub struct PrincipalParts {
     /// Says that an activation finished, with its decision (or why it never ran, or which other
     /// one it joined: `seq` 0).
     pub finished: Arc<dyn Fn(Decision) + Send + Sync>,
+    /// The hub's local working directory, also available when the focus is remote.
+    pub cwd: std::path::PathBuf,
     pub paths: Paths,
     pub agent_name: String,
     /// How the prompts name the user: "Ana's", or "the user's" without a name.

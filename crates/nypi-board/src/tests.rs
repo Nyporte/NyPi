@@ -358,7 +358,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     assert!(
         told.attachments
             .iter()
-            .any(|a| matches!(a, nypi_board_proto::TurnAttachment::Report { task_id, .. } if *task_id == task_ids[0])),
+            .any(|a| matches!(a, nypi_board_proto::TurnAttachment::Report { task_id, title, .. } if *task_id == task_ids[0] && title == "Write the price list")),
         "{:?}",
         told.attachments
     );

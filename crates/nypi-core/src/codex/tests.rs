@@ -18,11 +18,12 @@ fn codex_sessions_select_model_and_effort_and_bind_live_input_to_one_turn() {
         let mut bridge = Bridge::new(mode);
         let ask = |id, method: &str, params: Value| json!({"id":id,"method":method,"params":params});
         let read = to_server(bridge.client(ask(1, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))));
-        let open = to_server(bridge.server(json!({"id":read["id"],"result":{"config":{}}})));
+        let open = to_server(bridge.server(json!({"id":read["id"],"result":{"config":{"mcp_servers":{"docs":{}}}}})));
         let policy = &open["params"];
         assert_eq!(policy["sandbox"], if mode == CodexMode::Skip { "danger-full-access" } else { "read-only" });
         assert_eq!(policy["approvalPolicy"], if mode == CodexMode::Skip { "never" } else { "untrusted" });
-        assert_eq!(policy.get("environments"), (mode == CodexMode::Principal).then_some(&json!([])));
+        assert!(policy.get("environments").is_none());
+        assert_eq!(policy["config"]["mcp_servers"].get("docs").is_none(), mode == CodexMode::Principal);
         to_client(bridge.server(json!({"id":open["id"],"result":{"thread":{"id":"s"},"model":"default","approvalPolicy":policy["approvalPolicy"],"approvalsReviewer":"user","sandbox":{"type":if mode==CodexMode::Skip {"dangerFullAccess"} else {"readOnly"}}}})));
         to_client(bridge.client(ask(2, "session/set_model", json!({"sessionId":"s","modelId":"model"}))));
         to_client(bridge.client(ask(
@@ -49,7 +50,13 @@ fn codex_sessions_select_model_and_effort_and_bind_live_input_to_one_turn() {
         let reply = to_server(
             bridge.client(json!({"id":question["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})),
         );
-        assert_eq!(reply["result"]["decision"], if mode == CodexMode::Principal { "decline" } else { "accept" });
+        assert_eq!(reply["result"]["decision"], "accept");
+        // A failed process still ran. Preserve its exit status alongside its ordinary output.
+        let failed = to_client(bridge.server(json!({"method":"item/completed","params":{"threadId":"s","turnId":"t",
+            "item":{"type":"commandExecution","id":"cmd","command":"pwd","status":"failed","aggregatedOutput":"error","exitCode":1}}})));
+        let update = &failed["params"]["update"];
+        assert_eq!(update["status"], "failed");
+        assert_eq!(update["rawOutput"], json!({"output":"error","exitCode":1}));
         let interrupt = to_server(bridge.client(json!({"method":"session/cancel","params":{"sessionId":"s"}})));
         assert_eq!(interrupt["method"], "turn/interrupt");
         assert_eq!(interrupt["params"]["turnId"], "t");
