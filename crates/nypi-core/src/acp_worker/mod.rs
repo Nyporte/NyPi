@@ -336,6 +336,9 @@ enum Ended {
     Interrupted,
     /// The run is over: aborted, failed, or stopped for a refused call.
     Over,
+    /// The run failed, and its session cannot take another prompt (the harness could not build
+    /// what carries a turn out): the session is let go, never kept for the next run.
+    Broken,
 }
 
 /// One run: its transcript, what stops it, the handle it answers to, and who follows its calls.
@@ -527,9 +530,12 @@ impl AcpWorker {
                     }
                 }
             }
-            if matches!(ended, Ended::Over | Ended::Unresponsive) {
+            if matches!(ended, Ended::Over | Ended::Unresponsive | Ended::Broken) {
                 if matches!(ended, Ended::Over) && session.client.is_alive() {
                     *live = Some(session);
+                } else if matches!(ended, Ended::Broken) {
+                    // The next run opens a session of its own; this one is closed where it is.
+                    session.client.request_unheard("session/close", json!({ "sessionId": session.id }));
                 }
                 break;
             }
@@ -743,6 +749,16 @@ impl AcpWorker {
                 Ended::Interrupted
             }
             Ok(answer) => {
+                // Read after `refusal` above, so an account notice keeps its own meaning.
+                let broken = match TurnStop::read(&answer) {
+                    TurnStop::EndTurn if !aborted => tr.executor_failure(),
+                    _ => None,
+                };
+                if let Some(banner) = broken {
+                    let error = self.scrubber.scrub(&format!("{} {banner}", self.setup.agent));
+                    tr.close(turn, StopReason::Error, Some(error), usage);
+                    return Ended::Broken;
+                }
                 let (reason, error) = match TurnStop::read(&answer) {
                     _ if aborted => (StopReason::Aborted, None),
                     TurnStop::Cancelled => (StopReason::Aborted, None),

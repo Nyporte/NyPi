@@ -2192,3 +2192,72 @@ async fn harness_only_approvals_reach_the_user_without_running_the_native_review
     assert_eq!(answer.await.unwrap(), 2);
     assert!(native.requests().is_empty());
 }
+
+/// A harness that could not build its executor ends the turn with that banner alone: the run
+/// fails with the whole diagnostic, scrubbed, and its session is let go, so the next run opens one
+/// of its own rather than prompting a broken session again.
+#[tokio::test]
+async fn an_executor_failure_banner_fails_the_run_and_lets_its_session_go() {
+    let played = Agent::new(vec![
+        vec![
+            said("\u{26A0}\u{FE0F} failed to construct executor: "),
+            said(&format!("profile {SECRET} missing\n")),
+            Step::End("end_turn"),
+        ],
+        vec![said("Done: looked."), Step::End("end_turn")],
+    ]);
+    let mut driven = Driven::new(&played);
+    nypi_vault::secrets::SecretStore::open(driven._home.path())
+        .unwrap()
+        .set(&nypi_vault::secrets::Handle::parse("api/main").unwrap(), SECRET)
+        .unwrap();
+    let messages = driven.run("Look around").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Error);
+    let error = last.error_message.clone().unwrap();
+    assert!(error.starts_with("agy failed to construct executor: profile "), "{error}");
+    assert!(error.ends_with(" missing") && !error.contains(SECRET), "scrubbed, whole: {error}");
+
+    let messages = driven.run("Look again").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Stop);
+    let log = played.log.lock().unwrap();
+    assert_eq!((log.sessions, log.launches.len(), log.prompts.len()), (2, 2, 2), "a session of its own");
+}
+
+/// What only looks like the banner is a reply: more lines, a quotation, a thought, or a call.
+#[tokio::test]
+async fn what_only_mentions_the_banner_is_a_reply() {
+    let banner = "failed to construct executor: no profile";
+    let read = call("c1", "read_file", "read", json!({ "Path": "a.txt" }), None);
+    let played = Agent::new(vec![
+        vec![said(&format!("{banner}\nso I used the default.")), Step::End("end_turn")],
+        vec![said(&format!("The log said \"{banner}\".")), Step::End("end_turn")],
+        vec![thought("The executor"), said(banner), Step::End("end_turn")],
+        vec![Step::Update(read), done("c1", "a"), said(banner), Step::End("end_turn")],
+    ]);
+    let mut driven = Driven::new(&played);
+    for n in 0..4 {
+        let messages = driven.run("Look").await;
+        let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+        assert_eq!(last.stop_reason, nypi_ai::StopReason::Stop, "turn {n}");
+    }
+    assert_eq!(played.log.lock().unwrap().sessions, 1, "the session is kept");
+}
+
+/// An agent that advertises an empty model catalog is never prompted: the session is asked for
+/// again within the same tries, and the task fails as one whose session could not be opened.
+#[tokio::test]
+async fn an_empty_model_catalog_is_never_prompted() {
+    let played = Agent::new(vec![vec![said("Done: looked."), Step::End("end_turn")]]);
+    *played.session.lock().unwrap() =
+        Some(json!({ "models": { "currentModelId": "", "availableModels": [{ "modelId": " " }] } }));
+    let mut driven = Driven::new(&played);
+    let messages = driven.run("Look around").await;
+    let Some(Message::Assistant(last)) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(last.stop_reason, nypi_ai::StopReason::Error);
+    let error = last.error_message.clone().unwrap();
+    assert!(error.contains("could not open a session") && error.contains("model catalog"), "{error}");
+    let log = played.log.lock().unwrap();
+    assert_eq!((log.new_asked, log.prompts.len()), (3, 0));
+}

@@ -730,6 +730,10 @@ impl AcpSession {
                 let end = match crate::acp::TurnStop::read(&answer) {
                     _ if late.is_some() => scrubbed(late.unwrap_or_default()),
                     _ if let Some(why) = tr.refusal(&answer) => End::Unavailable(why),
+                    // A failure, not a reply: the runner lets the session go with it.
+                    crate::acp::TurnStop::EndTurn if let Some(banner) = tr.executor_failure() => {
+                        scrubbed(format!("{} {banner}", daemon.agent))
+                    }
                     crate::acp::TurnStop::EndTurn => End::Done,
                     _ => scrubbed(format!("{} ended its turn early ({})", daemon.agent, answer["stopReason"])),
                 };

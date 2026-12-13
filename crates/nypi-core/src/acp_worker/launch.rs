@@ -3,8 +3,10 @@
 //! agent whose user turned approvals off or allowed it by name, never to the Principal's
 //! (decisions D137, D159).
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use crate::acp::{AcpLaunch, CodexMode};
 use crate::config::AcpAgentSettings;
@@ -58,11 +60,12 @@ pub async fn launch(inputs: LaunchInputs<'_>) -> Result<AcpLaunch, String> {
     let settings = inputs.settings;
     let binary = resolve_binary(&settings.binary)
         .ok_or_else(|| format!("the {} agent's program ({:?}) was not found", inputs.agent, settings.binary))?;
-    let binary = if inputs.settings.protocol == crate::config::HarnessProtocol::Codex && settings.binary == "codex" {
-        preferred_codex(&inputs, binary).await?
-    } else {
-        binary
-    };
+    let binary =
+        if inputs.settings.protocol == crate::config::HarnessProtocol::Codex && settings.binary.trim() == "codex" {
+            preferred_codex(&inputs, binary).await?
+        } else {
+            binary
+        };
     let skips = inputs.skips_questions();
     let kept = |arg: &&String| skips || !never_flag(arg);
     let mut args: Vec<String> = settings.args.iter().filter(kept).cloned().collect();
@@ -151,7 +154,8 @@ fn never_flag(arg: &str) -> bool {
     NEVER_FLAGS.iter().any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
 }
 
-/// Probe only at launch. The board's readiness read never executes a configured program.
+/// Probe only at launch. The board's readiness read never executes a configured program. A
+/// version found once is not asked again while the file is the same (`CODEX_VERSIONS`).
 async fn preferred_codex(inputs: &LaunchInputs<'_>, found: PathBuf) -> Result<PathBuf, String> {
     let Some(bundled) = bundled_codex().filter(|path| path != &found) else { return Ok(found) };
     let version = |path: PathBuf| async move {
@@ -173,12 +177,64 @@ async fn preferred_codex(inputs: &LaunchInputs<'_>, found: PathBuf) -> Result<Pa
         }
         semver::Version::parse(line.strip_prefix("codex-cli ")?.trim()).ok()
     };
-    let probe = |path| tokio::time::timeout(std::time::Duration::from_secs(3), version(path));
+    let probe = |path: PathBuf| {
+        CODEX_VERSIONS.of(path, |path| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), version(path)).await.ok().flatten()
+        })
+    };
     let (a, b) = tokio::join!(probe(found.clone()), probe(bundled.clone()));
-    match (a.ok().flatten(), b.ok().flatten()) {
+    match (a, b) {
         (None, None) => Err("neither Codex installation answered --version".into()),
         (a, b) if b > a => Ok(bundled),
         _ => Ok(found),
+    }
+}
+
+/// The Codex versions found, so each launch does not start two programs that may take seconds to
+/// answer. An entry is what one file said, keyed by its path and its stamp, and never changes: a
+/// file upgraded in place, or a link pointed at another, has another stamp and is asked again.
+/// Only a version that was read is kept: a probe that failed or ran out of time is asked again.
+static CODEX_VERSIONS: LazyLock<Versions> = LazyLock::new(Versions::default);
+
+/// What a file is for a version read of it: when its contents last changed and their length, read
+/// through any link to the file it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Stamp { modified: meta.modified().ok()?, len: meta.len() })
+    }
+}
+
+/// The last version read of each program path, with the stamp it was read at: one entry a path.
+#[derive(Default)]
+struct Versions(Mutex<HashMap<PathBuf, (Stamp, semver::Version)>>);
+
+impl Versions {
+    /// `path`'s version: the one read before while its stamp is unchanged, else what `probe` reads.
+    async fn of<F, P>(&self, path: PathBuf, probe: P) -> Option<semver::Version>
+    where
+        P: FnOnce(PathBuf) -> F,
+        F: std::future::Future<Output = Option<semver::Version>>,
+    {
+        let stamp = Stamp::of(&path);
+        if let Some(stamp) = &stamp
+            && let Some((known, version)) = self.0.lock().unwrap().get(&path)
+            && known == stamp
+        {
+            return Some(version.clone());
+        }
+        let version = probe(path.clone()).await?;
+        // Kept only when the file is still the one probed: changed meanwhile, it is asked again.
+        if let Some(stamp) = stamp.filter(|stamp| Stamp::of(&path).as_ref() == Some(stamp)) {
+            self.0.lock().unwrap().insert(path, (stamp, version.clone()));
+        }
+        Some(version)
     }
 }
 
@@ -206,8 +262,11 @@ pub fn resolve_binary(binary: &str) -> Option<PathBuf> {
     resolve_in(binary, std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref())
 }
 
-/// An explicit path chooses that file alone. Bare names keep the login PATH's precedence.
-fn resolve_in(binary: &str, path: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> Option<PathBuf> {
+/// An explicit path chooses that file alone. Bare names keep the login PATH's precedence, among
+/// its absolute folders only: an empty entry (`PATH=":/usr/bin"`), `.`, or another relative one
+/// names the working folder, which a bare name must never run a program from.
+fn resolve_in(binary: &str, path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    let binary = binary.trim();
     if binary.is_empty() {
         return None;
     }
@@ -215,12 +274,19 @@ fn resolve_in(binary: &str, path: Option<&std::ffi::OsStr>, home: Option<&std::p
     if binary.contains(std::path::MAIN_SEPARATOR) {
         return executable(&given).then_some(given);
     }
-    path.into_iter()
-        .flat_map(std::env::split_paths)
-        .chain(nypi_vault::home::local_bin_dirs(home))
+    search_dirs(path, home)
         .map(|dir| dir.join(binary))
         .find(|candidate| executable(candidate))
         .or_else(|| (binary == "codex").then(bundled_codex).flatten())
+}
+
+/// The folders a bare name is looked for in, in order: `PATH`'s, then the user's own bin folders,
+/// each only when it is absolute.
+fn search_dirs(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(nypi_vault::home::local_bin_dirs(home))
+        .filter(|dir| dir.is_absolute())
 }
 
 #[cfg(test)]
@@ -242,6 +308,96 @@ mod tests {
             Some(dir.path().join("harness"))
         );
         assert_eq!(resolve_in("./absent/harness", None, Some(dir.path())), None);
+    }
+
+    /// Decision D164 keeps PATH's order; an empty or relative entry is the working folder, and a
+    /// bare name never runs from it. A name is read without the space around it.
+    #[test]
+    fn a_bare_name_is_never_found_in_the_working_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.path().join("codex")).unwrap();
+        // The folder as the process's working folder reaches it, by a relative path.
+        let here = std::env::current_dir().unwrap();
+        let up = std::path::PathBuf::from_iter(here.components().skip(1).map(|_| ".."));
+        let relative = up.join(dir.path().strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && executable(&relative.join("codex")));
+        for entries in [
+            format!(":{}:/nonexistent", relative.display()),
+            format!("{}:", relative.display()),
+            ".:bin::/nonexistent".to_string(),
+        ] {
+            let path = std::ffi::OsString::from(&entries);
+            let found = resolve_in("harness-absent", Some(&path), Some(home.path()));
+            assert_eq!(found, None, "{entries}");
+            let found = resolve_in("codex", Some(&path), Some(home.path()));
+            assert!(found.as_deref().is_none_or(Path::is_absolute), "{entries}: {found:?}");
+            assert_ne!(found.as_deref(), Some(relative.join("codex").as_path()), "{entries}");
+            assert!(search_dirs(Some(&path), Some(home.path())).all(|dir| dir.is_absolute()), "{entries}");
+        }
+        let dirs: Vec<PathBuf> = search_dirs(Some(":/nonexistent:.:bin".as_ref()), None).collect();
+        let local: Vec<PathBuf> = nypi_vault::home::local_bin_dirs(None).collect();
+        assert_eq!(dirs, [vec![PathBuf::from("/nonexistent")], local].concat());
+
+        let absolute = std::ffi::OsString::from(format!(":{}", dir.path().display()));
+        let codex = Some(dir.path().join("codex"));
+        assert_eq!(resolve_in("  codex \n", Some(&absolute), Some(home.path())), codex);
+        assert_eq!(resolve_in("codex", Some(&absolute), Some(home.path())), codex);
+        assert_eq!(resolve_in("   ", Some(&absolute), Some(home.path())), None);
+    }
+
+    /// A version read once is not asked again while the file is unchanged; a changed length, a
+    /// changed time, or a link pointed elsewhere asks again; a failed probe is never kept.
+    #[tokio::test]
+    async fn a_codex_version_is_probed_once_per_file_as_it_is() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("codex");
+        std::fs::write(&file, "v1").unwrap();
+        let versions = Versions::default();
+        let probes = AtomicUsize::new(0);
+        let read = |answer: Option<&'static str>| {
+            let probes = &probes;
+            move |_: PathBuf| async move {
+                probes.fetch_add(1, Ordering::SeqCst);
+                answer.map(|version| semver::Version::parse(version).unwrap())
+            }
+        };
+        let v1 = semver::Version::parse("1.0.0").unwrap();
+        assert_eq!(versions.of(file.clone(), read(Some("1.0.0"))).await, Some(v1.clone()));
+        assert_eq!(versions.of(file.clone(), read(Some("9.9.9"))).await, Some(v1.clone()), "kept");
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "no second program started");
+
+        // Upgraded in place: another length.
+        std::fs::write(&file, "v2-longer").unwrap();
+        assert_eq!(versions.of(file.clone(), read(Some("2.0.0"))).await.unwrap().major, 2);
+        // The same length, another time.
+        std::fs::write(&file, "v3-longer").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        assert_eq!(versions.of(file.clone(), read(Some("3.0.0"))).await.unwrap().major, 3);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // A failure is not kept and does not take the place of what was read.
+        let other = dir.path().join("other");
+        std::fs::write(&other, "x").unwrap();
+        assert_eq!(versions.of(other.clone(), read(None)).await, None);
+        assert_eq!(versions.of(other.clone(), read(Some("4.0.0"))).await.unwrap().major, 4);
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
+        assert_eq!(versions.of(file.clone(), read(None)).await.unwrap().major, 3, "still the file's");
+
+        // Through a link: the file it names is what is stamped.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(versions.of(link.clone(), read(Some("4.0.0"))).await.unwrap().major, 4);
+        std::fs::write(&other, "upgraded").unwrap();
+        assert_eq!(versions.of(link.clone(), read(Some("5.0.0"))).await.unwrap().major, 5);
+        assert_eq!(probes.load(Ordering::SeqCst), 7);
+        // A file that cannot be stamped is probed each time.
+        let gone = dir.path().join("gone");
+        assert!(versions.of(gone.clone(), read(Some("1.0.0"))).await.is_some());
+        assert!(versions.of(gone, read(Some("1.0.0"))).await.is_some());
+        assert_eq!(probes.load(Ordering::SeqCst), 9);
     }
 
     #[test]

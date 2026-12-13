@@ -84,9 +84,17 @@ pub(crate) struct NewSession {
     pub(crate) passed: Vec<String>,
 }
 
+/// What is said of a session whose agent advertised a model catalog with no model in it.
+const EMPTY_CATALOG: &str = "the agent advertised a model catalog with no models in it";
+
 /// Send `session/new`; again, after a pause, when the agent failed it for a moment and is still
 /// running (agy fails one now and then while another program holds its new database). A refusal,
 /// or an agent that has ended, is not asked again: the error is how it ended.
+///
+/// A session whose agent advertises a model catalog that holds no model (a harness whose own
+/// model list failed to load as it started) is not a session to prompt: it is closed and asked
+/// for again within the same tries, and fails as a session that could not be opened, so every
+/// caller (a task, the Principal, discovery, `nypi acp check`) moves on before any prompt.
 pub(crate) async fn new_session(client: &AcpClient, params: Value) -> Result<NewSession, RequestError> {
     new_session_paced(client, params, NEW_SESSION_PAUSE).await
 }
@@ -95,11 +103,22 @@ async fn new_session_paced(client: &AcpClient, params: Value, pause: Duration) -
     let mut passed = Vec::new();
     let mut tries = 1;
     loop {
-        let error = match client.request_with_code("session/new", params.clone()).await {
-            Ok(answer) => return Ok(NewSession { answer, passed }),
-            Err(error) => error,
+        let (error, may_pass) = match client.request_with_code("session/new", params.clone()).await {
+            Ok(answer) if !catalog_is_empty(&answer) => return Ok(NewSession { answer, passed }),
+            Ok(answer) => {
+                // A multi-session program (the Principal's warm agent) keeps what is not closed.
+                if let Some(id) = answer["sessionId"].as_str().filter(|id| !id.is_empty()) {
+                    client.request_unheard("session/close", json!({ "sessionId": id }));
+                }
+                let dispatch = crate::acp::Dispatch::Answered;
+                (RequestError { dispatch, code: None, message: EMPTY_CATALOG.into() }, true)
+            }
+            Err(error) => {
+                let may_pass = passing(&error);
+                (error, may_pass)
+            }
         };
-        if tries >= NEW_SESSION_TRIES || !passing(&error) || !client.is_alive() {
+        if tries >= NEW_SESSION_TRIES || !may_pass || !client.is_alive() {
             return Err(error);
         }
         tokio::time::sleep(pause * tries).await;
@@ -110,6 +129,20 @@ async fn new_session_paced(client: &AcpClient, params: Value, pause: Duration) -
         passed.push(error.message);
         tries += 1;
     }
+}
+
+/// Whether `answer` (to `session/new`) advertises a model catalog, as a `models` object or a
+/// `configOptions` entry of category `model`, and names no model anywhere in it: no listed id,
+/// no option value, and no current one. An agent that advertises no catalog chooses its model
+/// itself, and is not this.
+fn catalog_is_empty(answer: &Value) -> bool {
+    let offer = Offer::of(answer);
+    let model = offer.option("model");
+    let advertised = answer["models"].is_object() || model.is_some();
+    advertised
+        && offer.available.is_empty()
+        && offer.current.is_none()
+        && model.is_none_or(|option| offered(option).is_empty() && offer.value("model").is_none())
 }
 
 /// Whether an error may pass: the agent answered it (a connection that ended has no code), and it
@@ -352,8 +385,8 @@ impl Offer {
         let available = models["availableModels"].as_array().into_iter().flatten();
         Offer {
             options: answer["configOptions"].as_array().cloned().unwrap_or_default(),
-            current: models["currentModelId"].as_str().map(str::to_string),
-            available: available.filter_map(|model| model["modelId"].as_str().map(str::to_string)).collect(),
+            current: id_of(&models["currentModelId"]),
+            available: available.filter_map(|model| id_of(&model["modelId"])).collect(),
             by_options: false,
         }
     }
@@ -363,7 +396,7 @@ impl Offer {
     }
 
     fn value(&self, category: &str) -> Option<String> {
-        self.option(category)?["currentValue"].as_str().map(str::to_string)
+        id_of(&self.option(category)?["currentValue"])
     }
 
     fn levels(&self) -> Vec<String> {
@@ -392,7 +425,8 @@ impl Offer {
     /// The session runs on `model` now. What the model option said before is not known any more,
     /// unless the agent sent its options again or `model` is one of its values.
     fn model_set(&mut self, model: &str, said: &Value) {
-        self.current = Some(said["models"]["currentModelId"].as_str().unwrap_or(model).to_string());
+        // A blank id in the reply says nothing: the model asked for stands.
+        self.current = Some(id_of(&said["models"]["currentModelId"]).unwrap_or_else(|| model.to_string()));
         self.by_options = false;
         if let Some(options) = said["configOptions"].as_array() {
             self.options = options.clone();
@@ -430,12 +464,19 @@ impl Offer {
     }
 }
 
-/// The values a session's option offers, whether the agent lists them flat or in groups.
+/// An id or value as the agent wrote it, unless it is blank: a blank one names nothing that can
+/// be set, so it is read as not given.
+fn id_of(value: &Value) -> Option<String> {
+    value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_string)
+}
+
+/// The values a session's option offers, whether the agent lists them flat or in groups. A blank
+/// value is left out.
 pub(crate) fn offered(option: &Value) -> Vec<String> {
     let mut values = Vec::new();
     for choice in option["options"].as_array().into_iter().flatten() {
         match choice["value"].as_str() {
-            Some(value) => values.push(value.to_string()),
+            Some(_) => values.extend(id_of(&choice["value"])),
             None => values.extend(offered(choice)),
         }
     }
@@ -468,6 +509,8 @@ mod tests {
         Error(i64, &'static str),
         /// It answers with this error and then ends.
         ErrorAndEnd(i64, &'static str),
+        /// It answers with this result and then ends.
+        ResultAndEnd(Value),
     }
 
     type Heard = Arc<Mutex<Vec<(String, Value)>>>;
@@ -488,6 +531,7 @@ mod tests {
                     Reply::Result(result) => (json!({ "jsonrpc": "2.0", "id": id, "result": result }), false),
                     Reply::Error(code, message) => (error(&id, code, message), false),
                     Reply::ErrorAndEnd(code, message) => (error(&id, code, message), true),
+                    Reply::ResultAndEnd(result) => (json!({ "jsonrpc": "2.0", "id": id, "result": result }), true),
                 };
                 let _ = say.send(AcpIncoming::Line(line.to_string()));
                 if ends {
@@ -603,6 +647,102 @@ mod tests {
         assert_eq!(error.message, "Failed to start Antigravity conversation", "what it said, not that it ended");
         assert_eq!(asked(&heard, "session/new").len(), 1);
         assert!(!client.is_alive());
+    }
+
+    /// A minimal agent advertises no catalog and chooses its model itself; one current id is a
+    /// catalog with a model in it. Neither is asked for again.
+    #[tokio::test]
+    async fn a_session_without_a_catalog_or_with_one_model_opens_at_once() {
+        for answer in [
+            json!({ "sessionId": "s1" }),
+            json!({ "sessionId": "s1", "models": null }),
+            json!({ "sessionId": "s1", "models": { "currentModelId": "m1" } }),
+            json!({ "sessionId": "s1", "configOptions": [{ "id": "model", "category": "model", "currentValue": "m1" }] }),
+            json!({ "sessionId": "s1", "configOptions": [{ "id": "effort", "category": "thought_level", "options": [] }] }),
+        ] {
+            let (client, heard) = played(move |_, _| Reply::Result(answer.clone()));
+            let opened = new_session_paced(&client, json!({}), PAUSE).await.unwrap();
+            assert_eq!((opened.answer["sessionId"].as_str(), opened.passed.len()), (Some("s1"), 0));
+            assert_eq!((asked(&heard, "session/new").len(), asked(&heard, "session/close").len()), (1, 0));
+        }
+    }
+
+    /// A catalog advertised with nothing in it (blank ids are nothing) is a session that cannot be
+    /// prompted: it is closed, asked for again within the same tries, and then fails, so no caller
+    /// ever sends it a prompt.
+    #[tokio::test]
+    async fn an_empty_model_catalog_is_closed_asked_for_again_and_then_fails() {
+        let empties = [
+            json!({ "models": { "currentModelId": "", "availableModels": [] } }),
+            json!({ "models": { "currentModelId": "  ", "availableModels": [{ "modelId": " " }] } }),
+            json!({ "models": {} }),
+            json!({ "configOptions": [{ "id": "model", "category": "model", "currentValue": " ",
+                "options": [{ "value": "" }, { "group": "g", "options": [{ "value": "\t" }] }] }] }),
+        ];
+        for empty in empties {
+            let sessions = Arc::new(Mutex::new(0));
+            let (client, heard) = played(move |method, _| {
+                if method != "session/new" {
+                    return Reply::Result(json!({}));
+                }
+                let mut answer = empty.clone();
+                let mut n = sessions.lock().unwrap();
+                *n += 1;
+                answer["sessionId"] = json!(format!("s{n}"));
+                Reply::Result(answer)
+            });
+            let error = new_session_paced(&client, json!({}), PAUSE).await.err().unwrap();
+            assert_eq!((error.code, error.message.as_str()), (None, EMPTY_CATALOG));
+            assert_eq!(error.dispatch, crate::acp::Dispatch::Answered);
+            assert_eq!(asked(&heard, "session/new").len(), NEW_SESSION_TRIES as usize);
+            // Every session it opened is closed; the requests are sent before the call returns.
+            tokio::task::yield_now().await;
+            let closed: Vec<Value> = asked(&heard, "session/close");
+            assert_eq!(
+                closed,
+                [json!({ "sessionId": "s1" }), json!({ "sessionId": "s2" }), json!({ "sessionId": "s3" })]
+            );
+            assert!(asked(&heard, "session/prompt").is_empty());
+        }
+
+        // Recovered on the next try: the failed one is said, and closed.
+        let tries = Arc::new(Mutex::new(0));
+        let (client, heard) = played(move |method, _| {
+            if method != "session/new" {
+                return Reply::Result(json!({}));
+            }
+            let mut tries = tries.lock().unwrap();
+            *tries += 1;
+            match *tries {
+                1 => Reply::Result(json!({ "sessionId": "cold", "models": { "availableModels": [] } })),
+                _ => Reply::Result(json!({ "sessionId": "warm", "models": { "currentModelId": "m1" } })),
+            }
+        });
+        let opened = new_session_paced(&client, json!({}), PAUSE).await.unwrap();
+        assert_eq!(
+            (opened.answer["sessionId"].as_str(), opened.passed.as_slice()),
+            (Some("warm"), &[EMPTY_CATALOG.to_string()][..])
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(asked(&heard, "session/close"), [json!({ "sessionId": "cold" })]);
+
+        // Without an id there is nothing to close; an agent that ended is not asked again.
+        let (client, heard) =
+            played(|_, _| Reply::ResultAndEnd(json!({ "models": { "currentModelId": "", "availableModels": [] } })));
+        let error = new_session_paced(&client, json!({}), PAUSE).await.err().unwrap();
+        assert_eq!(error.message, EMPTY_CATALOG);
+        assert_eq!((asked(&heard, "session/new").len(), asked(&heard, "session/close").len()), (1, 0));
+    }
+
+    /// Discovery fails on an empty catalog rather than reporting nothing to choose.
+    #[tokio::test]
+    async fn discovery_of_an_empty_catalog_fails() {
+        let (client, _) = played(|method, _| match method {
+            "initialize" => Reply::Result(json!({ "protocolVersion": 1 })),
+            _ => Reply::Result(json!({ "sessionId": "s1", "models": { "availableModels": [{ "modelId": "" }] } })),
+        });
+        let error = discover_models(&client, "test", std::path::Path::new("/")).await.err().unwrap();
+        assert_eq!(error.message, EMPTY_CATALOG);
     }
 
     /// agy 1.5.26's answer to `session/new`, which `wants` nothing of yet.
@@ -880,6 +1020,42 @@ mod tests {
         assert_eq!(nearest(ThinkingLevel::Xhigh), "xhigh");
         assert_eq!(nearest_level(ThinkingLevel::Max, &offered).unwrap(), "xhigh");
         assert_eq!(nearest_level(ThinkingLevel::High, &["fast".into()]), None, "none it knows");
+    }
+
+    /// Blank ids and values name nothing that can be set: left out of what is offered and found,
+    /// and a blank current id is no current id (D219's levels and pins are read as before).
+    #[test]
+    fn blank_model_ids_and_values_are_left_out() {
+        let mut answer = agy_session();
+        answer["models"]["currentModelId"] = json!(" ");
+        answer["models"]["availableModels"].as_array_mut().unwrap().push(json!({ "modelId": "" }));
+        answer["configOptions"][0]["options"].as_array_mut().unwrap().push(json!({ "value": "  " }));
+        answer["configOptions"][1]["options"].as_array_mut().unwrap().push(json!({ "value": "" }));
+        let found = Discovered::of(&answer);
+        assert_eq!(
+            found.models,
+            [
+                "gemini-4-neon",
+                "gemini-3.8-flash",
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+                "gemini-4-neon-low",
+                "gemini-3.8-flash-medium"
+            ]
+        );
+        assert_eq!(found.levels, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(found.pinned.get("gemini-4-neon-xhigh").map(String::as_str), Some("xhigh"));
+        let offer = Offer::of(&answer);
+        assert_eq!(offer.current, None);
+        assert_eq!(offer.name("agy"), "gemini-4-neon");
+        let blank = json!({ "configOptions": [{ "id": "model", "category": "model", "currentValue": "" }] });
+        assert_eq!(Offer::of(&blank).value("model"), None);
+        // A `session/set_model` reply with a blank current id leaves the model asked for.
+        let mut offer = Offer::of(&agy_session());
+        offer.model_set("gemini-3.8-flash", &json!({ "models": { "currentModelId": "  " } }));
+        assert_eq!(offer.current.as_deref(), Some("gemini-3.8-flash"));
+        offer.model_set("gemini-4-neon", &json!({ "models": { "currentModelId": "gemini-4-neon-low" } }));
+        assert_eq!(offer.current.as_deref(), Some("gemini-4-neon-low"));
     }
 
     #[test]

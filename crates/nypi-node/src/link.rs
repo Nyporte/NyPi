@@ -75,24 +75,23 @@ where
     // Numbered and made current under one lock: two links starting at once can never leave the
     // older one current with the newer number, which would send everything into the old link
     // and let its end take the newer one away.
-    let generation = {
+    let (generation, owed) = {
         let mut current = node.current.lock().unwrap();
         let generation = node.links.fetch_add(1, Ordering::SeqCst) + 1;
-        // Publish and replay under the same lock used to number outgoing frames. A new
-        // response cannot overtake one that completed while the link was down.
-        for (_, event) in node.replay.lock().unwrap().frames.values() {
-            let _ = events.send(event.clone());
-        }
+        // Taken and published under the same lock used to number outgoing frames: a frame said
+        // from here on goes out live, after these, and none is in both. A new response cannot
+        // overtake one that completed while the link was down.
+        let mut owed = node.replay.lock().unwrap().owed();
         // Reconcile idle sessions too: a hub that cancelled while offline answers with close.
         if generation > 1 {
             for (id, session) in node.acp_sessions.lock().unwrap().iter() {
                 if let crate::ActiveAcp::Running { mcp_server, .. } = session {
-                    let _ = events.send(FromNode::AcpOpened { id: id.clone(), mcp_server: mcp_server.clone() });
+                    owed.push(FromNode::AcpOpened { id: id.clone(), mcp_server: mcp_server.clone() });
                 }
             }
         }
         *current = Some(events.clone());
-        generation
+        (generation, owed)
     };
     // Publish the link before taking the journal snapshot. A call finishing during reconnect
     // is then in the snapshot or can send its result through this link; a duplicate has the same id.
@@ -100,9 +99,12 @@ where
     // One writer, so two calls' messages never interleave within a line.
     let writer_stop = stopped.clone();
     let writing = tokio::spawn(async move {
-        // Journal results are already durable and can be streamed directly before the live queue.
+        // What is owed (durable results, then unacknowledged ACP frames and idle sessions) is
+        // written straight to the link before the live queue: never through that queue, whose
+        // bounds are for what is said while the link is up, so however much was owed the link
+        // never stops itself on taking it up.
         let _stop = writer_stop.drop_guard();
-        for frame in std::iter::once(hello).chain(journal) {
+        for frame in std::iter::once(hello).chain(journal).chain(owed) {
             if let Some(line) = crate::frame::line(frame)
                 && write.write_all(&line).await.is_err()
             {
@@ -317,31 +319,96 @@ fn tell(node: &Node, event: FromNode) {
     }
 }
 
-/// Frames owed by this node across all sessions. Both bounds include disconnected sessions.
+/// Frames owed by this node across all sessions, until the hub acknowledges each. Both bounds
+/// include disconnected sessions, and count each frame as the line a link carries (its JSON
+/// escaping included), so what is owed is never more than a link is built to take up.
+///
+/// One session may use all of it while it is alone. When a frame does not fit, the session that
+/// holds the most of what is full gives way: when that is the session saying the frame, the frame
+/// is refused (and that session closed); otherwise that session is let go with all it held, and
+/// the frame is tried again. A session holding no more than another's is never let go for it, so
+/// a noisy session cannot close a quiet one.
 #[derive(Default)]
 pub(crate) struct Replay {
     sequence: u64,
     bytes: usize,
     frames: std::collections::BTreeMap<u64, (usize, FromNode)>,
+    /// What each session holds of `frames`: how many, and their bytes.
+    held: std::collections::HashMap<String, Held>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+    frames: usize,
+    bytes: usize,
+}
+
+/// What became of a frame given to `Replay::push`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Pushed {
+    /// The frame, numbered and kept; None when it was refused.
+    frame: Option<FromNode>,
+    /// The sessions let go to make room for it: each is to be closed.
+    evicted: Vec<String>,
 }
 
 impl Replay {
     const ENTRIES: usize = 1024;
-    const BYTES: usize = 16 << 20;
+    /// One frame of the longest harness line, every byte of it escaped, fits when nothing else is
+    /// owed (`harness::HARNESS_LINE`).
+    const BYTES: usize = MAX_LINE;
 
-    fn push(&mut self, id: &str, line: String) -> Option<FromNode> {
-        let size = line.capacity().checked_add(id.len())?;
-        if self.frames.len() >= Self::ENTRIES || size > Self::BYTES - self.bytes {
-            return None;
+    /// Keep `line` of session `id` until it is acknowledged, making room as the type says.
+    fn push(&mut self, id: &str, line: String) -> Pushed {
+        let refused = Pushed { frame: None, evicted: Vec::new() };
+        let Some(sequence) = self.sequence.checked_add(1) else { return refused };
+        let Some(size) = wire_size(id, &line, sequence).filter(|size| *size <= MAX_LINE) else {
+            return refused;
+        };
+        let Some(evicted) = self.room_for(id, size) else { return refused };
+        for session in &evicted {
+            self.forget(session);
         }
-        self.sequence = self.sequence.checked_add(1)?;
-        let frame = FromNode::AcpDelivery { id: id.into(), line, sequence: self.sequence };
-        if !crate::frame::fits(&frame) {
-            return None;
-        }
+        self.sequence = sequence;
+        let frame = FromNode::AcpDelivery { id: id.into(), line, sequence };
         self.bytes += size;
-        self.frames.insert(self.sequence, (size, frame.clone()));
-        Some(frame)
+        let held = self.held.entry(id.to_string()).or_default();
+        held.frames += 1;
+        held.bytes += size;
+        self.frames.insert(sequence, (size, frame.clone()));
+        Pushed { frame: Some(frame), evicted }
+    }
+
+    /// The sessions to let go so that one more frame of `size` bytes of session `id` fits, or None
+    /// when it cannot fit: worked out whole before anything is let go, so a refusal costs nobody.
+    /// Only a session holding more than `id` will once this frame is kept goes, heaviest first in
+    /// what is full; a session alone over a cap is refused outright.
+    fn room_for(&self, id: &str, size: usize) -> Option<Vec<String>> {
+        let own = self.held.get(id).copied().unwrap_or_default();
+        let after = Held { frames: own.frames + 1, bytes: own.bytes + size };
+        if after.frames > Self::ENTRIES || after.bytes > Self::BYTES {
+            return None;
+        }
+        let mut siblings: Vec<(&str, Held)> =
+            self.held.iter().filter(|(session, _)| session.as_str() != id).map(|(s, h)| (s.as_str(), *h)).collect();
+        let (mut frames, mut bytes) = (self.frames.len(), self.bytes);
+        let mut evicted = Vec::new();
+        loop {
+            let entries_full = frames + 1 > Self::ENTRIES;
+            let bytes_full = bytes + size > Self::BYTES;
+            if !entries_full && !bytes_full {
+                return Some(evicted);
+            }
+            let weight = |held: &Held| if entries_full { held.frames } else { held.bytes };
+            let (at, _) = siblings.iter().enumerate().max_by_key(|(_, (session, held))| (weight(held), *session))?;
+            let (session, held) = siblings.swap_remove(at);
+            if weight(&held) <= weight(&after) {
+                return None;
+            }
+            frames -= held.frames;
+            bytes -= held.bytes;
+            evicted.push(session.to_string());
+        }
     }
 
     fn ack(&mut self, id: &str, sequence: u64) {
@@ -349,10 +416,20 @@ impl Replay {
             && let Some((size, _)) = self.frames.remove(&sequence)
         {
             self.bytes -= size;
+            if let Some(held) = self.held.get_mut(id) {
+                held.frames -= 1;
+                held.bytes -= size;
+                if held.frames == 0 {
+                    self.held.remove(id);
+                }
+            }
         }
     }
 
     fn forget(&mut self, id: &str) {
+        if self.held.remove(id).is_none() {
+            return;
+        }
         self.frames.retain(|_, (size, frame)| {
             if frame.acp_id() == Some(id) {
                 self.bytes -= *size;
@@ -363,21 +440,67 @@ impl Replay {
         });
     }
 
+    /// Every frame owed, in the order it was said.
+    fn owed(&self) -> Vec<FromNode> {
+        self.frames.values().map(|(_, frame)| frame.clone()).collect()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
+        self.held.clear();
         self.bytes = 0;
     }
 }
 
+/// The length of the line a link carries for this frame, its newline included, counted without
+/// writing it: the frame's JSON without the line, then the line's own JSON in its place.
+fn wire_size(id: &str, line: &str, sequence: u64) -> Option<usize> {
+    let empty = FromNode::AcpDelivery { id: id.into(), line: String::new(), sequence };
+    // The empty line is `""` in the frame: two bytes the line's own JSON stands in for.
+    Some(json_len(&empty)? - 2 + json_len(line)? + 1)
+}
+
+/// The length of `value` as JSON, counted without writing it anywhere.
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> Option<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).ok()?;
+    Some(count.0)
+}
+
+/// Why a session's harness was closed when the node could keep no more of what it owed.
+const REPLAY_FULL: &str = "ACP replay capacity exceeded";
+
 /// Harness notifications and answers are ordered together so reconnect preserves the transcript.
+/// False when the line could not be kept: its session is the one to close. A session let go to
+/// make room is closed here, and said to be.
 fn say_line(node: &Node, id: &str, serial: u64, line: String) -> bool {
     let link = node.current.lock().unwrap();
-    let sessions = node.acp_sessions.lock().unwrap();
+    let mut sessions = node.acp_sessions.lock().unwrap();
     // A queued stdout line from a cancelled or replaced harness cannot refill its cleared outbox.
     if sessions.get(id).is_none_or(|session| session.serial() != serial || session.stop().is_cancelled()) {
         return true;
     }
-    let Some(frame) = node.replay.lock().unwrap().push(id, line) else { return false };
+    let Pushed { frame, evicted } = node.replay.lock().unwrap().push(id, line);
+    for evicted in evicted {
+        // Taken off the list first: its own task, seeing it stopped, then says nothing more.
+        if let Some(session) = sessions.remove(&evicted) {
+            session.stop().cancel();
+        }
+        if let Some(link) = link.as_ref() {
+            let _ = link.send(FromNode::AcpClosed { id: evicted, reason: Some(REPLAY_FULL.into()), stderr_tail: None });
+        }
+    }
+    let Some(frame) = frame else { return false };
     if let Some(link) = link.as_ref() {
         let _ = link.send(frame);
     }
@@ -468,7 +591,7 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool
                     } else if !say_line(&node, &id, serial, line) {
                         if forget_acp(&node, &id, serial) {
                             node.replay.lock().unwrap().forget(&id);
-                            tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some("ACP replay capacity exceeded".into()), stderr_tail: None });
+                            tell(&node, FromNode::AcpClosed { id: id.clone(), reason: Some(REPLAY_FULL.into()), stderr_tail: None });
                         }
                         break;
                     }
@@ -853,23 +976,141 @@ mod tests {
         assert!(node.acp_sessions.lock().unwrap().is_empty());
     }
 
-    /// Acks release exactly one entry for the right session. Neither cap evicts another session.
+    /// The line a link carries for `frame`, as long as it is.
+    fn on_the_wire(frame: &FromNode) -> usize {
+        serde_json::to_vec(frame).unwrap().len() + 1
+    }
+
+    /// What is owed is counted as the lines a link carries, escaping included; acks release
+    /// exactly one entry of the right session, and every count goes back to nothing.
     #[test]
-    fn unacknowledged_acp_output_is_bounded_in_bytes_and_count() {
+    fn owed_output_is_counted_as_it_is_sent_and_released_exactly() {
+        let mut replay = Replay::default();
+        let escaped = "\u{1}".repeat(1000);
+        let Pushed { frame: Some(frame), evicted } = replay.push("s", escaped.clone()) else { panic!("kept") };
+        assert!(evicted.is_empty());
+        assert_eq!(replay.bytes, on_the_wire(&frame));
+        assert!(replay.bytes > 6 * escaped.len(), "six bytes a character as JSON: {}", replay.bytes);
+        let plain = replay.push("t", "ok".into()).frame.unwrap();
+        assert_eq!(replay.bytes, on_the_wire(&frame) + on_the_wire(&plain));
+        assert_eq!(replay.held["t"], Held { frames: 1, bytes: on_the_wire(&plain) });
+        replay.ack("t", 1);
+        assert_eq!(replay.frames.len(), 2, "an ack names its own session's frame");
+        replay.ack("s", 1);
+        replay.ack("s", 1);
+        assert_eq!((replay.bytes, replay.held.len()), (on_the_wire(&plain), 1));
+        replay.forget("t");
+        assert_eq!((replay.bytes, replay.frames.len(), replay.held.len()), (0, 0, 0));
+        // Longer than any link carries: never kept, nobody let go.
+        assert_eq!(replay.push("s", "\u{1}".repeat(MAX_LINE / 5)), Pushed { frame: None, evicted: vec![] });
+        assert_eq!(replay.bytes, 0);
+    }
+
+    /// A session alone may fill the store; then it is refused, never another. A quieter session
+    /// that needs room lets go of the one holding the most, and only of it.
+    #[test]
+    fn a_noisy_session_never_closes_a_quiet_one() {
         let mut replay = Replay::default();
         for _ in 0..Replay::ENTRIES {
-            assert!(replay.push("s", String::new()).is_some());
+            assert!(replay.push("noisy", String::new()).frame.is_some());
         }
-        assert!(replay.push("other", "one more".into()).is_none());
-        replay.ack("other", 1);
-        assert_eq!(replay.frames.len(), Replay::ENTRIES);
-        replay.ack("s", 1);
-        assert!(replay.push("other", "ok".into()).is_some());
-        replay.forget("s");
-        assert_eq!(replay.frames.len(), 1);
-        assert!(replay.push("s", "x".repeat(Replay::BYTES)).is_none());
-        replay.forget("other");
-        assert_eq!(replay.bytes, 0);
+        assert_eq!(replay.push("noisy", String::new()), Pushed { frame: None, evicted: vec![] }, "it gives way");
+        let Pushed { frame, evicted } = replay.push("quiet", "hello".into());
+        assert!(frame.is_some());
+        assert_eq!(evicted, ["noisy"]);
+        assert_eq!((replay.frames.len(), replay.held.len()), (1, 1));
+
+        // By bytes too, among several: the heaviest goes, the lighter stay.
+        let mut replay = Replay::default();
+        let big = "x".repeat(MAX_LINE / 4);
+        assert!(replay.push("quiet", "q".into()).frame.is_some());
+        assert!(replay.push("loud", big.clone()).frame.is_some());
+        assert!(replay.push("louder", big.clone()).frame.is_some());
+        assert!(replay.push("louder", big.clone()).frame.is_some());
+        let louder = replay.held["louder"];
+        let Pushed { frame, evicted } = replay.push("loud", big.clone());
+        assert_eq!((frame.is_some(), evicted.as_slice()), (true, &["louder".to_string()][..]));
+        assert_eq!(replay.held.get("louder"), None);
+        assert!(replay.held.contains_key("quiet"), "the quiet session keeps what it is owed");
+        assert!(replay.bytes <= Replay::BYTES && louder.bytes > replay.held["quiet"].bytes);
+        // The heaviest saying one more is refused; it lets nobody go.
+        assert!(replay.push("loud", big.clone()).frame.is_some());
+        assert_eq!(replay.push("loud", big.clone()), Pushed { frame: None, evicted: vec![] });
+        assert!(replay.held.contains_key("quiet"));
+        let total: usize = replay.held.values().map(|held| held.bytes).sum();
+        assert_eq!(total, replay.bytes);
+    }
+
+    /// Fairness is judged by what the saying session will hold once its frame is kept: a session
+    /// holding nothing that says one frame the size of the store does not close a quiet one.
+    #[test]
+    fn a_burst_from_an_empty_session_never_closes_a_quiet_one() {
+        let mut replay = Replay::default();
+        assert!(replay.push("quiet", "q".repeat(100)).frame.is_some());
+        let whole = "x".repeat(MAX_LINE - wire_size("burst", "", 2).unwrap());
+        assert_eq!(wire_size("burst", &whole, 2), Some(MAX_LINE));
+        assert_eq!(replay.push("burst", whole.clone()), Pushed { frame: None, evicted: vec![] });
+        assert_eq!(replay.held.keys().collect::<Vec<_>>(), ["quiet"]);
+        // Once the quiet session's frame is acknowledged, the store is the burst's to fill.
+        replay.ack("quiet", 1);
+        assert!(replay.push("burst", whole).frame.is_some());
+        assert_eq!(replay.bytes, MAX_LINE);
+    }
+
+    /// A refused frame lets nobody go: neither when it cannot fit even alone, nor when letting go
+    /// of every session heavier than its sayer would still leave too little room.
+    #[test]
+    fn a_frame_that_cannot_fit_closes_nobody() {
+        let mib = |n: usize| "x".repeat(n << 20);
+        let mut replay = Replay::default();
+        assert!(replay.push("quiet", mib(11)).frame.is_some());
+        assert!(replay.push("noisy", mib(10)).frame.is_some());
+        assert_eq!(replay.push("noisy", mib(25)), Pushed { frame: None, evicted: vec![] });
+        assert_eq!((replay.held.len(), replay.frames.len()), (2, 2));
+
+        // Both caps full: `many` holds more entries than `noisy` will and may go, but that leaves
+        // too few bytes, and every session holding bytes is lighter than `noisy` will be. The
+        // frame is refused and `many` is kept.
+        let mut replay = Replay::default();
+        for (session, size) in [("noisy", 15), ("a", 9), ("b", 7)] {
+            assert!(replay.push(session, mib(size)).frame.is_some(), "{session}");
+        }
+        while replay.frames.len() < Replay::ENTRIES {
+            assert!(replay.push("many", String::new()).frame.is_some());
+        }
+        let before = (replay.bytes, replay.frames.len(), replay.held.clone());
+        assert_eq!(replay.push("noisy", mib(4)), Pushed { frame: None, evicted: vec![] });
+        assert_eq!((replay.bytes, replay.frames.len(), replay.held.clone()), before);
+        // A frame that fits once `many` is gone lets go of `many` alone.
+        let Pushed { frame, evicted } = replay.push("noisy", "x".repeat(1 << 19));
+        assert_eq!((frame.is_some(), evicted.as_slice()), (true, &["many".to_string()][..]));
+        assert_eq!(replay.held.len(), 3);
+    }
+
+    /// The node closes the session let go to make room, and only it: the quiet one goes on.
+    #[test]
+    fn the_session_let_go_for_room_is_stopped_and_the_quiet_one_kept() {
+        let node = Node::this_computer();
+        let (noisy, quiet) = (tokio_util::sync::CancellationToken::new(), tokio_util::sync::CancellationToken::new());
+        {
+            let mut sessions = node.acp_sessions.lock().unwrap();
+            sessions.insert("noisy".into(), crate::ActiveAcp::Opening { serial: 1, stop: noisy.clone() });
+            sessions.insert("quiet".into(), crate::ActiveAcp::Opening { serial: 2, stop: quiet.clone() });
+        }
+        assert!(say_line(&node, "quiet", 2, "first".into()));
+        let mut said = 0;
+        while say_line(&node, "noisy", 1, "x".repeat(64 << 10)) {
+            said += 1;
+            assert!(said <= Replay::ENTRIES, "a session alone is still bounded");
+        }
+        assert!(!noisy.is_cancelled(), "refused: its own task closes it");
+        // As long as one of the noisy session's: there is no room for it until room is made.
+        assert!(say_line(&node, "quiet", 2, "y".repeat(64 << 10)));
+        assert!(noisy.is_cancelled() && !quiet.is_cancelled());
+        assert!(!node.acp_sessions.lock().unwrap().contains_key("noisy"));
+        let replay = node.replay.lock().unwrap();
+        assert_eq!(replay.held.keys().collect::<Vec<_>>(), ["quiet"]);
+        assert_eq!(replay.held["quiet"].frames, 2);
     }
 
     /// A terminal reply and permission request produced offline are delivered in order on reconnect.
@@ -905,6 +1146,51 @@ mod tests {
         stop.cancel();
         assert!(say_line(&node, "s", 1, reply.into()));
         assert_eq!(node.replay.lock().unwrap().bytes, 0);
+    }
+
+    /// Frames owed while the link was down, every byte of them escaped and as many as the store
+    /// takes, are all handed over on the next link, which goes on working: taking up what is
+    /// owed never stops the link it is taken up on.
+    #[tokio::test]
+    async fn reconnect_hands_over_a_full_store_of_escaped_frames() {
+        let node = Arc::new(Node::this_computer());
+        let stop = tokio_util::sync::CancellationToken::new();
+        node.acp_sessions.lock().unwrap().insert("s".into(), crate::ActiveAcp::Opening { serial: 1, stop });
+        // Each line grows sixfold as JSON: a megabyte said is six on the link.
+        let line = "\u{1}".repeat(1 << 20);
+        let mut kept = Vec::new();
+        while say_line(&node, "s", 1, line.clone()) {
+            kept.push("s");
+        }
+        let owed = node.replay.lock().unwrap().bytes;
+        assert!(kept.len() >= 4 && owed <= Replay::BYTES && owed > Replay::BYTES - (7 << 20), "{owed}");
+        let (hub, device) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(device);
+        let serving = tokio::spawn(serve(node.clone(), read, write));
+        let (read, mut write) = tokio::io::split(hub);
+        let mut read = BufReader::new(read);
+        let _hello = read_line(&mut read, MAX_LINE).await.unwrap();
+        let mut carried = 0;
+        for (sequence, id) in (1..).zip(&kept) {
+            let said = read_line(&mut read, MAX_LINE).await.unwrap().unwrap();
+            carried += said.len() + 1;
+            let FromNode::AcpDelivery { id: from, sequence: at, line: delivered } =
+                serde_json::from_str(&said).unwrap()
+            else {
+                panic!("a delivery")
+            };
+            assert_eq!((from.as_str(), at, delivered.len()), (*id, sequence, line.len()));
+            let ack = serde_json::to_string(&ToNode::AcpAck { id: from, sequence }).unwrap();
+            write.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+        }
+        assert_eq!(carried, owed, "counted as carried");
+        let ping = serde_json::to_string(&ToNode::Ping).unwrap();
+        write.write_all(format!("{ping}\n").as_bytes()).await.unwrap();
+        let pong = read_line(&mut read, MAX_LINE).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<FromNode>(&pong).unwrap(), FromNode::Pong, "the link is still up");
+        assert_eq!(node.replay.lock().unwrap().bytes, 0);
+        write.shutdown().await.unwrap();
+        serving.await.unwrap().unwrap();
     }
 
     /// The hub opens a session id that is already open: the earlier harness is stopped, the new

@@ -1578,3 +1578,21 @@ async fn principal_account_refusals_follow_both_orders_and_recover() {
         assert!(native.requests().is_empty());
     }
 }
+
+/// A harness that could not build its executor said so as its whole reply: a failure, never a
+/// turn that is done. Its session is closed, and NyPi's own loop takes the activation over, told
+/// why.
+#[tokio::test]
+async fn an_executor_failure_banner_fails_the_turn_and_closes_its_session() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.say("\u{26A0} failed to construct executor: sandbox profile missing");
+        Ok("end_turn")
+    });
+    let native = native();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let id = planes.asks("How is the backup?");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: the native way");
+    let handover = users(&native.requests()[0]).pop().unwrap();
+    assert!(handover.contains("failed to construct executor: sandbox profile missing"), "{handover}");
+    until("its session closed", || agent.log(|log| log.closed.contains(&"s1".to_string()))).await;
+}

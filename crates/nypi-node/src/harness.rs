@@ -22,8 +22,10 @@ use crate::link::MAX_LINE;
 /// The longest line taken from a harness: as JSON text (which holds no bare control character) it
 /// at most doubles when it is put inside an `AcpRecv`, and with the session's id and the rest of
 /// that message it is still a line a link carries (decision D134). Anything else that grows past
-/// the link's limit is caught where the message is made (`link::carry_acp`), which says so.
-const HARNESS_LINE: usize = (MAX_LINE - (4 << 10)) / 2;
+/// the link's limit is caught where the message is made (`link::carry_acp`), which says so. An
+/// adapter in front of a harness (Codex's) reads and writes to the same limit, so nothing it
+/// takes is refused here.
+pub const HARNESS_LINE: usize = (MAX_LINE - (4 << 10)) / 2;
 
 /// What the hub asks a node to start.
 #[derive(Clone, Debug, PartialEq, Eq)]

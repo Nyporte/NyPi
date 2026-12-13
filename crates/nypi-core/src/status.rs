@@ -140,6 +140,11 @@ pub fn synthesize(last: Option<&AssistantMessage>) -> RunStatus {
             }
             StopReason::Aborted => return stopped(),
             StopReason::Length => (StatusKind::Failed, "the reply was cut off at the output token limit".into()),
+            // A turn that ended saying nothing and calling nothing did not finish anything: it
+            // is never taken for a plain reply that is done (`RunOutcome::clean_done`).
+            StopReason::Stop if message.text().trim().is_empty() && message.tool_calls().is_empty() => {
+                (StatusKind::Failed, "the run ended without a reply".into())
+            }
             StopReason::Stop | StopReason::ToolUse => {
                 let first = message.text().lines().find(|l| !l.trim().is_empty()).map(clean).unwrap_or_default();
                 let first: String = first.chars().take(200).collect();
@@ -240,6 +245,41 @@ mod tests {
         for text in ["Failed tests: 3 of 10", "Done with the refactor, see above", "Blockedness is rare", "", table] {
             assert!(parse(text).is_none(), "{text:?}");
         }
+    }
+
+    /// A turn that ended with nothing said and nothing called failed; any words, or a call, are
+    /// a reply as before.
+    #[test]
+    fn a_silent_stop_is_a_failure_and_a_reply_is_done() {
+        use nypi_ai::{AssistantMessage, ContentBlock};
+        let reply = |stop: StopReason, content: Vec<ContentBlock>| {
+            let mut message = AssistantMessage::empty("acp", "codex", "m");
+            message.stop_reason = stop;
+            message.content = content;
+            synthesize(Some(&message))
+        };
+        let text = |text: &str| ContentBlock::Text { text: text.into(), text_signature: None };
+        let thought = ContentBlock::Thinking { thinking: "hmm".into(), signature: None, redacted: false };
+        let call = ContentBlock::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        for silent in [vec![], vec![text("")], vec![text(" \n\t ")], vec![thought.clone()]] {
+            let status = reply(StopReason::Stop, silent);
+            assert_eq!((status.kind, status.text.as_str()), (StatusKind::Failed, "the run ended without a reply"));
+            assert!(status.synthesized);
+        }
+        let said = reply(StopReason::Stop, vec![thought, text("\nShipped it.")]);
+        assert_eq!(
+            (said.kind, said.text.as_str()),
+            (StatusKind::Done, "no status line given; reply began: Shipped it.")
+        );
+        assert_eq!(reply(StopReason::Stop, vec![call.clone()]).kind, StatusKind::Done, "a call is not silence");
+        assert_eq!(reply(StopReason::ToolUse, vec![call]).kind, StatusKind::Done);
+        assert_eq!(reply(StopReason::ToolUse, vec![]).kind, StatusKind::Done);
     }
 
     #[test]

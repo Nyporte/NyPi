@@ -379,6 +379,18 @@ impl Translate {
         super::availability::refusal(&self.agent, answer, text)
     }
 
+    /// A harness that could not build what carries a turn out ends that turn with the failure as
+    /// its only words: `⚠ failed to construct executor: <why>`, on one line. The banner, without
+    /// its warning sign, when the turn said that alone. A turn with a call or a thought, a reply
+    /// of more lines, or one that only mentions the banner is ordinary content. Ask only after
+    /// `refusal`, which an account notice of the same shape is.
+    pub(crate) fn executor_failure(&self) -> Option<String> {
+        match self.open.as_ref().map(|m| m.content.as_slice()) {
+            Some([ContentBlock::Text { text, .. }]) if self.last.is_none() => executor_banner(text).map(str::to_string),
+            _ => None,
+        }
+    }
+
     /// End the prompt's last message.
     pub(crate) fn close(
         &mut self,
@@ -402,6 +414,31 @@ impl Translate {
         turn.finish(Message::Assistant(message.clone()));
         turn.end_turn(message, vec![]);
     }
+}
+
+/// How the banner of a harness that could not build its executor begins.
+const EXECUTOR_FAILURE: &str = "failed to construct executor:";
+
+/// `text` as `⚠ failed to construct executor: <why>` and nothing else: one line once its outer
+/// space is trimmed, the warning sign (with or without its emoji selector, then a space) optional.
+/// The banner from its first word on.
+fn executor_banner(text: &str) -> Option<&str> {
+    let line = text.trim();
+    if line.contains(['\n', '\r']) {
+        return None;
+    }
+    let banner = match line.strip_prefix('\u{26A0}') {
+        Some(rest) => {
+            let rest = rest.strip_prefix('\u{FE0F}').unwrap_or(rest);
+            let words = rest.trim_start();
+            if words.len() == rest.len() {
+                return None;
+            }
+            words
+        }
+        None => line,
+    };
+    banner.starts_with(EXECUTOR_FAILURE).then_some(banner)
 }
 
 pub(super) fn finish_failed(turn: &mut AcpTurn<'_>, model: &str, error: &str) {
@@ -516,6 +553,59 @@ mod tests {
         assert_eq!(output_text(&json!({ "rawOutput": "plain" })).as_deref(), Some("plain"));
         assert!(output_text(&json!({ "rawOutput": { "exit": 0 } })).unwrap().contains("\"exit\""));
         assert_eq!(output_text(&json!({})), None);
+    }
+
+    #[test]
+    fn the_executor_failure_banner_is_one_line_said_alone() {
+        let why = "failed to construct executor: sandbox profile /etc/x could not load (exit 1)";
+        for text in [
+            why.to_string(),
+            format!("\u{26A0} {why}"),
+            format!("\u{26A0}\u{FE0F} {why}"),
+            format!("  \n\u{26A0}\u{FE0F}\t{why}\n "),
+        ] {
+            assert_eq!(executor_banner(&text), Some(why), "{text:?}");
+        }
+        for text in [
+            format!("\u{26A0}{why}"),
+            format!("{why}\nretrying"),
+            format!("The log said \"{why}\""),
+            format!("> {why}"),
+            "Failed to construct executor: x".to_string(),
+            "failed to construct executors".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(executor_banner(&text), None, "{text:?}");
+        }
+    }
+
+    /// Only a turn that said the banner alone: no thought beside it, no call before it.
+    #[test]
+    fn a_turn_ended_by_the_banner_alone_is_an_executor_failure() {
+        let (sink, _events) = tokio::sync::mpsc::unbounded_channel();
+        let mut messages = Vec::new();
+        let mut turn = AcpTurn { messages: &mut messages, new_messages: Vec::new(), sink: &sink, turn_open: false };
+        let scrubber = LiveScrubber::fixed(Default::default());
+        let banner = "\u{26A0} failed to construct executor: no such profile";
+
+        let mut alone = Translate::new("m", "codex");
+        alone.delta(&mut turn, false, "\u{26A0} failed to construct");
+        alone.delta(&mut turn, false, " executor: no such profile\n");
+        assert_eq!(alone.executor_failure().as_deref(), Some("failed to construct executor: no such profile"));
+
+        let mut thought = Translate::new("m", "codex");
+        thought.delta(&mut turn, true, "The executor failed.");
+        thought.delta(&mut turn, false, banner);
+        assert_eq!(thought.executor_failure(), None);
+
+        let mut called = Translate::new("m", "codex");
+        let call = json!({ "toolCallId": "c1", "kind": "read", "rawInput": { "path": "a" } });
+        called.start_tool(&mut turn, "c1", &call, &scrubber);
+        let _ = called.end_tool("c1", &call, false, &scrubber);
+        called.delta(&mut turn, false, banner);
+        assert_eq!(called.executor_failure(), None);
+
+        assert_eq!(Translate::new("m", "codex").executor_failure(), None, "a turn that said nothing");
     }
 
     #[test]

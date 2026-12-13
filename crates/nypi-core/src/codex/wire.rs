@@ -32,18 +32,31 @@ pub(super) fn thread_start(p: &Value, mode: CodexMode) -> Result<Value, String> 
         "approvalsReviewer":"user","config":{"mcp_servers":servers}}))
 }
 
+/// The session's models and efforts in ACP's terms. The current effort is the one a turn sends
+/// (`turn/start`), or none while it sends none and Codex chooses: never a default the turn would
+/// not send, which would keep `session::configure` from setting the level asked for.
 pub(super) fn offer(models: &[Value], thread: &Thread) -> Value {
     let available: Vec<_> = models.iter().map(|m| json!({"modelId":m["model"],"name":m["displayName"]})).collect();
-    let model = models.iter().find(|m| m["model"] == thread.model);
-    let options: Vec<_> = model
-        .and_then(|m| m["supportedReasoningEfforts"].as_array())
+    let options: Vec<_> = efforts(models, &thread.model)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .map(|v| json!({"value":v["reasoningEffort"],"name":v["reasoningEffort"]}))
+        .map(|effort| json!({"value":effort,"name":effort}))
         .collect();
-    let effort = thread.effort.as_deref().or_else(|| model.and_then(|m| m["defaultReasoningEffort"].as_str()));
     json!({"models":{"currentModelId":thread.model,"availableModels":available},
-        "configOptions":[{"id":"effort","category":"thought_level","type":"select","currentValue":effort,"options":options}]})
+        "configOptions":[{"id":"effort","category":"thought_level","type":"select","currentValue":thread.effort,"options":options}]})
+}
+
+/// The efforts `model` supports, when app-server listed the model with its efforts: an empty list
+/// is a model that takes none, so every effort is refused. None when the model or its list is not
+/// there, or the list holds nothing readable, and app-server judges what is sent.
+pub(super) fn efforts<'a>(models: &'a [Value], model: &str) -> Option<Vec<&'a str>> {
+    let listed = models.iter().find(|m| m["model"] == model)?["supportedReasoningEfforts"].as_array()?;
+    let efforts: Vec<&str> = listed
+        .iter()
+        .filter_map(|v| v["reasoningEffort"].as_str())
+        .filter(|effort| !effort.trim().is_empty())
+        .collect();
+    (listed.is_empty() || !efforts.is_empty()).then_some(efforts)
 }
 
 pub(super) fn input(blocks: &Value) -> Result<Vec<Value>, &'static str> {
