@@ -143,8 +143,9 @@ before changing what a rule protects. Code is named only where a change must go 
   Read executor membership through `PrincipalSettings::order` or `TaskSettings::order` (D170).
   Classify account refusals at the protocol boundary. Share their cooldown per device and harness across planes.
   Keep uncertain work on its original task or activation. Native execution requires explicit user policy.
-  Runner order, harness models, legacy runner switches and cooldown are user-only settings.
-  Discover local harness models with a fresh session and no prompt on each settings visit.
+  Runner order, harness models and thinking levels, legacy runner switches and cooldown are user-only settings.
+  Discover local harness models and thinking levels with a fresh session and no prompt on each settings visit.
+  Build a harness session's model and level through `SessionWants` (`for_task`, `for_principal`, D219).
 - **Goals** (D85). A goal's campaign is `10-projects/<slug>/plan.md` in the vault; what the Principal starts or sets
   for a goal carries the goal and the activation that started it. A review, a fired schedule, and webhook material
   reach the Principal as activations: nothing posts a note to the user beside chat.

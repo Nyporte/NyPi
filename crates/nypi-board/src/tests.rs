@@ -977,6 +977,14 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
         .act(&csrf, json!({ "action": "setRunnerModel", "role":"worker", "runner":"codex", "model":"worker-model" }))
         .await;
     assert_eq!(fallback["ok"], true, "{fallback}");
+    let level = client
+        .act(&csrf, json!({ "action": "setRunnerThinking", "role":"principal", "runner":"codex", "level":"xhigh" }))
+        .await;
+    assert_eq!(level["ok"], true, "{level}");
+    let loud = client
+        .act(&csrf, json!({ "action": "setRunnerThinking", "role":"worker", "runner":"codex", "level":"loud" }))
+        .await;
+    assert_eq!((loud["ok"].clone(), loud["outcome"]["code"].clone()), (json!(false), json!("unknownThinking")));
     let invalid = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": "Be brief." })).await;
     assert_eq!(invalid["ok"], false, "missing required placeholders must be refused");
     let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";
@@ -990,6 +998,10 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (Some("faux/faux-1"), Some("low")));
     assert_eq!(view.principal.order, ["native"]);
     assert_eq!(view.worker.models["codex"].as_deref(), Some("worker-model"));
+    assert_eq!(
+        (view.principal.thinking["codex"].as_deref(), view.worker.thinking["codex"].as_deref()),
+        (Some("xhigh"), None)
+    );
     let prompt = view.prompts.iter().find(|prompt| prompt.name == "chat").unwrap();
     assert!(prompt.edited && prompt.text == custom);
     let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();

@@ -24,6 +24,7 @@ export type Action =
   | { "action": "setThinking", key: string, level: string, }
   | { "action": "setRunnerOrder", role: RunnerRole, expectedOrder: Array<string>, order: Array<string>, }
   | { "action": "setRunnerModel", role: RunnerRole, runner: string, model: string | null, }
+  | { "action": "setRunnerThinking", role: RunnerRole, runner: string, level: string | null, }
   | { "action": "savePrompt", name: string, text: string, }
   | { "action": "resetPrompt", name: string, }
   | { "action": "setGlobalReview", enabled: boolean, };
@@ -464,7 +465,7 @@ export type HarnessHealth = {
 };
 
 export type HarnessModels =
-  | { "state": "ready", models: Array<string>, account?: HarnessAccount | null, }
+  | { "state": "ready", models: Array<string>, /** The thinking levels a fresh session offers that NyPi can ask for, lowest first. */ levels: Array<string>, /** A listed model whose id carries one of its levels, and that level: it stands over the executor's thinking setting while that model is chosen. */ pinned: { [key in string]: string }, account?: HarnessAccount | null, }
   | { "state": "unavailable", detail: string, unavailable?: HarnessUnavailable | null, };
 
 export type HarnessReadiness = "disabled" | "missing" | "installed";
@@ -917,10 +918,12 @@ export type RunnerProblem = "notSetUp" | "off";
 /** Only the two planes that execute work have an executor order. */
 export type RunnerRole = "principal" | "worker";
 
-/** Plane-specific routing and saved harness model ids, including currently unused harnesses. */
+/** Plane-specific routing and saved harness model ids and thinking levels, including currently unused harnesses. Native's model and level are the plane's own slot's (`ModelSetting`). */
 export type RunnerSettings = {
   order: Array<string>,
   models: { [key in string]: string | null },
+  /** Each harness's own level as saved (decision D219). None: on the Principal's plane its slot's level (`principal.thinking`); on the Worker's, the harness's own default. */
+  thinking: { [key in string]: string | null },
 };
 
 /** What a schedule does when it fires. */

@@ -342,8 +342,8 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   own settings only; what a folder tried to set is named in one warning when the runtime starts
   (`Settings::ignored_project`). `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the
   reviewer's limits, `tasks.agy`, `tasks.codex`, `tasks.acpAgents`, `tasks.fabric`, who runs the Principal and what happens when that
-  fails (`principal.runnerOrder`, `principal.runnerModels`, `tasks.runnerOrder`, the legacy runner settings, and cooldown;
-  decision D137), the Global Duty Review's switch (`globalReview`, decision D145), and the rest), and a test keeps the two apart.
+  fails (`principal.runnerOrder`, `principal.runnerModels`, `principal.runnerThinking`, `tasks.runnerOrder`, the legacy
+  runner settings, and cooldown; decisions D137, D219), the Global Duty Review's switch (`globalReview`, decision D145), and the rest), and a test keeps the two apart.
   `~/.nypi/trust.json` maps canonical paths to true, false, or `{trusted, settingsSha256}`; the nearest ancestor with
   a decision wins. The programs a folder's settings file names (`commandTools`, `mcpServers`) ask for more (decision
   D133): they start only when the user said yes to exactly that folder while the file was exactly what it is now. A
@@ -1123,7 +1123,8 @@ way; everything below holds for both.
 - **What it runs on** (D170, `fallback.rs`). `PrincipalSettings::order` snapshots
   `principal.runnerOrder` per activation. It resolves an older single-runner file through
   `principal.runner` and its explicit native fallback flag. Each harness uses its own
-  `principal.runnerModels` entry (null selects its default) and the Principal's thinking level.
+  `principal.runnerModels` entry (null selects its default) and its own `principal.runnerThinking` level, or,
+  without one, the Principal's slot's level `principal.thinking`, which also serves native (D219).
   An older `acpModel` applies only to that file's runner. A legacy automatic Principal inherits
   `tasks.defaultRunner` (or agy if automatic); changing `tasks.runnerOrder` only changes Worker (D205).
   `principal.model` is NyPi's alone: the model of its own loop, and so of the fallback. A conversation any of whose
@@ -1395,7 +1396,8 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   (`acpSessionRetried` in the audit log, `retried` in the Principal's `acpSession` note). The session is then set to
   the model and thinking level the settings name: a task's from its agent's profile (`tasks.agy.model` and
   `.thinking`, or the same under `tasks.acpAgents.<name>`; the hub's settings, wherever the agent runs, since the hub
-  speaks the session), the Principal's from its entry in `principal.runnerModels` and `principal.thinking`. A model among the values
+  speaks the session), the Principal's from its entries in `principal.runnerModels` and `principal.runnerThinking`, else
+  `principal.thinking` (`SessionWants::for_principal`, D219). A model among the values
   of the agent's `configOptions` option of category `model` is set with `session/set_config_option`, and the level
   after it on the `thought_level` option (the nearest offered); a model only in `models.availableModels` is set whole
   with `session/set_model`, and when its id ends in a level the agent offers (`gemini-4-neon-xhigh`), that level was
@@ -1433,7 +1435,8 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   holds at most 2,048 queued frames and 64 MiB; a stalled writer disconnects so the next link can collect owed frames (D163).
 - **Codex on the device** (`codex/`, D163). The adapter translates ACP initialization, sessions, prompts, steering
   and cancellation into app-server v2 model discovery, threads and turns. A task takes `tasks.codex.model` and
-  `thinking` from the device's profile. The Principal uses its entry in `principal.runnerModels` and `principal.thinking`.
+  `thinking` from the device's profile. The Principal uses its entries in `principal.runnerModels` and
+  `principal.runnerThinking`, else `principal.thinking`.
   An existing `tasks.acpAgents.codex` profile takes precedence over the preset. A bare `codex` uses the newer working PATH or macOS ChatGPT-bundled executable. An explicit path selects that file.
   A worker allowed to skip questions uses the never-ask policy and full access inside NyPi's outer sandbox.
   Other workers and the ACP Principal send command and file approvals to the Inspector. The ACP Principal inherits its configured capabilities and MCP servers alongside the session bridge. Only ACP `end_turn` finishes normally. Unknown stop reasons retain their original text.
@@ -1784,7 +1787,7 @@ say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a 
 a specialist or delegated runtime keeps the model it was given, which, when its profile names none, is the work model
 the settings name as it is made, for a pool task's specialist and a delegation alike (decision D156).
 The Principal also reads who runs it there at the start of each activation (`LiveSettings::settings`:
-`principal.runnerOrder`, `runnerModels`, and `fallbackCooldownSeconds`; decision D170). The slot `Principal`
+`principal.runnerOrder`, `runnerModels`, `runnerThinking`, and `fallbackCooldownSeconds`; decisions D170, D219). The slot `Principal`
 stays the model of NyPi's own loop whoever runs the activation, and the approval reviewer falls back to it as before.
 The board sends the displayed order with its proposed replacement. The settings writer compares the effective order of
 that plane, including legacy defaults, while holding the lock. A conflict leaves the file alone and the board reloads
@@ -3102,17 +3105,24 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   registry knows it, and never "none" for chat or work), and `savePrompt` and `resetPrompt` write or remove one file in
   `prompt/`; nothing else can be named. The planes pick both up from their next turn (§4.3). A key is written only into
   a file that reads as settings (decision D135).
-- **Principal and Worker executors** (D170). `SettingsView.principal` and `worker` carry each
-  plane's effective order and its per-harness model selections. `setRunnerOrder` validates a
-  nonempty list of distinct configured executors. `setRunnerModel` persists a model for one
-  harness and role. Native continues to use its existing model slot. Opening Settings or returning from a hidden tab reloads the saved settings, preserves any manual model edit and shares one discovery across both cards (D189).
+- **Principal and Worker executors** (D170, D219). `SettingsView.principal` and `worker` carry each
+  plane's effective order and its per-harness model and thinking selections (`RunnerSettings.thinking`: the
+  Principal's `principal.runnerThinking`, the Worker's `tasks.<agent>.thinking`; null is the Principal's own level or
+  the harness's default). `setRunnerOrder` validates a nonempty list of distinct configured executors.
+  `setRunnerModel` persists a model for one harness and role, and `setRunnerThinking` a level NyPi knows (or null)
+  under the same key rules through `Settings::save_global`. Native continues to use its plane's slot, its model by
+  `setModel` and its level by `setThinking` (`principal.thinking`, `defaultThinking`). The card draws a level beside
+  every row's model and no plane-wide level beneath them. Opening Settings or returning from a hidden tab reloads the saved settings, preserves any manual model edit and shares one discovery across both cards (D189).
   With the native Codex adapter this visit also reads `account/read` with `refreshToken: false` and, for a ChatGPT
   account, `account/rateLimits/read` (D211). Only sign-in, an explicit service refusal, and the primary and secondary
   usage percentages for Codex's general bucket reach the page. A slow or unsupported limits read preserves the
   catalog and any sign-in already observed. Generic ACP probes preserve typed startup refusals. A metadata visit
   starts no model turn and cannot clear an outage recorded by actual work. Historical results are labelled separately.
   A separate same-origin read of `/api/settings/runners` probes local profiles with bounded
-  concurrency and deadlines. A fresh session returns supported model IDs or a diagnostic.
+  concurrency and deadlines. A fresh session returns supported model IDs, the `thought_level` values it offers that
+  NyPi knows (Codex's are the current model's reasoning efforts), and the listed ids whose suffix pins one of them
+  (`HarnessModels::Ready.levels`, `pinned`; `configure` keeps such a level over any setting), or a diagnostic. Offline,
+  the page offers NyPi's own levels; a session sets the nearest one the harness offers.
   The probe uses the check sandbox with no tools and sends no inference prompt.
 - **The Global Duty Review's switch** (decision D145). `globalReview` on `/api/settings` (`GlobalReviewSetting`) holds
   the one thing there is to set, `enabled`, and the two clocks in minutes as `nypi-core` has them. When enabled,

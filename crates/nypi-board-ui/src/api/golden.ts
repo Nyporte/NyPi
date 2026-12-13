@@ -134,6 +134,18 @@ export const golden = {
       "runner": "agy"
     },
     {
+      "action": "setRunnerThinking",
+      "level": "xhigh",
+      "role": "principal",
+      "runner": "codex"
+    },
+    {
+      "action": "setRunnerThinking",
+      "level": null,
+      "role": "worker",
+      "runner": "agy"
+    },
+    {
       "action": "savePrompt",
       "name": "chat",
       "text": "Be brief."
@@ -572,9 +584,19 @@ export const golden = {
         "signedIn": true,
         "unavailable": "quota"
       },
-      "models": [
-        "model-c"
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
       ],
+      "models": [
+        "model-c",
+        "model-c-xhigh"
+      ],
+      "pinned": {
+        "model-c-xhigh": "xhigh"
+      },
       "state": "ready"
     },
     {
@@ -1662,9 +1684,11 @@ export const golden = {
     {
       "agents": {
         "agy": {
+          "levels": [],
           "models": [
             "model-c"
           ],
+          "pinned": {},
           "state": "ready"
         }
       }
@@ -1777,7 +1801,11 @@ export const golden = {
         },
         "order": [
           "agy"
-        ]
+        ],
+        "thinking": {
+          "agy": "xhigh",
+          "codex": null
+        }
       },
       "prompts": [
         {
@@ -1805,7 +1833,11 @@ export const golden = {
         "order": [
           "codex",
           "agy"
-        ]
+        ],
+        "thinking": {
+          "agy": null,
+          "codex": "low"
+        }
       }
     },
     {
@@ -1834,7 +1866,11 @@ export const golden = {
         },
         "order": [
           "agy"
-        ]
+        ],
+        "thinking": {
+          "agy": "xhigh",
+          "codex": null
+        }
       },
       "prompts": [],
       "worker": {
@@ -1844,7 +1880,11 @@ export const golden = {
         "order": [
           "codex",
           "agy"
-        ]
+        ],
+        "thinking": {
+          "agy": null,
+          "codex": "low"
+        }
       }
     }
   ] satisfies wire.SettingsView[],

@@ -219,22 +219,38 @@ fn runner_order(settings: &Settings, role: RunnerRole) -> Vec<String> {
     order.into_iter().map(|r| r.name().to_owned()).collect()
 }
 
-/// Models of omitted executors stay visible so adding one back restores its choice.
+/// Models and levels of omitted executors stay visible so adding one back restores its choice.
 fn runners(settings: &Settings, role: RunnerRole) -> RunnerSettings {
     let tasks = &settings.tasks;
-    let models = tasks
+    let names: Vec<String> = tasks
         .acp_agent_names()
         .into_iter()
         .filter(|name| WorkerRunner::parse(name) == WorkerRunner::Acp(name.clone()))
+        .collect();
+    let models = names
+        .iter()
         .map(|name| {
             let model = match role {
-                RunnerRole::Principal => settings.principal.model_for(&name, tasks),
-                RunnerRole::Worker => tasks.acp_agent(&name).and_then(|profile| profile.model.clone()),
+                RunnerRole::Principal => settings.principal.model_for(name, tasks),
+                RunnerRole::Worker => tasks.acp_agent(name).and_then(|profile| profile.model.clone()),
             };
-            (name, model)
+            (name.clone(), model)
         })
         .collect();
-    RunnerSettings { order: runner_order(settings, role), models }
+    let thinking = names
+        .iter()
+        .map(|name| {
+            let level = match role {
+                RunnerRole::Principal => settings.principal.thinking_for(name),
+                RunnerRole::Worker => tasks
+                    .acp_agent(name)
+                    .and_then(|profile| profile.thinking.as_deref().map(str::trim).map(str::to_string))
+                    .filter(|level| !level.is_empty()),
+            };
+            (name.clone(), level)
+        })
+        .collect();
+    RunnerSettings { order: runner_order(settings, role), models, thinking }
 }
 
 /// Preferred executor on the board before the first live step reports the actual one.
@@ -340,32 +356,67 @@ pub fn set_runner_order(paths: &Paths, role: RunnerRole, expected: &[String], or
     }
 }
 
-/// Model ids are opaque harness data. Pass the harness name as one key even when it contains a dot.
-pub fn set_runner_model(paths: &Paths, role: RunnerRole, runner: &str, model: Option<String>) -> ActionResult {
+/// What a harness's model or level is on one plane: `model` or `thinking`, under the Principal's
+/// per-harness maps or the Worker's agent profile. The harness name is one key even when it
+/// contains a dot. None when `runner` names no coding agent; read from the file as it is now.
+fn runner_key(paths: &Paths, role: RunnerRole, runner: &str, field: &str) -> Result<Vec<String>, ActionResult> {
     let settings = match load(paths) {
         Ok(settings) => settings,
-        Err(error) => return ActionResult::refused(Outcome::SettingsUnreadable).because(error.to_string()),
+        Err(error) => return Err(ActionResult::refused(Outcome::SettingsUnreadable).because(error.to_string())),
     };
     if WorkerRunner::parse(runner) != WorkerRunner::Acp(runner.into()) || settings.tasks.acp_agent(runner).is_none() {
-        return ActionResult::refused(Outcome::UnknownRunner { runner: runner.into() });
+        return Err(ActionResult::refused(Outcome::UnknownRunner { runner: runner.into() }));
     }
+    let key: Vec<&str> = match (role, field) {
+        (RunnerRole::Principal, "model") => vec!["principal", "runnerModels", runner],
+        (RunnerRole::Principal, _) => vec!["principal", "runnerThinking", runner],
+        (RunnerRole::Worker, _)
+            if runner == "agy" || (runner == "codex" && !settings.tasks.acp_agents.contains_key(runner)) =>
+        {
+            vec!["tasks", runner, field]
+        }
+        (RunnerRole::Worker, _) => vec!["tasks", "acpAgents", runner, field],
+    };
+    Ok(key.into_iter().map(str::to_string).collect())
+}
+
+fn save_runner(paths: &Paths, key: &[String], value: serde_json::Value) -> ActionResult {
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
+    match Settings::save_global(paths, &key, value) {
+        Ok(()) => ActionResult::done(Outcome::ExecutorSaved),
+        Err(error) => ActionResult::refused(Outcome::NotSaved).because(error.to_string()),
+    }
+}
+
+/// Model ids are opaque harness data.
+pub fn set_runner_model(paths: &Paths, role: RunnerRole, runner: &str, model: Option<String>) -> ActionResult {
+    let key = match runner_key(paths, role, runner, "model") {
+        Ok(key) => key,
+        Err(refused) => return refused,
+    };
     let model = model.as_deref().map(str::trim).filter(|model| !model.is_empty());
     if model.is_some_and(|id| id.len() > 512 || id.chars().any(char::is_control)) {
         return ActionResult::refused(Outcome::NotSaved).because("invalid harness model id");
     }
-    let key: &[&str] = match role {
-        RunnerRole::Principal => &["principal", "runnerModels", runner],
-        RunnerRole::Worker
-            if runner == "agy" || (runner == "codex" && !settings.tasks.acp_agents.contains_key(runner)) =>
-        {
-            &["tasks", runner, "model"]
-        }
-        RunnerRole::Worker => &["tasks", "acpAgents", runner, "model"],
+    save_runner(paths, &key, serde_json::json!(model))
+}
+
+/// A harness's level on one plane (decision D219): one NyPi knows, which the session sets to the
+/// nearest the harness offers; None clears it (the Principal's own level, or the harness's
+/// default for tasks). Native's level is the plane's slot's, set by `set_thinking`.
+pub fn set_runner_thinking(paths: &Paths, role: RunnerRole, runner: &str, level: Option<String>) -> ActionResult {
+    let key = match runner_key(paths, role, runner, "thinking") {
+        Ok(key) => key,
+        Err(refused) => return refused,
     };
-    match Settings::save_global(paths, key, serde_json::json!(model)) {
-        Ok(()) => ActionResult::done(Outcome::ExecutorSaved),
-        Err(error) => ActionResult::refused(Outcome::NotSaved).because(error.to_string()),
-    }
+    let level = match level.as_deref().map(str::trim).filter(|level| !level.is_empty()) {
+        None => None,
+        Some(written) => match nypi_ai::ThinkingLevel::parse(&written.to_ascii_lowercase()) {
+            Some(level) => Some(level.as_str()),
+            None => return ActionResult::refused(Outcome::UnknownThinking { level: written.into() }),
+        },
+    };
+    save_runner(paths, &key, serde_json::json!(level))
 }
 /// Turn the Global Duty Review on or off (`globalReview.enabled`, decision D145), the one thing
 /// there is to set of it. What the user says here is explicit, so it stands over whatever an
@@ -515,6 +566,47 @@ mod tests {
         assert_eq!(live.settings().entry, "nypi.example.com:443");
     }
 
+    /// Decision D219: each harness keeps its own level on each plane, written where its sessions
+    /// read it; a level NyPi does not know and an executor that is no coding agent are refused,
+    /// and clearing one leaves the plane's or the harness's default.
+    #[test]
+    fn a_harness_level_is_saved_per_plane_and_cleared_to_its_default() {
+        use RunnerRole::{Principal, Worker};
+        let (_dir, paths) = home();
+        Settings::save_global(&paths, &["tasks", "acpAgents", "my.coder"], serde_json::json!({ "binary": "coder" }))
+            .unwrap();
+        assert!(set_runner_thinking(&paths, Principal, "codex", Some(" XHigh ".into())).ok);
+        assert!(set_runner_thinking(&paths, Worker, "agy", Some("low".into())).ok);
+        assert!(set_runner_thinking(&paths, Worker, "my.coder", Some("max".into())).ok);
+        assert!(set_runner_model(&paths, Worker, "agy", Some("model-w".into())).ok);
+        let settings = load(&paths).unwrap();
+        assert_eq!(settings.principal.thinking_for("codex").as_deref(), Some("xhigh"));
+        assert_eq!(settings.principal.thinking, "high", "the plane's own level stays");
+        assert_eq!(settings.tasks.agy.thinking.as_deref(), Some("low"));
+        assert_eq!(settings.tasks.agy.model.as_deref(), Some("model-w"), "the model beside it stays");
+        assert_eq!(settings.tasks.acp_agents["my.coder"].thinking.as_deref(), Some("max"));
+        let shown = view(&paths).unwrap();
+        assert_eq!(shown.principal.thinking["codex"].as_deref(), Some("xhigh"));
+        assert_eq!(shown.principal.thinking["agy"], None, "the Principal's own level");
+        assert_eq!(shown.worker.thinking["agy"].as_deref(), Some("low"));
+        assert_eq!(shown.worker.thinking["codex"], None, "the harness's default");
+
+        let refused = set_runner_thinking(&paths, Worker, "agy", Some("loud".into()));
+        assert!(matches!(refused.outcome, Outcome::UnknownThinking { ref level } if level == "loud"));
+        for runner in ["native", "auto", "nobody"] {
+            let refused = set_runner_thinking(&paths, Principal, runner, Some("low".into()));
+            assert!(matches!(refused.outcome, Outcome::UnknownRunner { .. }), "{runner}");
+        }
+        assert!(set_runner_thinking(&paths, Principal, "codex", None).ok);
+        assert!(set_runner_thinking(&paths, Worker, "agy", Some(" ".into())).ok);
+        let shown = view(&paths).unwrap();
+        assert_eq!(
+            (shown.principal.thinking["codex"].as_deref(), shown.worker.thinking["agy"].as_deref()),
+            (None, None)
+        );
+        assert_eq!(load(&paths).unwrap().entry, "nypi.example.com:443");
+    }
+
     /// Two clients editing the same effective route cannot overwrite the first accepted edit.
     #[test]
     fn competing_runner_order_edits_accept_only_one_snapshot() {
@@ -560,6 +652,7 @@ mod tests {
             for answer in [
                 set_runner_order(&paths, RunnerRole::Principal, &[], &["native".into()]),
                 set_runner_model(&paths, RunnerRole::Worker, "codex", None),
+                set_runner_thinking(&paths, RunnerRole::Principal, "agy", Some("low".into())),
             ] {
                 assert!(!answer.ok && !answer.detail.contains("sk-"), "{text:?}: {answer:?}");
             }
@@ -575,6 +668,7 @@ mod tests {
             for answer in [
                 set_runner_order(&paths, RunnerRole::Principal, &[], &["native".into()]),
                 set_runner_model(&paths, RunnerRole::Worker, "codex", None),
+                set_runner_thinking(&paths, RunnerRole::Worker, "codex", None),
                 set_thinking(&paths, "principal.thinking", "low"),
                 set_model(&paths, "principal.model", Some(&known)),
             ] {

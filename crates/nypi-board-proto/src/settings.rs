@@ -78,12 +78,16 @@ pub struct GlobalReviewSetting {
     pub periodic_minutes: u32,
 }
 
-/// Plane-specific routing and saved harness model ids, including currently unused harnesses.
+/// Plane-specific routing and saved harness model ids and thinking levels, including currently
+/// unused harnesses. Native's model and level are the plane's own slot's (`ModelSetting`).
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunnerSettings {
     pub order: Vec<String>,
     pub models: std::collections::BTreeMap<String, Option<String>>,
+    /// Each harness's own level as saved (decision D219). None: on the Principal's plane its
+    /// slot's level (`principal.thinking`); on the Worker's, the harness's own default.
+    pub thinking: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Only the two planes that execute work have an executor order.
@@ -108,6 +112,13 @@ pub struct RunnerCatalog {
 pub enum HarnessModels {
     Ready {
         models: Vec<String>,
+        /// The thinking levels a fresh session offers that NyPi can ask for, lowest first.
+        #[serde(default)]
+        levels: Vec<String>,
+        /// A listed model whose id carries one of its levels, and that level: it stands over the
+        /// executor's thinking setting while that model is chosen.
+        #[serde(default)]
+        pinned: std::collections::BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<HarnessAccount>,
     },

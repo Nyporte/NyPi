@@ -167,9 +167,13 @@ pub struct CheckReport {
     pub signed_in: Option<bool>,
 }
 
-/// Models and optional read-only account facts observed on this settings visit.
+/// Models, thinking levels, and optional read-only account facts observed on this settings visit.
 pub struct ModelProbe {
     pub models: Vec<String>,
+    /// The levels the fresh session offers that NyPi can ask for, lowest first (decision D219).
+    pub levels: Vec<String>,
+    /// Listed models whose id carries one of those levels, which then stands over any setting.
+    pub pinned: std::collections::BTreeMap<String, String>,
     pub account: Option<ProbeAccount>,
 }
 
@@ -234,10 +238,10 @@ pub async fn probe_models(
         .await?;
         let connection = crate::acp::connect(launch).await?;
         let client = crate::acp::AcpClient::start_with(connection, |_| {});
-        let models = super::session::discover_models(&client, name, cwd).await?;
-        Ok::<_, ModelProbeError>((models, client))
+        let discovered = super::session::discover_models(&client, name, cwd).await?;
+        Ok::<_, ModelProbeError>((discovered, client))
     };
-    let (models, client) =
+    let (discovered, client) =
         tokio::time::timeout_at(deadline, probe).await.map_err(|_| "model discovery timed out".to_string())??;
     // Optional account reads cannot hide a catalog that was already received. Only our Codex
     // adapter implements this request. Generic ACP sessions see no extra method or prompt.
@@ -246,7 +250,7 @@ pub async fn probe_models(
     } else {
         None
     };
-    Ok(ModelProbe { models, account })
+    Ok(ModelProbe { models: discovered.models, levels: discovered.levels, pinned: discovered.pinned, account })
 }
 
 /// Check that an ACP agent still works as NyPi uses it (decision D109), after the agent was

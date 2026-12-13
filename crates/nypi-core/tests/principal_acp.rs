@@ -645,6 +645,35 @@ async fn the_model_is_set_as_either_list_names_it_and_a_passing_failure_is_asked
     assert!(planes.runner().starts_with("agy, no failure"), "{}", planes.runner());
 }
 
+/// Decision D219: a harness's own level on the Principal's plane is what its session is set to,
+/// read again at each activation; cleared, the plane's own level applies.
+#[tokio::test]
+async fn a_principal_harness_thinks_at_its_own_level_read_at_each_activation() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("thought")).await;
+        Ok("end_turn")
+    });
+    let native = never();
+    let planes =
+        Planes::start(Some(&agent), &native, json!({ "thinking": "high", "runnerThinking": { "agy": "low" } }));
+    let efforts = || {
+        agent.log(|log| {
+            let set = log.configured.iter().filter(|set| set["configId"] == "effort");
+            set.map(|set| set["value"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        })
+    };
+    let id = planes.asks("first");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: thought");
+    assert_eq!(efforts(), ["low"]);
+
+    write_settings(planes.home.path(), &json!({ "thinking": "high", "runnerThinking": { "agy": null } }));
+    let id = planes.asks("second");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: thought");
+    assert_eq!(efforts(), ["low", "high"], "the plane's own level once the harness has none");
+    assert!(planes.alerts(AlertLevel::Warning).is_empty(), "{:?}", planes.alerts(AlertLevel::Warning));
+    assert!(native.requests().is_empty());
+}
+
 /// One program serves every activation, each in a session of its own.
 #[tokio::test]
 async fn one_program_is_kept_and_each_activation_has_a_session_of_its_own() {

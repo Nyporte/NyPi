@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, ModelSetting, Outcome, SettingsView } from "@/api/types";
+import type { Action, GlobalReviewSetting, HarnessModels, ModelSetting, Outcome, SettingsView } from "@/api/types";
 import { modelCardHref } from "@/lib/routes";
 import { RunnerCard } from "./RunnerCard";
 import { Prompt, ModelSlot } from "./SettingsView";
@@ -74,8 +74,8 @@ describe("ordered executor cards", () => {
         ? { slot: "work", key: "defaultModel", appliesFrom: "task" }
         : { slot: "principal", key: "principal.model", fallback: "work", appliesFrom: "activation" };
       const drawVisit = (probing: boolean) => renderToStaticMarkup(createElement(RunnerCard, {
-        role, setting, config: { order: ["codex", "agy"], models: { agy: "saved", codex: "fresh" } },
-        probe: { data: { agents: { codex: { state: "ready", models: ["fresh", "new"] },
+        role, setting, config: { order: ["codex", "agy"], models: { agy: "saved", codex: "fresh" }, thinking: { agy: null, codex: "high" } },
+        probe: { data: { agents: { codex: { state: "ready", models: ["fresh", "new"], levels: ["low", "high"], pinned: {} },
           agy: { state: "unavailable", detail: "signed out" } } }, error: null, stale: false, loading: probing,
           reload: () => {}, set: () => {} }, catalog: view.catalog, levels: view.levels, all: false, loading: false,
         harnesses: [], reload: () => {}, lit: false,
@@ -91,6 +91,55 @@ describe("ordered executor cards", () => {
       expect(html).not.toContain('aria-label="NyPi 内置循环 模型"');
     });
   }
+});
+
+// Decision D219: every executor row sets its own thinking level beside its model.
+describe("an executor's thinking level", () => {
+  const ready: HarnessModels = { state: "ready", models: ["model-c", "model-c-xhigh"], levels: ["low", "xhigh"], pinned: { "model-c-xhigh": "xhigh" } };
+  const drawCard = (role: "worker" | "principal", models: Record<string, string | null>, thinking: Record<string, string | null>) => {
+    const setting: ModelSetting = role === "worker"
+      ? { slot: "work", key: "defaultModel", appliesFrom: "task", thinkingKey: "defaultThinking", thinking: "medium" }
+      : { slot: "principal", key: "principal.model", fallback: "work", appliesFrom: "activation", thinkingKey: "principal.thinking", thinking: "high" };
+    return renderToStaticMarkup(createElement(RunnerCard, {
+      role, setting, config: { order: ["codex", "agy", "native"], models, thinking },
+      probe: { data: { agents: { codex: ready, agy: { state: "unavailable", detail: "offline" } } }, error: null, stale: false,
+        loading: false, reload: () => {}, set: () => {} },
+      catalog: view.catalog, levels: ["off", "low", "medium", "high", "xhigh", "max"], all: false, loading: false,
+      harnesses: [], reload: () => {}, lit: false,
+    }));
+  };
+  /** The options of the selector labelled `name`, as `value:text`, the selected one starred. */
+  const options = (html: string, name: string) => {
+    const select = html.slice(html.indexOf(`<select aria-label="${name}"`));
+    return [...select.slice(0, select.indexOf("</select>")).matchAll(/<option value="([^"]*)"( disabled="")?( selected="")?>([^<]*)<\/option>/g)]
+      .map((m) => `${m[1]}:${m[4]}${m[3] ? "*" : ""}`);
+  };
+
+  it("offers what a harness advertises, NyPi's own levels offline, and keeps a saved level outside them", () => {
+    const html = drawCard("worker", { codex: null }, { codex: "max", agy: "medium" });
+    expect(options(html, "codex 思考强度")).toEqual([":执行器默认", "max:max（已配置）*", "low:low", "xhigh:xhigh"]);
+    expect(options(html, "agy 思考强度")).toEqual([":执行器默认", "off:off", "low:low", "medium:medium*", "high:high", "xhigh:xhigh", "max:max"]);
+    // Native's level is the Worker slot's own, with no harness default to fall back to.
+    expect(options(html, "NyPi 内置循环 思考强度")[0]).toBe("off:off");
+    expect(options(html, "NyPi 内置循环 思考强度")).toContain("medium:medium*");
+  });
+
+  it("falls back to the Principal's own level, named, where a harness has none", () => {
+    const html = drawCard("principal", { codex: null }, { codex: null, agy: "low" });
+    expect(options(html, "codex 思考强度")[0]).toBe(":与内置循环相同（high）*");
+    expect(options(html, "agy 思考强度")).toContain("low:low*");
+  });
+
+  it("says when the chosen model's id fixes the level", () => {
+    expect(drawCard("principal", { codex: "model-c-xhigh" }, { codex: "low" })).toContain("模型 ID 已固定 xhigh，此项暂不生效");
+    expect(drawCard("principal", { codex: "model-c" }, { codex: "low" })).not.toContain("已固定");
+  });
+
+  it("has no plane-wide level below the rows", () => {
+    const html = drawCard("worker", {}, {});
+    expect(html).not.toContain("内置循环思考强度");
+    expect(html.match(/思考强度<\/span>/g)).toHaveLength(3);
+  });
 });
 
 describe("a prompt's row", () => {

@@ -506,7 +506,8 @@ she hands the work over.
 **Principal and Worker executors.** In Settings → Models, each plane has its own ordered list.
 Move an executor up or down to set priority, add it to enable it, or remove it to disable it.
 The next activation or task reads the saved order. Running work keeps its session. Each coding
-agent can use a different model in each plane. Opening Settings or returning to its tab reloads the saved order and requests a fresh model list
+agent can use a different model and thinking level in each plane: every row has its own **思考强度** beside its
+model. Opening Settings or returning to its tab reloads the saved order and requests a fresh model list
 from each local harness in an empty folder. **Refresh** repeats the handshake. This checks
 session access and advertised IDs without sending a model prompt. A provider can still refuse
 a later request because of quota. A disconnected harness keeps its saved model. When a harness cannot supply a list, enter a model ID or clear it to use the harness default.
@@ -517,16 +518,25 @@ The Principal uses its own tools and the harness’s native tools in the local f
   "principal": {
     "runnerOrder": ["agy", "codex"],
     "runnerModels": { "agy": "gemini-4-neon", "codex": null },
+    "runnerThinking": { "codex": "xhigh" },
     "fallbackCooldownSeconds": 300,
     "thinking": "high"
   },
   "tasks": {
     "runnerOrder": ["codex", "agy"],
-    "codex": { "model": null },
+    "codex": { "model": null, "thinking": "medium" },
     "agy": { "model": "gemini-4-neon" }
   }
 }
 ```
+
+**Thinking levels per executor** (D219). On the Principal, `principal.runnerThinking.<name>` sets one harness's level;
+without one (as for agy above) it uses `principal.thinking`, which is also native's level. On the Worker,
+`tasks.agy.thinking`, `tasks.codex.thinking`, or `tasks.acpAgents.<name>.thinking` sets it; without one the harness
+picks its own, and native uses `defaultThinking`. Settings lists the levels each harness offered on this visit (for
+Codex, the efforts of its current model), or NyPi's own levels while it is offline; a session sets the nearest level
+the harness offers. A model id that names its level, such as agy's `gemini-4-neon-xhigh`, keeps that level whatever
+the row says, and the row says so. Both keys are yours alone: a trusted project folder cannot set them.
 
 Both optional `runnerOrder` arrays take one or more unique names from `agy`, `codex`,
 `tasks.acpAgents`, and `native`. The example excludes native execution for the Principal and pooled Workers.

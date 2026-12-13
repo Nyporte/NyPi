@@ -817,6 +817,13 @@ pub enum Action {
         runner: String,
         model: Option<String>,
     },
+    /// A harness's thinking level on one plane (decision D219); None clears it, to the
+    /// Principal's own level or the harness's default. Native's is `SetThinking`'s.
+    SetRunnerThinking {
+        role: RunnerRole,
+        runner: String,
+        level: Option<String>,
+    },
     /// Save the user's version of a prompt.
     SavePrompt {
         name: String,

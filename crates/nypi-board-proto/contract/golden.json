@@ -950,6 +950,8 @@
     },
     { "action": "setRunnerOrder", "role": "worker", "expectedOrder": ["agy"], "order": ["codex", "agy"] },
     { "action": "setRunnerModel", "role": "principal", "runner": "agy", "model": "model-c" },
+    { "action": "setRunnerThinking", "role": "principal", "runner": "codex", "level": "xhigh" },
+    { "action": "setRunnerThinking", "role": "worker", "runner": "agy", "level": null },
     {
       "action": "savePrompt",
       "name": "chat",
@@ -1470,8 +1472,8 @@
     }
   ],
   "RunnerRole": ["principal","worker"],
-  "HarnessModels": [{"state":"ready","models":["model-c"],"account":{"signedIn":true,"unavailable":"quota","primaryUsedPercent":100,"secondaryUsedPercent":12}},{"state":"unavailable","detail":"offline","unavailable":"signedOut"}],
-  "RunnerCatalog": [{"agents":{"agy":{"state":"ready","models":["model-c"]}}}],
+  "HarnessModels": [{"state":"ready","models":["model-c","model-c-xhigh"],"levels":["low","medium","high","xhigh"],"pinned":{"model-c-xhigh":"xhigh"},"account":{"signedIn":true,"unavailable":"quota","primaryUsedPercent":100,"secondaryUsedPercent":12}},{"state":"unavailable","detail":"offline","unavailable":"signedOut"}],
+  "RunnerCatalog": [{"agents":{"agy":{"state":"ready","models":["model-c"],"levels":[],"pinned":{}}}}],
   "SettingsView": [
     {
       "models": [
@@ -1526,8 +1528,8 @@
           "edited": false
         }
       ],
-      "principal": {"order":["agy"],"models":{"agy":"model-c"}},
-      "worker": {"order":["codex","agy"],"models":{"codex":null}},
+      "principal": {"order":["agy"],"models":{"agy":"model-c"},"thinking":{"agy":"xhigh","codex":null}},
+      "worker": {"order":["codex","agy"],"models":{"codex":null},"thinking":{"codex":"low","agy":null}},
       "globalReview": {
         "enabled": true,
         "quietMinutes": 10,
@@ -1540,8 +1542,8 @@
       "catalog": [],
       "levels": [],
       "prompts": [],
-      "principal": {"order":["agy"],"models":{"agy":"model-c"}},
-      "worker": {"order":["codex","agy"],"models":{"codex":null}},
+      "principal": {"order":["agy"],"models":{"agy":"model-c"},"thinking":{"agy":"xhigh","codex":null}},
+      "worker": {"order":["codex","agy"],"models":{"codex":null},"thinking":{"codex":"low","agy":null}},
       "globalReview": {
         "enabled": false,
         "quietMinutes": 10,

@@ -1,5 +1,7 @@
 // The board owns routing. The same editor orders the executors of either plane and shows the
-// models advertised by the hub device on this visit, keeping saved choices through outages.
+// models and thinking levels advertised by the hub device on this visit, keeping saved choices
+// through outages. Every row sets its own level (decision D219): a harness's through
+// `setRunnerThinking`, native's through its plane's slot.
 import clsx from "clsx";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -65,6 +67,32 @@ function HarnessModel({ name, chosen, models, manual, busy, probing, save }: Har
   </form>;
 }
 
+interface ThinkingProps {
+  name: string;
+  chosen: string;
+  levels: string[];
+  /** The words for clearing the row's own level; null where the row always has one. */
+  clear: string | null;
+  /** The level the chosen model's id carries, which stands over this choice. */
+  pinned?: string;
+  busy: boolean;
+  save: (level: string | null) => void;
+}
+
+/** One executor's thinking level, beside its model. */
+function Thinking({ name, chosen, levels, clear, pinned, busy, save }: ThinkingProps) {
+  return <label className="min-w-[130px] flex-1">
+    <span className="text-2xs text-ink-3">思考强度</span>
+    <select aria-label={name} className="field mt-1 text-sm" value={chosen} disabled={busy}
+      onChange={(event) => save(event.target.value || null)}>
+      {clear !== null ? <option value="">{clear}</option> : !chosen && <option value="" disabled>默认</option>}
+      {chosen && !levels.includes(chosen) && <option value={chosen}>{chosen}（已配置）</option>}
+      {levels.map((level) => <option key={level} value={level}>{level}</option>)}
+    </select>
+    {pinned && <p className="mt-1 text-xs text-ink-3">模型 ID 已固定 {pinned}，此项暂不生效</p>}
+  </label>;
+}
+
 export function RunnerCard({ role, setting, config, harnesses, probe, catalog, levels, all, loading, reload, lit }: Props) {
   const [saving, setSaving] = useState(false);
   const { order } = config;
@@ -106,6 +134,11 @@ export function RunnerCard({ role, setting, config, harnesses, probe, catalog, l
         const account = fresh?.state === "ready" ? fresh.account : null;
         const refusal = fresh?.state === "unavailable" ? fresh.unavailable : account?.unavailable;
         const fieldName = `${label(name)} 模型`;
+        const thinkingName = `${label(name)} 思考强度`;
+        // Offline, NyPi's own levels: the session sets the nearest one the harness offers.
+        const offeredLevels = discovery?.state === "ready" && discovery.levels.length ? discovery.levels : levels;
+        const pinned = discovery?.state === "ready" && chosen ? discovery.pinned[chosen] : undefined;
+        const planeLevel = setting.thinking ? `与内置循环相同（${setting.thinking}）` : "与内置循环相同";
         const nativeModel = native && chosen ? catalog.find((model) => model.reference === chosen) : undefined;
         const status = native ? (nativeModel ? (nativeModel.ready ? "直连 API · 已配置密钥" : "直连 API · 缺少密钥") : "直连模型 API") : probe.loading ? "正在探测…" : probe.error ? "探测失败" :
           refusal ? HARNESS_UNAVAILABLE[refusal] : fresh?.state === "ready" ? `已连接 · ${models.length} 个模型` : "无法连接";
@@ -135,6 +168,11 @@ export function RunnerCard({ role, setting, config, harnesses, probe, catalog, l
           </label> : <HarnessModel name={fieldName} chosen={chosen} models={models} busy={busy} probing={probe.loading}
             manual={(!probe.loading || !!probe.data || !!probe.error) && (!!probe.error || !models.length)}
             save={(id) => save({ action: "setRunnerModel", role, runner: name, model: id || null })} />}
+          {native ? setting.thinkingKey && <Thinking name={thinkingName} chosen={setting.thinking ?? ""} levels={levels}
+            clear={null} busy={busy} save={(level) => { if (level) void save({ action: "setThinking", key: setting.thinkingKey!, level }); }} />
+            : <Thinking name={thinkingName} chosen={config.thinking[name] ?? ""} levels={offeredLevels} pinned={pinned}
+              clear={role === "principal" ? planeLevel : "执行器默认"} busy={busy}
+              save={(level) => void save({ action: "setRunnerThinking", role, runner: name, level })} />}
           <div className="flex gap-1">
             <button type="button" className="chip" aria-label={`上移 ${label(name)}`} disabled={busy || !index} onClick={() => move(index, -1)}><ArrowUp size={15} /></button>
             <button type="button" className="chip" aria-label={`下移 ${label(name)}`} disabled={busy || index === order.length - 1} onClick={() => move(index, 1)}><ArrowDown size={15} /></button>
@@ -148,13 +186,6 @@ export function RunnerCard({ role, setting, config, harnesses, probe, catalog, l
         <select className="field mt-1 text-sm" value="" disabled={busy} onChange={(event) => void setOrder([...order, event.target.value])}>
           <option value="" disabled>选择执行器</option>
           {available.map((name) => <option key={name} value={name} disabled={harnesses.some((h) => h.name === name && h.readiness === "disabled")}>{label(name)}</option>)}
-        </select>
-      </label>}
-      {setting.thinkingKey && <label className="text-xs text-ink-2">{role === "worker" ? "内置循环思考强度" : "思考强度"}
-        <select className="field mt-1 text-sm" value={setting.thinking ?? ""} disabled={busy}
-          onChange={(event) => void save({ action: "setThinking", key: setting.thinkingKey!, level: event.target.value })}>
-          {!setting.thinking && <option value="" disabled>默认</option>}
-          {levels.map((level) => <option key={level}>{level}</option>)}
         </select>
       </label>}
       <button type="button" className="chip" onClick={probe.reload} disabled={probe.loading}>重新探测</button>

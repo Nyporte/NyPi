@@ -333,6 +333,8 @@ pub struct PrincipalSettings {
     pub runner_order: Option<Vec<WorkerRunner>>,
     /// Each harness has its own model namespace. Null explicitly chooses the harness default.
     pub runner_models: std::collections::BTreeMap<String, Option<String>>,
+    /// Each harness's own thinking level on this plane (decision D219). Absent or null: `thinking`.
+    pub runner_thinking: std::collections::BTreeMap<String, Option<String>>,
     /// Append native to the legacy single-runner policy when explicitly enabled.
     pub fallback_to_native: bool,
     /// How long the agent is left alone after it failed, so an outage does not slow every
@@ -359,6 +361,7 @@ impl Default for PrincipalSettings {
             runner: WorkerRunner::Acp("agy".into()),
             runner_order: None,
             runner_models: Default::default(),
+            runner_thinking: Default::default(),
             fallback_to_native: false,
             fallback_cooldown_seconds: 300,
             acp_model: None,
@@ -386,6 +389,13 @@ impl PrincipalSettings {
             .get(name)
             .cloned()
             .unwrap_or_else(|| (self.legacy_runner(tasks).name() == name).then(|| self.acp_model.clone()).flatten())
+    }
+
+    /// The level the user wrote for harness `name` on this plane, as written; None leaves it to
+    /// `thinking`, the plane's own.
+    pub fn thinking_for(&self, name: &str) -> Option<String> {
+        let written = self.runner_thinking.get(name)?.as_deref()?.trim();
+        (!written.is_empty()).then(|| written.to_string())
     }
 
     fn legacy_runner(&self, tasks: &TaskSettings) -> WorkerRunner {

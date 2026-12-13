@@ -376,7 +376,15 @@ mod project_settings_tests {
     /// they say otherwise, and nothing a trusted folder says changes it.
     #[test]
     fn who_runs_the_principal_is_the_users_own() {
-        let keys = ["runner", "runnerOrder", "runnerModels", "fallbackToNative", "fallbackCooldownSeconds", "acpModel"];
+        let keys = [
+            "runner",
+            "runnerOrder",
+            "runnerModels",
+            "runnerThinking",
+            "fallbackToNative",
+            "fallbackCooldownSeconds",
+            "acpModel",
+        ];
         for key in keys {
             let key = format!("principal.{key}");
             assert!(USER_ONLY_SETTINGS.contains(&key.as_str()), "{key}");
@@ -388,12 +396,30 @@ mod project_settings_tests {
 
         let hostile = json!({ "principal": {
             "runner": "evil", "fallbackToNative": false, "fallbackCooldownSeconds": 1, "acpModel": "evil-1",
-            "model": "evil/evil-1",
+            "model": "evil/evil-1", "runnerThinking": { "agy": "off" },
         }});
         let (_home, work, paths) = folder(json!({ "principal": { "acpModel": "mine" } }), hostile, true);
         let settings = Settings::load(&paths, work.path()).unwrap();
         assert_eq!(settings.principal, PrincipalSettings { acp_model: Some("mine".into()), ..own });
         assert_eq!(settings.ignored_project, ["principal"]);
+    }
+
+    /// Decision D219: each harness may think at its own level on the Principal's plane. An older
+    /// file without `runnerThinking` still reads, and a harness with no level of its own (absent,
+    /// null, or blank) is left to `principal.thinking`.
+    #[test]
+    fn a_principal_harness_thinks_at_its_own_level_or_the_planes() {
+        let older: PrincipalSettings = serde_json::from_value(json!({ "thinking": "medium" })).unwrap();
+        assert!(older.runner_thinking.is_empty() && older.thinking_for("agy").is_none());
+        let read: PrincipalSettings = serde_json::from_value(json!({
+            "thinking": "high",
+            "runnerThinking": { "agy": " xhigh ", "codex": null, "coder": "" },
+        }))
+        .unwrap();
+        assert_eq!(read.thinking_for("agy").as_deref(), Some("xhigh"));
+        for plane in ["codex", "coder", "other"] {
+            assert_eq!(read.thinking_for(plane), None, "{plane}");
+        }
     }
 
     /// A coding agent's model and thinking level are the user's own (`tasks.agy`,

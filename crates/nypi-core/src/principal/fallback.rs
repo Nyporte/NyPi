@@ -185,8 +185,7 @@ impl Runner {
                 } else {
                     profile.mcp_transport
                 },
-                model: principal.model_for(name, &settings.tasks),
-                thinking,
+                wants: crate::acp_worker::SessionWants::for_principal(name, &settings, thinking),
                 tools: agent.config.tools.iter().map(|tool| tool.definition()).collect(),
             };
             engines.push_back(Engine::Acp(Box::new(Acp { plan, fallback })));

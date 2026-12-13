@@ -96,6 +96,7 @@ pub const USER_ONLY_SETTINGS: &[&str] = &[
     "principal.runner",
     "principal.runnerOrder",
     "principal.runnerModels",
+    "principal.runnerThinking",
     "principal.fallbackToNative",
     "principal.fallbackCooldownSeconds",
     "principal.acpModel",

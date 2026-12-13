@@ -417,10 +417,10 @@ older story's reply is read for it in one place, in core).
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
 verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks),
 `/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
-and from when a change holds, the models there are, the executor orders and models for Principal and Worker, and every prompt; decisions D106, D137,
+and from when a change holds, the models there are, the executor orders, models, and thinking levels for Principal and Worker, and every prompt; decisions D106, D137,
 D148, changed by the `setModel`, `setThinking`,
-`setRunnerOrder`, `setRunnerModel`, `savePrompt`, and `resetPrompt` actions). Opening Settings also reads
-`/api/settings/runners` with the same-origin `x-nypi-probe: models` header for a fresh session model catalog. The live stream `/api/live` takes `chat=1` (a full `chat` followed by `chatTurns` carrying changed turns and removed ids) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
+`setRunnerOrder`, `setRunnerModel`, `setRunnerThinking`, `savePrompt`, and `resetPrompt` actions). Opening Settings also reads
+`/api/settings/runners` with the same-origin `x-nypi-probe: models` header for a fresh session's models and thinking levels. The live stream `/api/live` takes `chat=1` (a full `chat` followed by `chatTurns` carrying changed turns and removed ids) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
 (`Report::Committed`, decisions D122, D127), and looks at them itself every 30 seconds inside the hub, or every five on
 its own, for what came without a word. `/api/chat` gives up to 200 recent turns plus any earlier unanswered, undismissed decisions and `/api/traces` at most 2,000

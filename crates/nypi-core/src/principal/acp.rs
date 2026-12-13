@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use nypi_agent::{Agent, AgentEvent, EventSink, RunScope, ToolOutput};
-use nypi_ai::{ContentBlock, Message, StopReason, ThinkingLevel, ToolCall, ToolDefinition, Usage};
+use nypi_ai::{ContentBlock, Message, StopReason, ToolCall, ToolDefinition, Usage};
 use nypi_node::proto::FabricTransport;
 use nypi_node::{FabricIncoming, fabric_mcp::FabricEndpoint};
 use nypi_vault::secrets::LiveScrubber;
@@ -51,10 +51,9 @@ pub(super) struct Plan {
     pub(super) logs: super::journal::Logs,
     pub(super) startup: Duration,
     pub(super) transport: FabricTransport,
-    /// This harness's model selection on the Principal plane.
-    pub(super) model: Option<String>,
-    /// The Principal's slot's level (`principal.thinking`), set as far as the agent offers levels.
-    pub(super) thinking: ThinkingLevel,
+    /// This harness's model and thinking level on the Principal's plane (decisions D170, D219),
+    /// read at admission, set as far as the agent offers them.
+    pub(super) wants: SessionWants,
     pub(super) tools: Vec<ToolDefinition>,
 }
 
@@ -69,17 +68,6 @@ impl Plan {
                 None,
                 &self.inspector,
             );
-        }
-    }
-
-    fn wants(&self) -> SessionWants {
-        SessionWants {
-            model: self.model.clone(),
-            model_setting: format!("principal.runnerModels.{}", self.agent),
-            thinking: Some(self.thinking),
-            thinking_setting: "principal.thinking".into(),
-            thinking_by_default: true,
-            unreadable: Vec::new(),
         }
     }
 }
@@ -450,7 +438,7 @@ impl AcpSession {
             unmet: Vec::new(),
             retried: opened.passed.len(),
         };
-        let configured = configure(&session.daemon.client, &session.id, &plan.agent, &answer, &plan.wants()).await;
+        let configured = configure(&session.daemon.client, &session.id, &plan.agent, &answer, &plan.wants).await;
         (session.model, session.unmet) = (configured.model, configured.unmet);
         Ok(session)
     }

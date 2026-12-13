@@ -575,6 +575,8 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
                                 let entry = match result {
                                     Ok(probe) => HarnessModels::Ready {
                                         models: probe.models,
+                                        levels: probe.levels,
+                                        pinned: probe.pinned,
                                         account: probe.account.map(|account| nypi_board_proto::HarnessAccount {
                                             signed_in: account.signed_in,
                                             unavailable: account.unavailable.map(super::records::unavailable),
@@ -873,6 +875,15 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 board,
                 off_thread(board, move |board| super::settings::set_runner_model(&board.paths, role, &runner, model))
                     .await,
+            );
+        }
+        Action::SetRunnerThinking { role, runner, level } => {
+            return acted(
+                board,
+                off_thread(board, move |board| {
+                    super::settings::set_runner_thinking(&board.paths, role, &runner, level)
+                })
+                .await,
             );
         }
         Action::SavePrompt { name, text } => {

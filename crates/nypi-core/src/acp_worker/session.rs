@@ -13,6 +13,9 @@
 //! A model named among the option's values is set there, and the thinking level after it. One named
 //! only in the list is set with `session/set_model`; when its id ends in a level the agent offers,
 //! the user chose that level with it, and the thinking setting does not undo it.
+//!
+//! Each plane names a level per harness (decision D219): a task's in its agent's profile
+//! (`tasks.agy.thinking`), the Principal's in `principal.runnerThinking`, else `principal.thinking`.
 
 use std::time::Duration;
 
@@ -20,7 +23,7 @@ use nypi_ai::ThinkingLevel;
 use serde_json::{Value, json};
 
 use crate::acp::{AcpClient, RequestError};
-use crate::config::AcpAgentSettings;
+use crate::config::{AcpAgentSettings, Settings};
 
 /// How long an agent may take to end a prompt after it was asked to cancel it, before its session
 /// is given up: a task's and the Principal's alike.
@@ -142,15 +145,8 @@ impl SessionWants {
             "agy" | "codex" => format!("tasks.{name}"),
             other => format!("tasks.acpAgents.{other}"),
         };
-        let named =
-            |text: &Option<String>| text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
-        let written = named(&profile.thinking);
-        let thinking = written.as_deref().and_then(|level| ThinkingLevel::parse(&level.to_ascii_lowercase()));
         let thinking_setting = format!("{at}.thinking");
-        let unreadable = match (&written, thinking) {
-            (Some(written), None) => vec![format!("{thinking_setting}: {written} is not a thinking level")],
-            _ => Vec::new(),
-        };
+        let (thinking, unreadable) = level_of(named(&profile.thinking), &thinking_setting);
         SessionWants {
             model: named(&profile.model),
             model_setting: format!("{at}.model"),
@@ -159,6 +155,41 @@ impl SessionWants {
             thinking_by_default: false,
             unreadable,
         }
+    }
+
+    /// What a Principal's activation asks of the agent `name` (decisions D170, D219): its model in
+    /// `principal.runnerModels`, its level in `principal.runnerThinking`, and without one the
+    /// plane's own `plane` (`principal.thinking`), which an agent that offers no levels is left
+    /// without a word.
+    pub fn for_principal(name: &str, settings: &Settings, plane: ThinkingLevel) -> SessionWants {
+        let principal = &settings.principal;
+        let own_setting = format!("principal.runnerThinking.{name}");
+        let (own, unreadable) = level_of(principal.thinking_for(name), &own_setting);
+        let (thinking, thinking_setting, thinking_by_default) = match own {
+            Some(level) => (level, own_setting, false),
+            None => (plane, "principal.thinking".to_string(), true),
+        };
+        SessionWants {
+            model: principal.model_for(name, &settings.tasks),
+            model_setting: format!("principal.runnerModels.{name}"),
+            thinking: Some(thinking),
+            thinking_setting,
+            thinking_by_default,
+            unreadable,
+        }
+    }
+}
+
+fn named(text: &Option<String>) -> Option<String> {
+    text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+}
+
+/// A level as the user wrote it at `setting`, and what is said when NyPi does not know it.
+fn level_of(written: Option<String>, setting: &str) -> (Option<ThinkingLevel>, Vec<String>) {
+    let level = written.as_deref().and_then(|level| ThinkingLevel::parse(&level.to_ascii_lowercase()));
+    match (written, level) {
+        (Some(written), None) => (None, vec![format!("{setting}: {written} is not a thinking level")]),
+        _ => (level, Vec::new()),
     }
 }
 
@@ -205,7 +236,7 @@ pub(crate) async fn configure(
                 }
             };
             match set {
-                Ok(()) => pinned = offer.levels().iter().any(|level| wanted.ends_with(&format!("-{level}"))),
+                Ok(()) => pinned = offer.pinned(wanted).is_some(),
                 Err(error) => unmet.push(format!("{setting} {wanted}: {error}")),
             }
         } else {
@@ -244,12 +275,53 @@ async fn set_option(client: &AcpClient, id: &str, option: &Value, value: &str) -
     client.request("session/set_config_option", params).await
 }
 
-/// Return the same model ids that session configuration can select, without prompting the agent.
+/// What a fresh session offers to choose, read without prompting the agent (decisions D170, D219).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Discovered {
+    /// The model ids session configuration can select: the model option's values, then the list's.
+    pub(crate) models: Vec<String>,
+    /// The thinking levels it offers that NyPi can ask for, lowest first.
+    pub(crate) levels: Vec<String>,
+    /// A listed model whose id carries a level it offers, and that level: `configure` keeps it
+    /// over any thinking setting.
+    pub(crate) pinned: std::collections::BTreeMap<String, String>,
+}
+
+impl Discovered {
+    fn of(answer: &Value) -> Discovered {
+        let offer = Offer::of(answer);
+        let mut models = offer.option("model").map(offered).unwrap_or_default();
+        let options = models.clone();
+        for id in &offer.available {
+            if !models.contains(id) {
+                models.push(id.clone());
+            }
+        }
+        let offered_levels = offer.levels();
+        let levels = ThinkingLevel::ALL
+            .iter()
+            .map(|level| level.as_str())
+            .filter(|level| offered_levels.iter().any(|offered| offered == level))
+            .map(str::to_string)
+            .collect();
+        // Only a model set by `session/set_model` keeps the level its id names (`configure`).
+        let pinned = offer
+            .available
+            .iter()
+            .filter(|id| !options.contains(id))
+            .filter_map(|id| Some((id.clone(), offer.pinned(id)?)))
+            .collect();
+        Discovered { models, levels, pinned }
+    }
+}
+
+/// Return the same model ids and levels that session configuration can select, without prompting
+/// the agent.
 pub(super) async fn discover_models(
     client: &AcpClient,
     name: &str,
     cwd: &std::path::Path,
-) -> Result<Vec<String>, RequestError> {
+) -> Result<Discovered, RequestError> {
     handshake(client, name).await?;
     let opened = new_session(client, json!({"cwd": cwd, "mcpServers": []})).await?;
     if opened.answer["sessionId"].as_str().filter(|id| !id.is_empty()).is_none() {
@@ -259,14 +331,7 @@ pub(super) async fn discover_models(
             message: "harness opened a session without an id".into(),
         });
     }
-    let offer = Offer::of(&opened.answer);
-    let mut ids = offer.option("model").map(offered).unwrap_or_default();
-    for id in offer.available {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
+    Ok(Discovered::of(&opened.answer))
 }
 
 /// What the session offers and is set to, as far as it is known.
@@ -303,6 +368,11 @@ impl Offer {
 
     fn levels(&self) -> Vec<String> {
         self.option("thought_level").map(offered).unwrap_or_default()
+    }
+
+    /// The offered level a model's id ends in (`gemini-4-neon-xhigh`), when it ends in one.
+    fn pinned(&self, model: &str) -> Option<String> {
+        self.levels().into_iter().find(|level| model.ends_with(&format!("-{level}")))
     }
 
     /// `option` was set to `value`; `said` is the agent's answer, which holds every option as it
@@ -567,8 +637,9 @@ mod tests {
                 }
                 _ => panic!("unexpected discovery request {method}"),
             });
-            let ids = discover_models(&client, "test", std::path::Path::new("/")).await.unwrap();
-            assert_eq!(ids, ["gemini-4-neon", "gemini-3.8-flash", last]);
+            let found = discover_models(&client, "test", std::path::Path::new("/")).await.unwrap();
+            assert_eq!(found.models, ["gemini-4-neon", "gemini-3.8-flash", last]);
+            assert_eq!(found.levels, ["low", "medium", "high", "xhigh"]);
             assert_eq!(heard.lock().unwrap().len(), 2);
         }
     }
@@ -742,6 +813,61 @@ mod tests {
         assert_eq!((wants.model, wants.thinking), (None, None));
         assert_eq!(wants.unreadable, ["tasks.acpAgents.coder.thinking: hard is not a thinking level"]);
         assert_eq!(SessionWants::for_task("agy", &AcpAgentSettings::agy()).model, None);
+    }
+
+    /// Decision D219: the Principal's harness thinks at its own level when the user gave it one,
+    /// and at the plane's otherwise, which an agent without levels is left without a word.
+    #[test]
+    fn a_principal_harness_takes_its_own_level_or_the_planes() {
+        let mut settings: Settings = serde_json::from_value(json!({ "principal": {
+            "runnerModels": { "codex": "gpt-test" },
+            "runnerThinking": { "codex": "Low", "coder": "hard" },
+        }}))
+        .unwrap();
+        let own = SessionWants::for_principal("codex", &settings, ThinkingLevel::High);
+        assert_eq!(
+            (own.model.as_deref(), own.thinking, own.thinking_setting.as_str(), own.thinking_by_default),
+            (Some("gpt-test"), Some(ThinkingLevel::Low), "principal.runnerThinking.codex", false)
+        );
+        assert_eq!(own.model_setting, "principal.runnerModels.codex");
+        let plane = SessionWants::for_principal("agy", &settings, ThinkingLevel::High);
+        assert_eq!(
+            (plane.thinking, plane.thinking_setting.as_str(), plane.thinking_by_default),
+            (Some(ThinkingLevel::High), "principal.thinking", true)
+        );
+        let unread = SessionWants::for_principal("coder", &settings, ThinkingLevel::Medium);
+        assert_eq!((unread.thinking, unread.thinking_by_default), (Some(ThinkingLevel::Medium), true));
+        assert_eq!(unread.unreadable, ["principal.runnerThinking.coder: hard is not a thinking level"]);
+        settings.principal.runner_thinking.clear();
+        assert_eq!(
+            SessionWants::for_principal("codex", &settings, ThinkingLevel::Xhigh).thinking,
+            Some(ThinkingLevel::Xhigh)
+        );
+    }
+
+    /// A settings visit sees the levels a fresh session offers that NyPi can ask for, in NyPi's
+    /// order, and which listed models carry their own level, as `configure` would keep it.
+    #[test]
+    fn discovery_reports_the_offered_levels_and_the_models_that_pin_one() {
+        let found = Discovered::of(&agy_session());
+        assert_eq!(found.models[..3], ["gemini-4-neon", "gemini-3.8-flash", "gemini-4-neon-high"]);
+        assert_eq!(found.levels, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(found.pinned.get("gemini-4-neon-xhigh").map(String::as_str), Some("xhigh"));
+        assert_eq!(found.pinned.get("gemini-3.8-flash-medium").map(String::as_str), Some("medium"));
+        assert!(!found.pinned.contains_key("gemini-4-neon"), "an option's value takes the level beside it");
+        // Codex's effort option, as its adapter answers `session/new`: one it does not know is left out.
+        let codex = json!({
+            "models": { "currentModelId": "gpt-test", "availableModels": [{ "modelId": "gpt-test" }] },
+            "configOptions": [{ "id": "effort", "category": "thought_level", "currentValue": "medium",
+                "options": [{ "value": "none" }, { "value": "xhigh" }, { "value": "low" }, { "value": "medium" }] }],
+        });
+        let found = Discovered::of(&codex);
+        assert_eq!(
+            (found.models, found.levels),
+            (vec!["gpt-test".to_string()], vec!["low", "medium", "xhigh"].into_iter().map(String::from).collect())
+        );
+        assert!(found.pinned.is_empty());
+        assert_eq!(Discovered::of(&json!({})), Discovered::default());
     }
 
     #[test]
