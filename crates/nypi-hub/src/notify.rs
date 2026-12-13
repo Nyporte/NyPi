@@ -552,12 +552,39 @@ async fn desktop(home: &Path, title: &str, text: &str) -> anyhow::Result<()> {
 
 /// Whether this process is a test binary (decision D159): this crate's own (`cfg!(test)`), or
 /// one cargo built for another crate's tests, unit or integration, which reach this code as a
-/// dependency compiled without `cfg(test)`. A `nypi` that was installed or started with
-/// `cargo run` is neither.
+/// dependency compiled without `cfg(test)`, a doctest, or a program a test started
+/// (`test_context`). A `nypi` that was installed or started with `cargo run` is none of these.
 fn under_test() -> bool {
-    static UNDER_TEST: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::current_exe().is_ok_and(|exe| built_for_tests(&exe)));
+    static UNDER_TEST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let exe = std::env::current_exe().ok();
+        test_context(exe.as_deref(), |name| std::env::var_os(name))
+    });
     cfg!(test) || *UNDER_TEST
+}
+
+/// Whether a process run as `exe` with the environment `env` is a test's, by facts alone (so
+/// tests can try every case without changing their own environment): a test binary cargo built
+/// (`built_for_tests`), a doctest rustdoc built (`built_for_doctest`), a program started under
+/// a test that cargo gives a scratch folder (`CARGO_TARGET_TMPDIR` set and not empty: an
+/// integration test running `CARGO_BIN_EXE_nypi` hands it down), or one asked outright to show
+/// no desktop notice (`NYPI_NO_DESKTOP_NOTIFY=1`). `cargo run` sets none of them.
+fn test_context(exe: Option<&Path>, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let built = exe.is_some_and(|exe| built_for_tests(exe) || built_for_doctest(exe));
+    let scratch = env("CARGO_TARGET_TMPDIR").is_some_and(|dir| !dir.is_empty());
+    let asked = env("NYPI_NO_DESKTOP_NOTIFY").is_some_and(|value| value == "1");
+    built || scratch || asked
+}
+
+/// Whether `exe` is a doctest rustdoc built: `rust_out`, in a `rustdoctest…` folder of its own
+/// unless the doctests are kept elsewhere.
+fn built_for_doctest(exe: &Path) -> bool {
+    let named = exe.file_stem().is_some_and(|stem| stem == "rust_out");
+    let in_scratch = exe
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::file_name)
+        .any(|dir| dir.to_str().is_some_and(|dir| dir.starts_with("rustdoctest")));
+    named || in_scratch
 }
 
 /// Whether `exe` is where cargo puts a test binary: `deps/<crate>-<16 hex digits>`, beside the
@@ -1095,6 +1122,29 @@ mod tests {
         ] {
             assert!(!built_for_tests(Path::new(program)), "{program} is a program");
         }
+    }
+
+    /// P2-14: what else is a test's (a doctest, a program an integration test started, one asked
+    /// to show no notice), told by facts handed in, never by changing this process's environment;
+    /// a program started on its own, `cargo run` included, still shows notices.
+    #[test]
+    fn subprocesses_of_tests_and_doctests_are_told_apart_from_the_program() {
+        use std::ffi::OsString;
+        let none = |_: &str| None::<OsString>;
+        let with =
+            |key: &'static str, value: &'static str| move |name: &str| (name == key).then(|| OsString::from(value));
+        let program = Some(Path::new("/work/target/debug/nypi"));
+        assert!(!test_context(program, none), "the program, as cargo run starts it");
+        assert!(!test_context(Some(Path::new("/opt/nypi/bin/nypi")), none));
+        assert!(!test_context(None, none), "an executable that cannot be named is no test by itself");
+        assert!(test_context(Some(Path::new("/work/target/debug/deps/cli_flow-0123456789abcdef")), none));
+        assert!(test_context(Some(Path::new("/tmp/rustdoctestAbC123/rust_out")), none), "a doctest");
+        assert!(test_context(Some(Path::new("/work/doctests/src_lib_rs_10_0/rust_out")), none), "a kept doctest");
+        assert!(test_context(program, with("CARGO_TARGET_TMPDIR", "/work/target/tmp")), "under an integration test");
+        assert!(!test_context(program, with("CARGO_TARGET_TMPDIR", "")), "set but empty");
+        assert!(test_context(program, with("NYPI_NO_DESKTOP_NOTIFY", "1")));
+        assert!(!test_context(program, with("NYPI_NO_DESKTOP_NOTIFY", "0")));
+        assert!(!test_context(program, with("NYPI_NO_DESKTOP_NOTIFY", "")));
     }
 
     #[test]

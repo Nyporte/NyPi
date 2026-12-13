@@ -568,9 +568,8 @@ where
         Purpose::Move => {
             moving.store(true, Ordering::SeqCst);
             let moved = super::handover::move_out(remote, &peer, &fingerprint, &mut read, &mut write, via, &stop).await;
+            // `move_out` told the target already, before it let the hub go.
             if let Err(why) = moved {
-                let refusal = nypi_mesh::standby::Said::Abandoned { reason: why.clone() };
-                let _ = tokio::time::timeout(FIRST_WAIT, nypi_mesh::standby::say(&mut write, &refusal)).await;
                 log(&format!("the move to {} did not happen: {why}", peer.name));
             }
         }

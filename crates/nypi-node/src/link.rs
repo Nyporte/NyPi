@@ -119,7 +119,7 @@ where
     });
     // Whatever way serving ends (the link closed, or this future dropped by whoever awaited it),
     // the link stops being current, its writer stops, and the calls' lease starts.
-    let _end = LinkEnd { node: node.clone(), generation, writing, lease };
+    let _end = LinkEnd { node: node.clone(), generation, writing, stopped: stopped.clone(), lease };
     // Use the hub's existing heartbeat. Sampling never interrupts an in-progress frame read.
     let mut last_report = tokio::time::Instant::now();
     let mut reader = BufReader::new(read);
@@ -263,6 +263,9 @@ struct LinkEnd {
     node: Arc<Node>,
     generation: u64,
     writing: tokio::task::JoinHandle<()>,
+    /// The link's `Output::stopped`: cancelled as this drops, so what waits on the link
+    /// (`FabricInFlight`) hears at once, not when the aborted writer is next polled.
+    stopped: tokio_util::sync::CancellationToken,
     lease: Duration,
 }
 
@@ -274,6 +277,7 @@ impl Drop for LinkEnd {
                 *current = None;
             }
         }
+        self.stopped.cancel();
         self.writing.abort();
         // Calls go on for the lease; withdrawn after it unless another link took this one's
         // place. With no runtime left to wait on, nothing can collect them: withdrawn now.
@@ -561,6 +565,10 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool
         }
         Some(Ok(session)) => session,
     };
+    // The hub's answers to this session's Fabric requests come through here, so each is matched
+    // to the request it ends before it reaches the harness's endpoint (`FabricInFlight`).
+    let (answers_in, mut answers) = mpsc::unbounded_channel::<crate::FabricReply>();
+    let mut fabric = FabricInFlight::default();
     {
         let mut sessions = node.acp_sessions.lock().unwrap();
         if stop.is_cancelled() || sessions.get(&id).is_none_or(|session| session.serial() != serial) {
@@ -576,7 +584,7 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool
                 received: 0,
                 mcp_server: session.mcp_server.clone(),
                 tx_lines: session.tx_lines.clone(),
-                tx_fabric: session.tx_fabric.clone(),
+                tx_fabric: answers_in,
                 stop: stop.clone(),
             },
         );
@@ -610,12 +618,30 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool
                     break;
                 }
             },
-            Some(request) = session.rx_fabric.recv() => tell(&node, FromNode::FabricRequest {
-                session_id: id.clone(),
-                req_id: request.req_id,
-                method: request.method,
-                params: request.params,
-            }),
+            Some(request) = session.rx_fabric.recv() => {
+                let req_id = request.req_id.clone();
+                let frame = FromNode::FabricRequest {
+                    session_id: id.clone(),
+                    req_id: request.req_id,
+                    method: request.method,
+                    params: request.params,
+                };
+                // Bound to the link it goes out on. With none up, or one that refuses it, it
+                // never left, and the harness hears so at once rather than wait out
+                // `FABRIC_CALL_TIMEOUT` for an answer nobody will send.
+                let link = node.current.lock().unwrap().clone();
+                match link {
+                    Some(link) if link.send(frame).is_ok() => fabric.sent(req_id, &link),
+                    _ => {
+                        let _ = session.tx_fabric.send((req_id, None, Some(crate::fabric_mcp::not_sent())));
+                    }
+                }
+            }
+            Some(answer) = answers.recv() => {
+                fabric.answered(&answer.0);
+                let _ = session.tx_fabric.send(answer);
+            }
+            lost = fabric.next_lost() => fabric.settle_lost(lost, &mut answers, &session.tx_fabric),
             _ = stop.cancelled() => {
                 closed(&node);
                 break;
@@ -624,6 +650,84 @@ async fn carry_acp(node: Arc<Node>, request: crate::AcpOpenRequest, replay: bool
     }
     forget_acp(&node, &id, serial);
     drop(session);
+}
+
+/// One session's Fabric requests the hub has not answered, each bound to the link it went out on
+/// (`Output::stopped`). When that link ends first the request's outcome is unknown: it is
+/// answered so (`fabric_mcp::outcome_unknown`) as soon as the link is gone, never sent again,
+/// and a late answer is dropped by the endpoint. A watch is ended when its answer comes, and
+/// all of them with the session, so none outlives what it waits for.
+#[derive(Default)]
+struct FabricInFlight {
+    /// Waiting requests, with the watch on their link.
+    waiting: std::collections::HashMap<String, tokio::task::AbortHandle>,
+    /// Each yields its request's id when the link it went out on ends.
+    lost: tokio::task::JoinSet<String>,
+}
+
+impl FabricInFlight {
+    fn sent(&mut self, req_id: String, link: &Output) {
+        let (stopped, id) = (link.stopped.clone(), req_id.clone());
+        let watch = self.lost.spawn(async move {
+            stopped.cancelled().await;
+            id
+        });
+        self.waiting.insert(req_id, watch);
+    }
+
+    fn answered(&mut self, req_id: &str) {
+        if let Some(watch) = self.waiting.remove(req_id) {
+            watch.abort();
+        }
+    }
+
+    /// The next request still waiting whose link ended. Never ready while none waits.
+    async fn next_lost(&mut self) -> String {
+        loop {
+            match self.lost.join_next().await {
+                Some(Ok(req_id)) if self.waiting.remove(&req_id).is_some() => return req_id,
+                // Answered (its watch aborted) or already said lost.
+                Some(_) => continue,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Answer the harness for `lost` (from `next_lost`) and every other request whose link ended.
+    /// An answer read before the link ended is queued already: it is delivered first, and only
+    /// what is still unanswered is said to be uncertain, `lost` included unless its own answer
+    /// was among those queued (each request is answered once).
+    fn settle_lost(
+        &mut self,
+        lost: String,
+        answers: &mut mpsc::UnboundedReceiver<crate::FabricReply>,
+        harness: &mpsc::UnboundedSender<crate::FabricReply>,
+    ) {
+        let mut lost = Some(lost);
+        while let Ok(answer) = answers.try_recv() {
+            if lost.as_ref() == Some(&answer.0) {
+                lost = None;
+            }
+            self.answered(&answer.0);
+            let _ = harness.send(answer);
+        }
+        for req_id in lost.into_iter().chain(self.take_lost()) {
+            let _ = harness.send((req_id, None, Some(crate::fabric_mcp::outcome_unknown())));
+        }
+    }
+
+    /// Every other request still waiting whose link has ended too (they share it, usually).
+    fn take_lost(&mut self) -> Vec<String> {
+        let mut lost = Vec::new();
+        while let Some(joined) = self.lost.try_join_next() {
+            if let Ok(req_id) = joined
+                && self.waiting.remove(&req_id).is_some()
+            {
+                lost.push(req_id);
+            }
+        }
+        lost
+    }
 }
 
 #[cfg(test)]
@@ -974,6 +1078,179 @@ mod tests {
         }
         assert_eq!(killed.load(Ordering::SeqCst), 2);
         assert!(node.acp_sessions.lock().unwrap().is_empty());
+    }
+
+    /// A Fabric call to the endpoint at `server`, as a harness makes it: the whole HTTP answer.
+    fn fabric_call(server: &Value, id: u32) -> tokio::task::JoinHandle<String> {
+        let url = server["url"].as_str().unwrap().to_string();
+        let bearer = server["headers"][0]["value"].as_str().unwrap().to_string();
+        tokio::spawn(async move {
+            let address = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"nypi_write"}}}}"#);
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer
+        })
+    }
+
+    /// P1-16: a Fabric call is bound to the link it went out on. When that link drops before the
+    /// hub answers, the harness hears within seconds that the outcome is unknown (the request is
+    /// never sent again); with no link up at all, it hears at once that nothing was sent. A late
+    /// answer on the next link is dropped, and the session's next call is answered as usual.
+    #[tokio::test]
+    async fn a_fabric_call_never_waits_on_a_link_that_is_gone() {
+        let killed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node = Node::this_computer().named("vps").with_harnesses(Arc::new(EchoHost { killed: killed.clone() }));
+        let node = Arc::new(node);
+        let link = |node: &Arc<Node>| {
+            let (hub, device) = tokio::io::duplex(1 << 16);
+            let (read, write) = tokio::io::split(device);
+            tokio::spawn(serve_with_lease(node.clone(), read, write, Duration::from_secs(60)));
+            let (from_node, to_node) = tokio::io::split(hub);
+            (to_node, BufReader::new(from_node).lines())
+        };
+        async fn say(to_node: &mut (impl AsyncWrite + Unpin), message: ToNode) {
+            to_node.write_all(format!("{}\n", serde_json::to_string(&message).unwrap()).as_bytes()).await.unwrap();
+        }
+        async fn next(heard: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> FromNode {
+            let line = tokio::time::timeout(Duration::from_secs(5), heard.next_line()).await.unwrap();
+            serde_json::from_str::<FromNode>(&line.unwrap().unwrap()).unwrap()
+        }
+        let (mut to_node, mut heard) = link(&node);
+        assert!(matches!(next(&mut heard).await, FromNode::Hello { .. }));
+        let open = ToNode::AcpOpen {
+            replay: true,
+            id: "a-1".into(),
+            agent: "echo".into(),
+            cwd: "/srv/app".into(),
+            task: None,
+            fabric_server_name: Some("nypi_0a1b2c3d".into()),
+            fabric_transport: Some(nypi_node_proto::FabricTransport::Http),
+        };
+        say(&mut to_node, open).await;
+        let FromNode::AcpOpened { mcp_server: Some(server), .. } = next(&mut heard).await else { panic!("opened") };
+        let server = server.to_value();
+
+        // In flight when its link drops: answered as uncertain, within seconds.
+        let calling = fabric_call(&server, 1);
+        let FromNode::FabricRequest { req_id: lost, .. } = next(&mut heard).await else { panic!("a request") };
+        let started = tokio::time::Instant::now();
+        drop(to_node);
+        drop(heard);
+        let answer = tokio::time::timeout(Duration::from_secs(10), calling).await.expect("not 30 minutes").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(answer.contains("whether the request ran is unknown"), "{answer}");
+
+        // No link up: nothing was sent, said at once.
+        until_unlinked(&node).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), fabric_call(&server, 2)).await.unwrap().unwrap();
+        assert!(answer.contains("the request was not sent"), "{answer}");
+
+        // Back on a new link: the late answer is dropped, and a new call goes through.
+        let (mut to_node, mut heard) = link(&node);
+        assert!(matches!(next(&mut heard).await, FromNode::Hello { .. }));
+        let late = ToNode::FabricResponse {
+            session_id: "a-1".into(),
+            req_id: lost,
+            result: Some(json!({ "content": [] })),
+            error: None,
+        };
+        say(&mut to_node, late).await;
+        let calling = fabric_call(&server, 3);
+        let req_id = loop {
+            match next(&mut heard).await {
+                FromNode::FabricRequest { req_id, .. } => break req_id,
+                _ => continue,
+            }
+        };
+        let result = json!({ "content": [{ "type": "text", "text": "written" }] });
+        say(
+            &mut to_node,
+            ToNode::FabricResponse { session_id: "a-1".into(), req_id, result: Some(result), error: None },
+        )
+        .await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), calling).await.unwrap().unwrap();
+        assert!(answer.contains("\"written\""), "{answer}");
+        assert_eq!(killed.load(Ordering::SeqCst), 0, "the session lived through it all");
+    }
+
+    /// P1-16: a request whose answer was queued as its link ended is answered once, with that
+    /// answer, never also as uncertain; a request on the same link with no answer is said
+    /// uncertain once.
+    #[tokio::test]
+    async fn a_fabric_answer_queued_as_the_link_ends_is_the_only_answer() {
+        fn link() -> Output {
+            let (frames, _) = mpsc::channel(1);
+            let bytes = Arc::new(tokio::sync::Semaphore::new(1));
+            Output { frames, bytes, stopped: tokio_util::sync::CancellationToken::new() }
+        }
+        fn answer(req_id: &str) -> crate::FabricReply {
+            (req_id.to_string(), Some(json!({ "content": [] })), None)
+        }
+        async fn settle(sent: &[&str], queued: &[&str]) -> Vec<crate::FabricReply> {
+            let (link, mut fabric) = (link(), FabricInFlight::default());
+            let (answers_in, mut answers) = mpsc::unbounded_channel();
+            let (harness, mut heard) = mpsc::unbounded_channel();
+            for req_id in sent {
+                fabric.sent(req_id.to_string(), &link);
+            }
+            for req_id in queued {
+                answers_in.send(answer(req_id)).unwrap();
+            }
+            link.stopped.cancel();
+            let lost = tokio::time::timeout(Duration::from_secs(5), fabric.next_lost()).await.unwrap();
+            fabric.settle_lost(lost, &mut answers, &harness);
+            drop(harness);
+            let mut said = Vec::new();
+            while let Some(reply) = heard.recv().await {
+                said.push(reply);
+            }
+            said
+        }
+
+        // The exact race: the lost request's own answer is in the queue.
+        let said = settle(&["r1"], &["r1"]).await;
+        assert_eq!(said, [answer("r1")], "answered once, with its answer");
+
+        let mut said = settle(&["r1", "r2"], &["r1"]).await;
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        let unknown = ("r2".to_string(), None, Some(crate::fabric_mcp::outcome_unknown()));
+        assert_eq!(said, [answer("r1"), unknown], "each answered once");
+    }
+
+    /// P1-16: a link's end is heard by what waits on it as the link is dropped, without the
+    /// aborted writer being polled again.
+    #[test]
+    fn a_link_end_cancels_its_link_at_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = Arc::new(Node::this_computer().named("vps"));
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let end = runtime.block_on(async {
+            let writing = tokio::spawn(std::future::pending::<()>());
+            LinkEnd { node: node.clone(), generation: 0, writing, stopped: stopped.clone(), lease: LEASE }
+        });
+        let _entered = runtime.enter();
+        drop(end);
+        assert!(stopped.is_cancelled(), "cancelled in the drop itself");
+    }
+
+    /// Until no link of `node` is current.
+    async fn until_unlinked(node: &Arc<Node>) {
+        for _ in 0..500 {
+            if node.current.lock().unwrap().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the link never ended");
     }
 
     /// The line a link carries for `frame`, as long as it is.

@@ -167,18 +167,22 @@ impl Nodes {
         // (decision D94). On the local socket, where a node names itself, a link of that name
         // that still answers is that device, and the newcomer is not; one that stays silent is a
         // dead link its device has come back from.
-        if let Some(earlier) = self.get(&name).filter(|_| paired.is_some()) {
+        //
+        // The earlier link is not ended here but once this one has taken its place in
+        // `connected` (below): ended first, its end would take the device off the register and
+        // leave whatever carries a session's lines or answers (acp.rs) with no link to find
+        // during the cutover, and its sessions' resume watermark would be read before this link
+        // is the one they go over.
+        if paired.is_some() && self.get(&name).is_some() {
             log(&format!("node {name} linked again; its earlier link is closed"));
-            earlier.gone.cancel();
         } else if let Some(earlier) = self.get(&name) {
             if earlier.answers_within(PROBE_WAIT).await {
                 return log(&format!("refused a second node named {name}: one is connected"));
             }
             log(&format!("node {name} came back; its silent link is dropped"));
-            earlier.gone.cancel();
         }
-        // Another link of this name may have been put in while this one probed the earlier: the
-        // one it displaces ends now, rather than run on beside it unseen by the register.
+        // The link this one displaces (the earlier one, or another put in while this one probed
+        // the earlier) ends now, after the swap, rather than run on beside it unseen.
         // A node can lose its harness while absent (including a full replay buffer).
         // Its retained frames arrive before the answer to this probe.
         let displaced = {
@@ -217,8 +221,13 @@ impl Nodes {
         self.linked.notify_waiters();
         log(&format!("node {name} connected ({} tools)", report.tools.len()));
         self.note(&node, true);
-        // Both end with this link, however it ends: dropped with it as well as at its end.
+        // Both end with this link, however it ends: dropped with it as well as at its end. The
+        // writer's own end ends the link too (its guard cancels `gone`): a write that fails
+        // leaves a half-open connection that would take frames into a queue nobody writes out
+        // until `SILENT_LIMIT`; ended at once, what it carried moves to the device's next link.
+        let writer_gone = node.gone.clone();
         let _writing = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _gone = writer_gone.drop_guard();
             while let Some(message) = outgoing.recv().await {
                 let Ok(mut line) = serde_json::to_vec(&message) else { continue };
                 line.push(b'\n');

@@ -41,22 +41,61 @@ pub fn installed() -> bool {
 
 /// The systemd user unit: started with the user's session, restarted whenever it exits. Only
 /// `PATH` (and `NYPI_HOME` when it is not the default) go into its environment.
-pub fn unit(binary: &Path, working_dir: &Path, path_env: &str, nypi_home: Option<&Path>) -> String {
-    // systemd splits unquoted assignments at whitespace and expands percent specifiers.
-    let path_env = path_env
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    let nypi_home = nypi_home.map(|home| format!("Environment=NYPI_HOME={}\n", home.display())).unwrap_or_default();
-    format!(
+///
+/// Every value is written so systemd reads it back exactly, or refused: a line break, a NUL, or
+/// another control character would end the line and could add a directive of its own, so none
+/// is taken. `Environment=` and `ExecStart=` get one double-quoted word each (`quoted`); the
+/// working directory is a bare absolute path (systemd refuses a quoted one), with only its
+/// specifiers escaped, and no trailing backslash, which would carry the line on to the next.
+pub fn unit(binary: &Path, working_dir: &Path, path_env: &str, nypi_home: Option<&Path>) -> anyhow::Result<String> {
+    let binary = quoted("ExecStart", utf8("the binary's path", binary)?)?.replace('$', "$$");
+    let working_dir = bare_path("WorkingDirectory", utf8("the working directory", working_dir)?)?;
+    let path_env = quoted("Environment", &format!("PATH={path_env}"))?;
+    let nypi_home = match nypi_home {
+        Some(home) => {
+            format!("Environment={}\n", quoted("Environment", &format!("NYPI_HOME={}", utf8("NYPI_HOME", home)?))?)
+        }
+        None => String::new(),
+    };
+    Ok(format!(
         "[Unit]\nDescription=NyPi supervisor: keeps this machine's hub or node running\nAfter=network-online.target\n\n\
-         [Service]\nExecStart={binary} supervisor\nWorkingDirectory={working_dir}\nEnvironment=\"PATH={path_env}\"\n\
+         [Service]\nExecStart={binary} supervisor\nWorkingDirectory={working_dir}\nEnvironment={path_env}\n\
          {nypi_home}Restart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
-        binary = binary.display(),
-        working_dir = working_dir.display(),
-    )
+    ))
+}
+
+/// A path as text, which a unit file is.
+fn utf8<'a>(what: &str, path: &'a Path) -> anyhow::Result<&'a str> {
+    path.to_str().ok_or_else(|| anyhow::anyhow!("{what} is not UTF-8: {}", path.display()))
+}
+
+/// Refuse a value with a control character in it: a line break or a NUL ends the unit's line
+/// where systemd reads it, and what follows would be read as a directive of its own.
+fn single_line<'a>(key: &str, value: &'a str) -> anyhow::Result<&'a str> {
+    match value.chars().find(|c| c.is_control()) {
+        Some(c) => anyhow::bail!("{key} for the systemd unit holds a control character ({c:?}): {value:?}"),
+        None => Ok(value),
+    }
+}
+
+/// `value` as one double-quoted word of a systemd unit: a backslash and a quote escaped as C
+/// does, and a percent sign doubled, since systemd expands specifiers inside quotes too.
+fn quoted(key: &str, value: &str) -> anyhow::Result<String> {
+    let value = single_line(key, value)?.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+    Ok(format!("\"{value}\""))
+}
+
+/// `path` as a bare value of a path setting (`WorkingDirectory=`), which systemd takes as it is
+/// written apart from specifiers: absolute, with its percent signs doubled, and nothing at its
+/// ends that the line would lose (white space) or that would join the next line (a backslash).
+fn bare_path(key: &str, path: &str) -> anyhow::Result<String> {
+    let path = single_line(key, path)?;
+    anyhow::ensure!(path.starts_with('/'), "{key} for the systemd unit must be an absolute path: {path:?}");
+    anyhow::ensure!(
+        !path.ends_with('\\') && path.trim() == path,
+        "{key} for the systemd unit cannot end in a backslash or white space: {path:?}"
+    );
+    Ok(path.replace('%', "%%"))
 }
 
 fn xml(text: &str) -> String {
@@ -277,7 +316,8 @@ pub fn install(paths: &Paths) -> anyhow::Result<()> {
         if let Some(dir) = unit_file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&unit_file, unit(&binary, &working_dir, &path_env, nypi_home.as_deref()))?;
+        let text = unit(&binary, &working_dir, &path_env, nypi_home.as_deref())?;
+        std::fs::write(&unit_file, text)?;
         start_unit(systemctl)?;
         let user = std::env::var("USER").unwrap_or_else(|_| "<user>".into());
         println!("To keep it running while you are logged out: loginctl enable-linger {user}");
@@ -369,12 +409,44 @@ mod tests {
     /// started again whenever it exits.
     #[test]
     fn the_linux_service_restarts_the_supervisor() {
-        let unit = unit(Path::new("/home/u/.nypi/bin/nypi"), Path::new("/home/u"), "/usr/bin:/bin", None);
-        assert!(unit.contains("ExecStart=/home/u/.nypi/bin/nypi supervisor"), "{unit}");
+        let unit = unit(Path::new("/home/u/.nypi/bin/nypi"), Path::new("/home/u"), "/usr/bin:/bin", None).unwrap();
+        assert!(unit.contains("ExecStart=\"/home/u/.nypi/bin/nypi\" supervisor\n"), "{unit}");
+        assert!(unit.contains("WorkingDirectory=/home/u\n"), "{unit}");
+        assert!(unit.contains("Environment=\"PATH=/usr/bin:/bin\"\n"), "{unit}");
         assert!(unit.contains("Restart=always") && unit.contains("WantedBy=default.target"));
         assert!(!unit.contains("NYPI_HOME"));
         let other = unit_for_home();
-        assert!(other.contains("Environment=NYPI_HOME=/srv/nypi"), "{other}");
+        assert!(other.contains("Environment=\"NYPI_HOME=/srv/nypi\"\n"), "{other}");
+    }
+
+    /// P2-7: spaces, percent signs, backslashes, quotes, and dollar signs reach systemd as they
+    /// are, each value on its own line; a value that would break the line, or a working
+    /// directory systemd could not read back, is refused rather than written.
+    #[test]
+    fn the_linux_service_writes_every_value_as_systemd_reads_it() {
+        let text = unit(
+            Path::new("/home/a b/50%/x\\y\"z/$HOME/nypi"),
+            Path::new("/home/a b/100%"),
+            "/opt/my tools:/a\\b:/c\"d:/e%f",
+            Some(Path::new("/srv/ny pi/%h")),
+        )
+        .unwrap();
+        assert!(text.contains("ExecStart=\"/home/a b/50%%/x\\\\y\\\"z/$$HOME/nypi\" supervisor\n"), "{text}");
+        assert!(text.contains("WorkingDirectory=/home/a b/100%%\n"), "{text}");
+        assert!(text.contains("Environment=\"PATH=/opt/my tools:/a\\\\b:/c\\\"d:/e%%f\"\n"), "{text}");
+        assert!(text.contains("Environment=\"NYPI_HOME=/srv/ny pi/%%h\"\n"), "{text}");
+        assert_eq!(text.lines().filter(|line| line.starts_with("Environment=")).count(), 2, "{text}");
+
+        let home = Path::new("/home/u");
+        let program = Path::new("/home/u/.nypi/bin/nypi");
+        for path_env in ["/bin\nExecStartPre=/bin/sh -c evil", "/bin\r", "/bin\0"] {
+            assert!(unit(program, home, path_env, None).is_err(), "{path_env:?}");
+        }
+        assert!(unit(Path::new("/x/nypi\nUser=root"), home, "/bin", None).is_err());
+        assert!(unit(program, home, "/bin", Some(Path::new("/srv/x\nUser=root"))).is_err());
+        for dir in ["/home/u\nUser=root", "/home/u\\", "relative/dir", "/home/u ", "/home/\tu"] {
+            assert!(unit(program, Path::new(dir), "/bin", None).is_err(), "{dir:?}");
+        }
     }
 
     /// Decision D103: with NyPi.app the LaunchAgent runs the bundle's `nypi` and names the app,
@@ -449,6 +521,6 @@ mod tests {
     }
 
     fn unit_for_home() -> String {
-        unit(Path::new("/x/nypi"), Path::new("/x"), "/bin", Some(Path::new("/srv/nypi")))
+        unit(Path::new("/x/nypi"), Path::new("/x"), "/bin", Some(Path::new("/srv/nypi"))).unwrap()
     }
 }

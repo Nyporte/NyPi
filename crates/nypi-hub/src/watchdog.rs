@@ -288,6 +288,95 @@ mod tests {
         }
     }
 
+    /// The watchdog's write is a compare-and-set on the whole record it judged: a concurrent
+    /// settlement (`Done`), a process taking the task over (`Resumed`, a new pid), or a fresh
+    /// `Heartbeat` changes the record, so a stale `Stalled`, `Resume` (`Dispatched`), or
+    /// `GiveUp` (`Failed`) finding writes nothing and asks for no order.
+    #[test]
+    fn concurrent_progress_defeats_every_stale_watchdog_write() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let dead = i32::MAX as u32 - 8;
+        let session = home.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let settings = WatchdogSettings::default();
+        type Expected = fn(&Finding) -> bool;
+        let kinds: [(u32, Option<std::path::PathBuf>, Expected); 3] = [
+            (std::process::id(), None, |f| matches!(f, Finding::Stalled { .. })),
+            (dead, Some(session.clone()), |f| matches!(f, Finding::Resume)),
+            (dead, None, |f| matches!(f, Finding::GiveUp { .. })),
+        ];
+        type Race = fn(&TaskId) -> LedgerEvent;
+        let races: [(&str, Race, TaskState); 3] = [
+            (
+                "done",
+                |task| LedgerEvent::State {
+                    task: task.clone(),
+                    at: ledger::now(),
+                    state: TaskState::Done,
+                    note: "finished".into(),
+                },
+                TaskState::Done,
+            ),
+            (
+                "resumed",
+                |task| LedgerEvent::Resumed {
+                    task: task.clone(),
+                    at: ledger::now(),
+                    pid: std::process::id(),
+                    pulse: None,
+                },
+                TaskState::Running,
+            ),
+            ("heartbeat", |task| LedgerEvent::Heartbeat { task: task.clone(), at: ledger::now() }, TaskState::Running),
+        ];
+        for (pid, session, expected) in &kinds {
+            for (name, race, state) in &races {
+                let task = add(&ledger, *pid, 10, session.clone());
+                let before = ledger.get(&task).unwrap();
+                let finding = check(&before, chrono::Utc::now(), &settings, &AwakeClock::default())
+                    .expect("the unchanged task would trigger a watchdog action");
+                assert!(expected(&finding), "{finding:?}");
+                ledger.append(&race(&task)).unwrap();
+                let raced = ledger.get(&task).unwrap();
+                assert_ne!(raced, before, "{name}: the race changed the record");
+                assert!(act(&ledger, &before, finding).unwrap().is_none(), "{name} lost to a stale finding");
+                let after = ledger.get(&task).unwrap();
+                assert_eq!(after, raced, "{name}: the stale write left no trace");
+                assert_eq!(after.state, *state, "{name}");
+                assert_eq!(after.dispatches, 0, "{name}: no dispatch was counted");
+            }
+        }
+    }
+
+    /// Persist before order: when the `Dispatched` write fails after the snapshot was read, the
+    /// round reports the failure and hands over no `Order::Resume`, so `DISPATCH_LIMIT` cannot be
+    /// bypassed by a worker started from an unrecorded dispatch.
+    #[tokio::test]
+    async fn a_failed_dispatch_write_hands_over_no_resume_order() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let session = home.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let task = add(&ledger, i32::MAX as u32 - 9, 10, Some(session));
+        // Readable, so the snapshot succeeds; not writable, so the dispatch cannot be recorded.
+        std::fs::set_permissions(paths.ledger(), std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before = ledger.try_snapshot().unwrap()[&task].clone();
+        assert!(act(&ledger, &before, Finding::Resume).is_err(), "the write failed loudly");
+        let settings = WatchdogSettings::default();
+        let round = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await;
+        assert!(round.orders.is_empty(), "an unrecorded dispatch started a worker: {:?}", round.orders);
+        assert!(round.reports.iter().any(|(level, m)| *level == AlertLevel::Error && m.contains(&task.0)));
+        std::fs::set_permissions(paths.ledger(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(ledger.get(&task).unwrap().dispatches, 0);
+        let round = run_once(&paths, &settings, &AwakeClock::default(), Resumes::Here).await;
+        assert_eq!(round.orders.len(), 1, "once writable, the dispatch is recorded and ordered");
+        assert_eq!(ledger.get(&task).unwrap().dispatches, 1);
+    }
+
     /// A storage outage cannot turn a waiting task into a request for the user. Other tasks
     /// can still be inspected, and the first readable round decides the wait from its receipt.
     #[tokio::test]

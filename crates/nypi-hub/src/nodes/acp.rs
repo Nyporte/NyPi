@@ -135,6 +135,69 @@ impl RemoteNode {
     }
 }
 
+/// Give a link a frame it can still carry: None once it took it. A link whose end has begun
+/// (`gone`), or whose writer has stopped (the send fails), takes nothing: the frame comes back,
+/// and the link is marked gone so that `link_within` passes over it instead of handing it out
+/// again at once.
+fn offer(link: &RemoteNode, frame: ToNode) -> Option<ToNode> {
+    if link.gone.is_cancelled() {
+        return Some(frame);
+    }
+    let refused = link.to_node.send(frame).err()?;
+    link.gone.cancel();
+    Some(refused.0)
+}
+
+/// Carry one line of session `sid` to its harness over the device's link, numbered in order.
+/// The number is taken and published under the register's lock and the sessions' lock (in that
+/// order, as a new link publishes its `AcpResume` watermark), and advanced only for a line a live
+/// link took: a line a dead link refused is offered to the next link within the grace, under
+/// the same number, so the node's count and `sent` never part and a live session is never ended
+/// by a resume that miscounts. False when the session is over (closed, no link within the
+/// grace, or the device now under another pairing).
+async fn carry_line(nodes: &Arc<Nodes>, name: &str, sid: &str, line: String) -> bool {
+    let mut line = line;
+    loop {
+        let Some(link) = nodes.link_within(name, nodes.grace()).await else { return false };
+        let connected = nodes.connected.lock().unwrap();
+        if !connected.get(name).is_some_and(|current| Arc::ptr_eq(current, &link)) {
+            continue;
+        }
+        let mut sessions = nodes.acp.lock().unwrap();
+        let Some(session) = sessions.get_mut(sid) else { return false };
+        if session.peer_key != link.peer_key {
+            return false;
+        }
+        let sequence = session.sent + 1;
+        match offer(&link, ToNode::AcpSend { id: sid.to_string(), sequence, line }) {
+            None => {
+                session.sent = sequence;
+                return true;
+            }
+            Some(ToNode::AcpSend { line: refused, .. }) => line = refused,
+            // `offer` gives back the very frame it was given.
+            Some(_) => return false,
+        }
+    }
+}
+
+/// Carry the hub's answer to a Fabric request over the device's link as it is when it goes,
+/// through a cutover too: refused by a link that is ending, it is offered to the next within
+/// the grace. False when no link of the same pairing comes back within it.
+async fn carry_answer(nodes: &Nodes, name: &str, key: Option<&str>, answer: ToNode) -> bool {
+    let mut answer = answer;
+    loop {
+        let Some(link) = nodes.link_within(name, nodes.grace()).await else { return false };
+        if link.peer_key.as_deref() != key {
+            return false;
+        }
+        match offer(&link, answer) {
+            None => return true,
+            Some(refused) => answer = refused,
+        }
+    }
+}
+
 impl Nodes {
     /// Start a harness on `device` for an ACP session, and carry it over whichever link the
     /// device is on: a link replaced by another (relay to direct) or back within the grace
@@ -210,34 +273,22 @@ impl Nodes {
         let carrying_key = peer_key.clone();
         let carrying = tokio::spawn(async move {
             loop {
-                let message = tokio::select! {
+                tokio::select! {
                     line = outgoing.recv() => match line {
                         Some(line) => {
-                            // Serialize dispatch with publication of the reconnect watermark.
-                            loop {
-                                let Some(link) = nodes.link_within(&name, nodes.grace()).await else { return };
-                                let connected = nodes.connected.lock().unwrap();
-                                if !connected.get(&name).is_some_and(|current| Arc::ptr_eq(current, &link)) { continue; }
-                                let mut sessions = nodes.acp.lock().unwrap();
-                                let Some(session) = sessions.get_mut(&sid) else { return };
-                                if session.peer_key != link.peer_key { return; }
-                                session.sent += 1;
-                                let _ = link.to_node.send(ToNode::AcpSend { id: sid.clone(), sequence:session.sent, line });
-                                break;
+                            if !carry_line(&nodes, &name, &sid, line).await {
+                                return;
                             }
-                            continue;
-                        },
+                        }
                         None => break,
                     },
                     Some((req_id, result, error)) = answers.recv() => {
-                        ToNode::FabricResponse { session_id: sid.clone(), req_id, result, error }
+                        let answer = ToNode::FabricResponse { session_id: sid.clone(), req_id, result, error };
+                        if !carry_answer(&nodes, &name, carrying_key.as_deref(), answer).await {
+                            return;
+                        }
                     }
-                };
-                let Some(link) = nodes.link_within(&name, nodes.grace()).await else { return };
-                if link.peer_key != carrying_key {
-                    return;
                 }
-                let _ = link.to_node.send(message);
             }
         });
         // A link that ends is not the session's end: the device's next link takes it up, unless

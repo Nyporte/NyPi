@@ -884,8 +884,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut terminal = Client::attach(&socket).await;
         assert_eq!(terminal.next_of("daemon_hello").await["channels"], json!(["telegram"]));
+        let code = home.path().join("run/telegram.code");
+        assert_ne!(std::fs::read_to_string(&code).unwrap(), "123456", "the code worked once");
         shutdown.cancel();
         daemon.await.unwrap();
+        assert!(!code.exists(), "the pairing code went with the hub that ran the channel");
 
         let sent = sent.lock().unwrap().clone();
         let to =
@@ -900,11 +903,6 @@ mod tests {
         assert_eq!(
             Access::load(&home.path().join("telegram.json")).unwrap().allowed_chat_ids.into_iter().collect::<Vec<_>>(),
             [42]
-        );
-        assert_ne!(
-            std::fs::read_to_string(home.path().join("run/telegram.code")).unwrap(),
-            "123456",
-            "the code worked once"
         );
         let paths = Paths { home: home.path().to_path_buf() };
         assert!(Outbox::new(paths.outbox()).load().is_empty(), "relayed, so not reported twice");

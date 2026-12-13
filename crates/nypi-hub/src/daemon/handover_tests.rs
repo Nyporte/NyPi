@@ -556,3 +556,256 @@ async fn the_relay_holds_one_hub_by_its_epoch() {
         serde_json::from_str(&std::fs::read_to_string(relay_home.path().join("relay/state.json")).unwrap()).unwrap();
     assert_eq!((kept.epoch, kept.instance_id.as_str()), (3, "i-c"), "kept across restarts");
 }
+
+/// A board that says when it was stopped.
+#[derive(Default)]
+struct StoppedBoard(std::sync::atomic::AtomicBool);
+
+impl crate::board_host::HostedBoard for StoppedBoard {
+    fn attach(&self, _: crate::board_host::Voice) {}
+    fn serve_public(&self, _: Box<dyn crate::board_host::Connection>) {}
+    fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The hub's end of a move link: as each line goes out, whether the handover had finished by
+/// then (which lets the hub's service end and its process exit).
+struct Watched<W> {
+    inner: W,
+    handover: Arc<Handover>,
+    /// For each `abandoned` line written: whether the handover was finished already.
+    abandoned: Arc<Mutex<Vec<bool>>>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Watched<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if String::from_utf8_lossy(buf).contains(r#""type":"abandoned""#) {
+            let finished = futures::FutureExt::now_or_never(self.handover.outcome()).is_some();
+            self.abandoned.lock().unwrap().push(finished);
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// P2-8 and P1-18: a move stops the board the hub hosts with its work, before the work has
+/// ended and before the last difference is scanned, so nothing written through the board is
+/// left behind; and a move that does not happen tells the target `abandoned`, once, before the
+/// handover finishes (which lets the hub's service end and its process exit).
+#[tokio::test]
+async fn a_move_stops_the_board_first_and_says_abandoned_before_it_lets_the_hub_go() {
+    let (_home, paths) = hub_home("http://127.0.0.1:9");
+    let work = tempfile::tempdir().unwrap();
+    let faux = FauxProvider::new(vec![]);
+    let (remote, handover, board) = moving_hub(&paths, work.path(), &faux);
+    // The service: its work ends once it is told to stop, noting whether the board had stopped.
+    let stopped_before_work_ended = tokio::spawn({
+        let (handover, board) = (handover.clone(), board.clone());
+        async move {
+            handover.stop.cancelled().await;
+            let stopped = board.0.load(Ordering::SeqCst);
+            handover.work_has_ended();
+            stopped
+        }
+    });
+
+    let (hub_side, target_side) = tokio::io::duplex(1 << 20);
+    let (hub_read, hub_write) = tokio::io::split(hub_side);
+    let abandoned = Arc::new(Mutex::new(Vec::new()));
+    let mut write = Watched { inner: hub_write, handover: handover.clone(), abandoned: abandoned.clone() };
+    let mut read = BufReader::new(hub_read);
+    let target = tokio::spawn({
+        let board = board.clone();
+        async move {
+            let (target_read, mut target_write) = tokio::io::split(target_side);
+            let mut target_read = BufReader::new(target_read);
+            standby::say(&mut target_write, &Said::Have { manifest: Default::default(), direct: Vec::new() })
+                .await
+                .unwrap();
+            let Said::Batch { count, .. } = standby::hear(&mut target_read).await.unwrap() else { panic!("no batch") };
+            let board_stopped_at_batch = board.0.load(Ordering::SeqCst);
+            standby::read_batch(&mut target_read, count).await.unwrap();
+            standby::say(&mut target_write, &Said::Rejected { reason: "a test refuses it".into() }).await.unwrap();
+            let said = standby::hear(&mut target_read).await.unwrap();
+            let more = tokio::time::timeout(Duration::from_millis(300), standby::hear(&mut target_read)).await;
+            (board_stopped_at_batch, said, more)
+        }
+    });
+    let peer = nypi_mesh::pairing::Peer { name: "laptop".into(), ..Default::default() };
+    let stop = CancellationToken::new();
+    let moved =
+        handover::move_out(&remote, &peer, "fingerprint", &mut read, &mut write, remote::Via::Direct, &stop).await;
+    assert!(moved.unwrap_err().contains("did not check out"));
+    drop((read, write));
+
+    assert!(stopped_before_work_ended.await.unwrap(), "the board stopped before the work had ended");
+    let (board_stopped_at_batch, said, more) = target.await.unwrap();
+    assert!(board_stopped_at_batch, "the board stopped before the last difference was scanned");
+    assert!(matches!(said, Said::Abandoned { .. }), "{said:?}");
+    assert!(!matches!(more, Ok(Ok(Said::Abandoned { .. }))), "said once");
+    assert_eq!(*abandoned.lock().unwrap(), [false], "said before the handover finished");
+    assert!(matches!(handover.outcome().await, Outcome::Resume { .. }));
+}
+
+/// The parts of a hub a move works on, over `paths`: its links' side, its handover, and its board.
+fn moving_hub(
+    paths: &Paths,
+    work: &Path,
+    faux: &FauxProvider,
+) -> (Arc<remote::Remote>, Arc<Handover>, Arc<StoppedBoard>) {
+    let nodes = crate::nodes::Nodes::open(paths);
+    let primary = super::tests::primary(routed(&paths.home, work, faux, &nodes));
+    let handover = Arc::new(Handover::default());
+    let board = Arc::new(StoppedBoard::default());
+    let remote = remote::Remote::new(remote::Parts {
+        paths: paths.clone(),
+        primary,
+        nodes,
+        live: Arc::new(remote::LivePeers::recorded(paths)),
+        directions: Directions::fixed(Vec::new(), Vec::new()),
+        handover: handover.clone(),
+        board: Some(board.clone()),
+        admin: Default::default(),
+        told: Arc::new(Notifier::build(&Default::default(), paths, &paths.home, false)),
+        ended: CancellationToken::new(),
+    })
+    .unwrap();
+    (remote, handover, board)
+}
+
+/// P1-18: a higher epoch heard while a move runs abandons the move and steps the hub down; the
+/// target is told `abandoned`, once, before the handover finishes with `SteppedDown`.
+#[tokio::test]
+async fn a_move_met_by_a_higher_epoch_says_abandoned_before_it_steps_down() {
+    let (_home, paths) = hub_home("http://127.0.0.1:9");
+    let work = tempfile::tempdir().unwrap();
+    let faux = FauxProvider::new(vec![]);
+    let (remote, handover, _board) = moving_hub(&paths, work.path(), &faux);
+    let key = Identity::generate().unwrap();
+    let higher = nypi_mesh::epoch::check(&key.fingerprint(), &nypi_mesh::epoch::prove(&key, 9)).unwrap();
+    // The service: a higher epoch is heard while it stops, before its work has ended.
+    let service = tokio::spawn({
+        let handover = handover.clone();
+        async move {
+            handover.stop.cancelled().await;
+            handover.step_down(higher);
+            handover.work_has_ended();
+        }
+    });
+
+    let (hub_side, target_side) = tokio::io::duplex(1 << 20);
+    let (hub_read, hub_write) = tokio::io::split(hub_side);
+    let abandoned = Arc::new(Mutex::new(Vec::new()));
+    let mut write = Watched { inner: hub_write, handover: handover.clone(), abandoned: abandoned.clone() };
+    let mut read = BufReader::new(hub_read);
+    let target = tokio::spawn(async move {
+        let (target_read, mut target_write) = tokio::io::split(target_side);
+        let mut target_read = BufReader::new(target_read);
+        standby::say(&mut target_write, &Said::Have { manifest: Default::default(), direct: Vec::new() })
+            .await
+            .unwrap();
+        let said = standby::hear(&mut target_read).await.unwrap();
+        let more = tokio::time::timeout(Duration::from_millis(300), standby::hear(&mut target_read)).await;
+        (said, more)
+    });
+    let peer = nypi_mesh::pairing::Peer { name: "laptop".into(), ..Default::default() };
+    let stop = CancellationToken::new();
+    let moved =
+        handover::move_out(&remote, &peer, "fingerprint", &mut read, &mut write, remote::Via::Direct, &stop).await;
+    assert!(moved.unwrap_err().contains("epoch 9"));
+    drop((read, write));
+    service.await.unwrap();
+
+    let (said, more) = target.await.unwrap();
+    assert!(matches!(said, Said::Abandoned { .. }), "{said:?}");
+    assert!(!matches!(more, Ok(Ok(Said::Abandoned { .. }))), "said once");
+    assert_eq!(*abandoned.lock().unwrap(), [false], "said before the handover finished");
+    assert!(matches!(handover.outcome().await, Outcome::SteppedDown { epoch: 9, .. }));
+}
+
+/// A link to the target that takes nothing: every write fails, and each `abandoned` line tried
+/// is counted.
+struct Broken(Arc<std::sync::atomic::AtomicUsize>);
+
+impl AsyncWrite for Broken {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if String::from_utf8_lossy(buf).contains(r#""type":"abandoned""#) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// P1-18: a target that asks whether a move was committed, when none is under way, is told it
+/// was not; when that answer cannot be written, the link is not written to again, and nothing of
+/// the hub's handover changes.
+#[tokio::test]
+async fn an_answer_to_a_confirmation_that_cannot_be_written_is_tried_once() {
+    let (_home, paths) = hub_home("http://127.0.0.1:9");
+    let work = tempfile::tempdir().unwrap();
+    let faux = FauxProvider::new(vec![]);
+    let (remote, handover, _board) = moving_hub(&paths, work.path(), &faux);
+    let release = nypi_mesh::instance::Release {
+        id: "r-1".into(),
+        retiring_epoch: 1,
+        target_epoch: 2,
+        target_peer: "fingerprint".into(),
+        target_instance: "i-1".into(),
+        digest: "d".into(),
+    };
+    let mut line = serde_json::to_vec(&Said::Confirm { release }).unwrap();
+    line.push(b'\n');
+    let mut read = BufReader::new(std::io::Cursor::new(line));
+    let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut write = Broken(tried.clone());
+    let peer = nypi_mesh::pairing::Peer { name: "laptop".into(), ..Default::default() };
+    let moved = handover::move_out(
+        &remote,
+        &peer,
+        "fingerprint",
+        &mut read,
+        &mut write,
+        remote::Via::Direct,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(moved.is_err(), "the answer was not written");
+    assert_eq!(tried.load(Ordering::SeqCst), 1, "tried once, never again on the broken link");
+    assert!(futures::FutureExt::now_or_never(handover.outcome()).is_none(), "nothing of the handover finished");
+}

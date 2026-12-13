@@ -124,6 +124,11 @@ impl Thread {
         self.hub.lines.subscribe()
     }
 
+    /// What the pump has followed of this thread's runs, without loss (`Tally`).
+    pub(crate) fn tally(&self) -> tokio::sync::watch::Receiver<Tally> {
+        self.hub.tally.subscribe()
+    }
+
     /// Let the records flow, where they were held back.
     pub(crate) fn release(&self) {
         if let Some(release) = self.release.lock().unwrap().take() {

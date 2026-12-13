@@ -94,8 +94,44 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
     let record = status_file(paths);
     let started = nypi_core::process_status::now_stamp();
     let told_away = std::sync::atomic::AtomicBool::new(false);
-    // Once the new hub accepts this node at the committed epoch, it has been promoted.
+    // Once this node is linked at (or past) the epoch its release named, the new hub has been
+    // promoted and the release is served no more (`forgetting` says so, never a bare link: a link
+    // at a lower epoch is not the new hub's).
     let reached = tokio_util::sync::CancellationToken::new();
+    // Told at every link to the hub, so the release can be forgotten once one reached the new
+    // hub at the epoch it named (a permit waits for a link made before it is looked at).
+    let linked = tokio::sync::Notify::new();
+    let forgetting = async {
+        if instance.release.is_none() {
+            return std::future::pending::<()>().await;
+        }
+        loop {
+            linked.notified().await;
+            loop {
+                let forgot = forget_release(paths);
+                if forgot.as_ref().is_ok_and(Forget::reached) {
+                    reached.cancel();
+                }
+                match forgot {
+                    Ok(Forget::Cleared) => println!("The move of the hub is complete; its release is no longer kept."),
+                    Ok(Forget::Nothing) => {}
+                    // Linked, but not yet to the hub the release named: the next link is looked at.
+                    Ok(Forget::NotYet) => break,
+                    // Another writer of instance.json holds its lock for a moment.
+                    Ok(Forget::Busy) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    // Reached, but not written down: tried again at the next link.
+                    Ok(Forget::Unrecorded(error)) | Err(error) => {
+                        eprintln!("the finished move could not be recorded: {error}");
+                        break;
+                    }
+                }
+                return std::future::pending::<()>().await;
+            }
+        }
+    };
     let receipts = async {
         if let Some(release) = instance.release.clone().filter(|r| r.target_epoch == instance.epoch) {
             tokio::select! {
@@ -125,7 +161,7 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         let _ = record.write(&NodeStatus { running, ..status.clone() });
         match (serving.connected, why) {
             (true, _) => {
-                reached.cancel();
+                linked.notify_one();
                 told_away.store(false, std::sync::atomic::Ordering::Relaxed);
                 println!("Linked to the hub, {} ({}).", status.path, serving.address);
             }
@@ -147,8 +183,144 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
         _ = serve_node(paths, node, &reach, RETRY_DIRECT, nypi_hub::mesh::reader(paths), said) => {}
         _ = count_calls => {}
         _ = receipts => {}
+        _ = forgetting => {}
         _ = stopped() => {}
     }
     record.remove_own();
     Ok(0)
+}
+
+/// What `forget_release` did.
+#[derive(Debug)]
+enum Forget {
+    /// The release was taken off `instance.json`, everything else in it left as it was.
+    Cleared,
+    /// There is no release to forget (none is kept, or this machine is a hub again).
+    Nothing,
+    /// The epoch known now is below the one the release named: the new hub is not reached yet.
+    NotYet,
+    /// Another writer of `instance.json` holds its lock: try again in a moment.
+    Busy,
+    /// The epoch the release named is reached, but the file without it could not be written.
+    Unrecorded(std::io::Error),
+}
+
+impl Forget {
+    /// Whether the node is past the move: linked at (or past) the release's epoch, or keeping no
+    /// release at all, so the release is served no more.
+    fn reached(&self) -> bool {
+        match self {
+            Forget::Cleared | Forget::Nothing | Forget::Unrecorded(_) => true,
+            Forget::NotYet | Forget::Busy => false,
+        }
+    }
+}
+
+/// P2-10: a retired hub serving as a node keeps its move's `release` only until it has linked
+/// to the new hub at (or past) the epoch the release named, which `serve_node` records before it
+/// says it is linked. Forgotten on disk then, so a restart while the new hub is away does not
+/// serve the release again (binding the old hub's port, asking the relay). Read and written
+/// under `run/instance.lock`, as every writer of the file does, so no other change is lost.
+fn forget_release(paths: &Paths) -> std::io::Result<Forget> {
+    let Some(_role) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/instance.lock")) else {
+        return Ok(Forget::Busy);
+    };
+    let Some(mut instance) = Instance::load_checked(paths)? else { return Ok(Forget::Nothing) };
+    let Some(release) = instance.release.as_ref().filter(|_| !instance.is_hub()) else {
+        return Ok(Forget::Nothing);
+    };
+    if instance.epoch < release.target_epoch {
+        return Ok(Forget::NotYet);
+    }
+    instance.release = None;
+    Ok(match instance.save(paths) {
+        Ok(()) => Forget::Cleared,
+        Err(error) => Forget::Unrecorded(error),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_mesh::instance::{Mode, Release};
+
+    fn retired(paths: &Paths, epoch: u64, target_epoch: u64) -> Instance {
+        let instance = Instance {
+            mode: Mode::Node,
+            release: Some(Release {
+                id: "r-1".into(),
+                retiring_epoch: target_epoch - 1,
+                target_epoch,
+                target_peer: "peer".into(),
+                target_instance: "i-target".into(),
+                digest: "digest".into(),
+            }),
+            name: "mini".into(),
+            instance_id: "i-mini".into(),
+            epoch,
+            hub_fingerprint: "hub".into(),
+            direct: vec!["192.0.2.1:7443".into()],
+            ..Default::default()
+        };
+        instance.save(paths).unwrap();
+        instance
+    }
+
+    /// P2-10: linked to the new hub at the epoch its release named, a retired hub forgets the
+    /// release on disk and keeps everything else; linked at a lower epoch, or while another
+    /// writer holds the role lock, it keeps it for the next try; a hub, or a node with no release,
+    /// is left alone. Only a link at (or past) the release's epoch counts as reaching the new hub.
+    #[test]
+    fn a_retired_hub_forgets_its_release_once_it_reached_the_new_hub() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        assert!(matches!(forget_release(&paths).unwrap(), Forget::Nothing), "no instance at all");
+
+        let before = retired(&paths, 2, 3);
+        let forgot = forget_release(&paths).unwrap();
+        assert!(matches!(forgot, Forget::NotYet) && !forgot.reached(), "a lower epoch is not the new hub");
+        assert_eq!(Instance::load(&paths).unwrap(), before, "kept below the release's epoch");
+
+        let before = retired(&paths, 3, 3);
+        let held = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/instance.lock")).unwrap();
+        let forgot = forget_release(&paths).unwrap();
+        assert!(matches!(forgot, Forget::Busy) && !forgot.reached());
+        assert_eq!(Instance::load(&paths).unwrap(), before, "nothing written while the lock is held");
+        drop(held);
+        let forgot = forget_release(&paths).unwrap();
+        assert!(matches!(forgot, Forget::Cleared) && forgot.reached());
+        assert_eq!(Instance::load(&paths).unwrap(), Instance { release: None, ..before }, "only the release went");
+        assert!(matches!(forget_release(&paths).unwrap(), Forget::Nothing), "once");
+
+        let past = retired(&paths, 5, 3);
+        assert!(matches!(forget_release(&paths).unwrap(), Forget::Cleared), "past the release's epoch too");
+        assert_eq!(Instance::load(&paths).unwrap(), Instance { release: None, ..past });
+
+        let hub = Instance { mode: Mode::Hub, ..retired(&paths, 3, 3) };
+        hub.save(&paths).unwrap();
+        assert!(matches!(forget_release(&paths).unwrap(), Forget::Nothing));
+        assert_eq!(Instance::load(&paths).unwrap(), hub, "a hub's file is not touched");
+    }
+
+    /// P2-10: a node linked at the release's epoch has reached the new hub even when the file
+    /// without the release cannot be written: the release is served no more, and kept on disk
+    /// for the next link to try again.
+    #[test]
+    fn a_reached_epoch_counts_though_the_file_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let before = retired(&paths, 3, 3);
+        drop(nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/instance.lock")).unwrap());
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Where permissions do not hold (a superuser), there is nothing to see.
+        let unwritable = std::fs::write(home.path().join("probe"), "").is_err();
+        let forgot = forget_release(&paths).unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unwritable {
+            assert!(matches!(forgot, Forget::Unrecorded(_)), "{forgot:?}");
+            assert!(forgot.reached(), "the epoch was reached all the same");
+            assert_eq!(Instance::load(&paths).unwrap(), before, "kept for the next try");
+        }
+    }
 }

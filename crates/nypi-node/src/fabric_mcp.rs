@@ -31,6 +31,34 @@ pub const MAX_FABRIC_BODY: usize = 2 << 20;
 const MAX_HEAD: usize = 16 << 10;
 /// How long a `tools/call` waits for the hub: long enough for the user to answer an approval.
 pub const FABRIC_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The JSON-RPC code of a Fabric request that ended without the hub's answer (the server's own
+/// range, as "the session ended" uses).
+pub const NO_ANSWER: i64 = -32000;
+
+/// A request that never left this device: no link to the hub was up, or the link refused it. The
+/// hub never saw it, so nothing ran, and the harness may ask again.
+pub(crate) fn not_sent() -> FabricError {
+    FabricError {
+        code: NO_ANSWER,
+        message: "the request was not sent: this device has no link to the hub right now, so nothing ran; \
+                  try again shortly"
+            .into(),
+    }
+}
+
+/// A request whose link to the hub ended before its answer came (decision D161: an uncertain
+/// effect is said as uncertain). The hub may have run it, or never seen it, and it is not sent
+/// again: an older hub does not tell a repeated request from a new one, and a tool that writes
+/// must not run twice. An answer that still comes later is dropped (`FabricEndpoint::respond`).
+pub(crate) fn outcome_unknown() -> FabricError {
+    FabricError {
+        code: NO_ANSWER,
+        message: "the link to the hub dropped before the answer came: whether the request ran is unknown, and it \
+                  was not sent again; check its effects before repeating it"
+            .into(),
+    }
+}
+
 /// How long a kept-alive connection may sit without sending a whole request (its head and body)
 /// before it is closed: an idle or stalled client does not hold a task for the session's life.
 const IDLE: Duration = Duration::from_secs(120);
@@ -94,7 +122,8 @@ impl FabricEndpoint {
         Ok(FabricEndpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, waiting, stop })
     }
 
-    /// Answer request `req_id` with the hub's result or error.
+    /// Answer request `req_id` with the hub's result or error. A request already answered (its
+    /// link was lost, or it timed out) is no longer waited on, and a late answer to it is dropped.
     pub fn respond(&self, req_id: &str, result: Option<Value>, error: Option<FabricError>) {
         if let Some(waiter) = self.waiting.lock().unwrap().remove(req_id) {
             let answer = match (result, error) {

@@ -594,23 +594,24 @@ pub fn inspect(steps: &[Step], refs: &[String]) -> String {
             text.push_str(&format!("- [{}] {} · {}\n", step.reference, step.call(), step.status()));
         }
     } else {
+        // Every ref gets an equal share, counted in characters as the cap is, and stays within
+        // it: its heading and framing first, then its arguments (at most half of what is left,
+        // unless the output leaves more of it unused), then its output. A long argument (a
+        // file's content written in CJK, three bytes a character) never starves its own output
+        // or pushes the refs after it past the cap.
         let share = INSPECT_CHARS / refs.len().max(1);
         for reference in refs {
             let reference = reference.trim().trim_start_matches('[').trim_end_matches(']');
             match steps.iter().find(|step| step.reference == reference) {
                 Some(step) => {
+                    let head = format!("## [{}] {} · {}\nArguments:\n", step.reference, step.tool, step.status());
+                    let framing = head.chars().count() + "\nOutput:\n\n\n".chars().count();
+                    let room = share.saturating_sub(framing);
                     let arguments = serde_json::to_string_pretty(&step.arguments).unwrap_or_default();
-                    let mut output: String =
-                        step.output.chars().take(share.saturating_sub(arguments.len() + 120)).collect();
-                    if output.len() < step.output.len() {
-                        output.push_str("… [cut]");
-                    }
-                    text.push_str(&format!(
-                        "## [{}] {} · {}\nArguments:\n{arguments}\nOutput:\n{output}\n\n",
-                        step.reference,
-                        step.tool,
-                        step.status()
-                    ));
+                    let for_arguments = (room / 2).max(room.saturating_sub(step.output.chars().count()));
+                    let arguments = cut_marked(&arguments, for_arguments);
+                    let output = cut_marked(&step.output, room - arguments.chars().count());
+                    text.push_str(&format!("{head}{arguments}\nOutput:\n{output}\n\n"));
                 }
                 None => text.push_str(&format!("## [{reference}]\nNo step of this task has that reference.\n\n")),
             }
@@ -629,6 +630,20 @@ fn excerpt(text: &str, chars: usize) -> String {
 
 fn one_line(text: &str, chars: usize) -> String {
     excerpt(text, chars)
+}
+
+/// `text` in at most `chars` characters, its end marked `… [cut]` (inside the count) when it was
+/// cut.
+fn cut_marked(text: &str, chars: usize) -> String {
+    const MARK: &str = "… [cut]";
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let mark = MARK.chars().count();
+    match chars.checked_sub(mark) {
+        Some(keep) => format!("{}{MARK}", text.chars().take(keep).collect::<String>()),
+        None => text.chars().take(chars).collect(),
+    }
 }
 
 /// `text` cut to `chars` characters, its lines kept, with a mark where it was cut.
@@ -759,6 +774,42 @@ mod tests {
         let full = inspect(&steps(checked).steps, &["t3".into(), "[t7]".into()]);
         assert!(full.contains("## [t3] bash · ok") && full.contains("test result: ok"), "{full}");
         assert!(full.contains("## [t7]\nNo step"), "{full}");
+    }
+
+    /// P2-15: refs are given equal shares counted in characters. A multi-kilobyte CJK
+    /// `write_file` argument is cut within its own share (and says so), its output still shows,
+    /// and every ref after it keeps its share: the whole stays within `INSPECT_CHARS`, with no
+    /// ref dropped by the final cut.
+    #[test]
+    fn a_long_cjk_argument_keeps_to_its_share_and_leaves_the_other_refs_theirs() {
+        let numbered = |reference: &str, tool: &str, arguments: Value, output: &str| Step {
+            reference: reference.into(),
+            output: output.into(),
+            ..step(tool, arguments)
+        };
+        let content = "写入的内容".repeat(1500);
+        let steps = [
+            numbered("t1", "write_file", json!({ "path": "说明.md", "content": content }), "wrote 说明.md"),
+            numbered("t2", "bash", json!({ "command": "cargo test" }), &"结果".repeat(3000)),
+            numbered("t3", "bash", json!({ "command": "ls" }), "src\ntests\n"),
+            numbered("t4", "read", json!({ "path": "a.rs" }), "fn main() {}\n"),
+        ];
+        let refs: Vec<String> = ["t1", "t2", "t3", "t4"].map(String::from).to_vec();
+        let text = inspect(&steps, &refs);
+        assert!(text.chars().count() <= INSPECT_CHARS, "{}", text.chars().count());
+        assert!(!text.contains("[cut at"), "no ref was dropped by the final cut");
+        let share = INSPECT_CHARS / refs.len();
+        let sections: Vec<&str> = text.split("## [").skip(1).collect();
+        assert_eq!(sections.len(), 4, "{text}");
+        for section in &sections {
+            assert!(section.chars().count() + 4 <= share, "{} > {share}", section.chars().count());
+        }
+        let (arguments, output) = sections[0].split_once("\nOutput:\n").unwrap();
+        assert!(arguments.contains("写入的内容") && arguments.ends_with("… [cut]"), "{arguments}");
+        assert!(output.starts_with("wrote 说明.md"), "the output keeps its place: {output}");
+        let (_, output) = sections[1].split_once("\nOutput:\n").unwrap();
+        assert!(output.chars().filter(|c| *c == '结').count() > 100 && output.contains("… [cut]"), "{output}");
+        assert!(sections[2].contains("src\ntests") && sections[3].contains("fn main() {}"), "{text}");
     }
 
     fn step(tool: &str, arguments: Value) -> Step {

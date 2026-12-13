@@ -1486,3 +1486,161 @@ async fn a_hub_whose_principal_cannot_recover_does_not_start() {
     assert!(error.to_string().contains("could not start"), "{error}");
     assert!(!paths.hub_socket().exists(), "the home is left free for the next start");
 }
+
+/// A board that, as it is stopped, has a successor hub try to take the home: the hub's socket
+/// must still be held then (`Marks::release` stops the board first), or the successor's socket
+/// and heartbeat could be taken away by what the ending hub does next.
+struct SuccessorAtStop {
+    paths: Paths,
+    /// Whether the successor's claim went through while the board stopped, and how often it stopped.
+    claimed: Mutex<Vec<bool>>,
+}
+
+impl crate::board_host::HostedBoard for SuccessorAtStop {
+    fn attach(&self, _: crate::board_host::Voice) {}
+    fn serve_public(&self, _: Box<dyn crate::board_host::Connection>) {}
+    fn stop(&self) {
+        self.claimed.lock().unwrap().push(claim(&self.paths).is_ok());
+    }
+}
+
+/// Held by the nodes' accept loop: records, as the loop goes, whether a successor's claim went
+/// through then.
+struct SuccessorAtNodesStop {
+    paths: Paths,
+    claimed: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Drop for SuccessorAtNodesStop {
+    fn drop(&mut self) {
+        self.claimed.lock().unwrap().push(claim(&self.paths).is_ok());
+    }
+}
+
+/// A beat of a hub in another process.
+fn successors_beat() -> Heartbeat {
+    let now = Utc::now().to_rfc3339();
+    Heartbeat {
+        instance_id: None,
+        local: None,
+        pid: std::process::id().wrapping_add(1),
+        started: now.clone(),
+        beat: now,
+        clients: 0,
+        busy: false,
+        cwd: "/".into(),
+        channels: Vec::new(),
+        threads: 1,
+    }
+}
+
+/// P1-17: a hub that ends stops its board and the nodes' accept loop and takes away its own
+/// socket, the nodes' socket, its heartbeat, and Telegram's pairing code while it still holds the
+/// home, then lets go and takes away nothing more. No successor can start while the board or the
+/// nodes' socket is being stopped, and one that starts afterwards keeps its fresh sockets,
+/// heartbeat, and pairing code.
+#[tokio::test]
+async fn a_hub_that_ends_never_takes_away_its_successors_socket_or_heartbeat() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let faux = FauxProvider::new(vec![]);
+    let listener = claim(&paths).unwrap();
+    let node_listener = nypi_mesh::owner_socket::bind(&paths.nodes_socket(), "hub for nodes").unwrap();
+    let node_socket = OwnSocket::of(&node_listener);
+    let nodes_claimed = Arc::new(Mutex::new(Vec::new()));
+    let node_serving = tokio::spawn({
+        let held = SuccessorAtNodesStop { paths: paths.clone(), claimed: nodes_claimed.clone() };
+        async move {
+            let _held = held;
+            loop {
+                let _ = node_listener.accept().await;
+            }
+        }
+    });
+    let telegram_code = paths.home.join("run").join("telegram.code");
+    std::fs::write(&telegram_code, "123456").unwrap();
+    let board = Arc::new(SuccessorAtStop { paths: paths.clone(), claimed: Mutex::default() });
+    let mut network = Network::direct_only(None);
+    network.board = Some(board.clone());
+    let shutdown = CancellationToken::new();
+    let parts = Parts {
+        channels: true,
+        telegram: None,
+        nodes: None,
+        network,
+        rounds: false,
+        opened: None,
+        node_socket: Some(node_socket),
+        node_serving: Some(node_serving),
+    };
+    let serving =
+        tokio::spawn(serve_parts(runtime(home.path(), work.path(), &faux), listener, shutdown.clone(), parts));
+    until("the hub beats", || heartbeat(&paths).is_some()).await;
+    assert!(claim(&paths).is_err(), "one hub per home while it runs");
+
+    shutdown.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(30), serving).await.unwrap().unwrap();
+    assert!(matches!(ended, Ended::Stopped));
+    assert_eq!(*board.claimed.lock().unwrap(), [false], "the board stopped while the hub still held the home");
+    assert!(!paths.hub_socket().exists() && !paths.nodes_socket().exists(), "its own sockets went");
+    assert!(heartbeat(&paths).is_none(), "its own heartbeat went");
+    assert_eq!(
+        *nodes_claimed.lock().unwrap(),
+        [false],
+        "the nodes' accept loop ended (its listener closed) while the hub still held the home"
+    );
+    assert!(!telegram_code.exists(), "Telegram's pairing code went while the hub still held the home");
+
+    // A successor takes the home: nothing of the hub that ended touches it.
+    let successor = claim(&paths).unwrap();
+    let successor_nodes = nypi_mesh::owner_socket::bind(&paths.nodes_socket(), "hub for nodes").unwrap();
+    write_heartbeat(&paths, &successors_beat()).unwrap();
+    std::fs::write(&telegram_code, "654321").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(std::os::unix::net::UnixStream::connect(paths.hub_socket()).is_ok());
+    assert!(std::os::unix::net::UnixStream::connect(paths.nodes_socket()).is_ok());
+    assert_eq!(heartbeat(&paths).unwrap().pid, successors_beat().pid);
+    assert_eq!(std::fs::read_to_string(&telegram_code).unwrap(), "654321", "the successor's pairing code stays");
+    drop((successor, successor_nodes));
+}
+
+/// P1-17: a hub's marks are taken away only while each is still that hub's own. A hub that let
+/// its sockets go (it crashed, or was slow to clean up) and finds a successor's at the same paths
+/// takes none of them away, nor the successor's heartbeat; the successor's own marks still go.
+#[tokio::test]
+async fn an_earlier_hubs_marks_leave_a_successors_files_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let earlier = claim(&paths).unwrap();
+    let earlier_nodes = nypi_mesh::owner_socket::bind(&paths.nodes_socket(), "hub for nodes").unwrap();
+    let earlier_marks = Marks {
+        paths: paths.clone(),
+        hub: OwnSocket::of(&earlier),
+        nodes: Some(OwnSocket::of(&earlier_nodes)),
+        serving_nodes: None,
+        channels: false,
+    };
+    let mut beat = successors_beat();
+    beat.pid = std::process::id();
+    write_heartbeat(&paths, &beat).unwrap();
+    drop((earlier, earlier_nodes));
+
+    // The successor's bind replaces the dead socket files with its own.
+    let successor = claim(&paths).unwrap();
+    let successor_nodes = nypi_mesh::owner_socket::bind(&paths.nodes_socket(), "hub for nodes").unwrap();
+    write_heartbeat(&paths, &successors_beat()).unwrap();
+    earlier_marks.release(None).await;
+    assert!(std::os::unix::net::UnixStream::connect(paths.hub_socket()).is_ok(), "the successor's socket stays");
+    assert!(std::os::unix::net::UnixStream::connect(paths.nodes_socket()).is_ok(), "and its nodes' socket");
+    assert_eq!(heartbeat(&paths).unwrap().pid, successors_beat().pid, "and its heartbeat");
+
+    let successor_marks = Marks {
+        paths: paths.clone(),
+        hub: OwnSocket::of(&successor),
+        nodes: Some(OwnSocket::of(&successor_nodes)),
+        serving_nodes: None,
+        channels: false,
+    };
+    assert!(successor_marks.hub.remove() && !paths.hub_socket().exists(), "a hub's own socket goes");
+    assert!(successor_marks.nodes.as_ref().unwrap().remove() && !paths.nodes_socket().exists());
+}

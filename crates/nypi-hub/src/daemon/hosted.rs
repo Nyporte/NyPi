@@ -11,7 +11,6 @@ use super::*;
 
 /// The hub this process holds, until `close`.
 pub struct Hosted {
-    paths: Paths,
     primary: Arc<PrimaryStream>,
     shutdown: CancellationToken,
     serving: Option<tokio::task::JoinHandle<Ended>>,
@@ -28,34 +27,44 @@ impl Hosted {
         let (opened, open) = oneshot::channel();
         let mut network = Network::direct_only(None);
         network.admin = admin;
-        let parts = Parts { channels: false, telegram: None, nodes: None, network, rounds, opened: Some(opened) };
+        let parts = Parts {
+            channels: false,
+            telegram: None,
+            nodes: None,
+            network,
+            rounds,
+            opened: Some(opened),
+            node_socket: None,
+            node_serving: None,
+        };
         let serving = tokio::spawn(serve_parts(runtime, listener, shutdown.clone(), parts));
         let primary = match open.await {
             Ok(Ok(primary)) => primary,
             // The service ended before its conversation was up: nothing of it runs, and what
-            // says a hub is here goes with it, so the next start finds the home free.
+            // says a hub is here went with it (taken away by the service while it still held the
+            // socket, never after), so the next start finds the home free.
             failed => {
                 let _ = serving.await;
-                remove(&paths);
                 return Err(match failed {
                     Ok(Err(why)) => anyhow::anyhow!("the hub could not start: {why}"),
                     _ => anyhow::anyhow!("the hub stopped as it started"),
                 });
             }
         };
-        Ok(Hosted { paths, primary, shutdown, serving: Some(serving) })
+        Ok(Hosted { primary, shutdown, serving: Some(serving) })
     }
 
     /// End the hub: its conversation closes as a terminal's always did (a run under way is
     /// stopped, and reflections on the last tasks save what they learned), then the service
-    /// stops, and what says a hub is here is taken away. What its reflections had to say.
+    /// stops, and what says a hub is here is taken away (by the service, while it still holds
+    /// the socket: a successor that starts once it is let go keeps its own). What its
+    /// reflections had to say.
     pub async fn close(mut self) -> Vec<String> {
         let said = self.primary.thread().close().await;
         self.shutdown.cancel();
         if let Some(serving) = self.serving.take() {
             let _ = serving.await;
         }
-        remove(&self.paths);
         said
     }
 }

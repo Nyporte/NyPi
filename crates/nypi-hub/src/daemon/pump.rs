@@ -11,11 +11,35 @@ use super::*;
 use crate::records::{ApprovalAsked, FromHub, HubRecord, LaneSummary, Outgoing, Settled, settled_report};
 
 /// Records a slow client may fall behind by before it is told it missed some.
-pub(super) const BACKLOG: usize = 4096;
+pub(crate) const BACKLOG: usize = 4096;
 
 /// What a channel's command ids start with, by its own choice: the hub knows a channel's
 /// commands by the port they came through, not by their ids.
 pub const CHANNEL_ID: &str = "ch:";
+
+/// What the pump has followed of a thread's runs, kept without loss beside the record stream
+/// (whose `broadcast` drops what a slow reader lags behind by). A job (jobs.rs) waits on this to
+/// know its runs have ended: each count is bumped only after `follow` has finished with the
+/// record, so the notice a settled run owes is in the outbox before the job closes its thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// `AgentSettled` records followed to their end.
+    pub(crate) settled: usize,
+    /// A command was refused: no run follows it.
+    pub(crate) refused: bool,
+    /// The pump has stopped (its input closed, or it was aborted or panicked): nothing more
+    /// will be followed, so nobody may wait for more.
+    pub(crate) ended: bool,
+}
+
+/// Marks the tally ended however the pump stops, an abort (the thread dropped) included.
+struct PumpEnded(Arc<Hub>);
+
+impl Drop for PumpEnded {
+    fn drop(&mut self) {
+        self.0.tally.send_modify(|tally| tally.ended = true);
+    }
+}
 
 /// Live instances under one channel name. A paired instance can also deliver approval questions.
 #[derive(Default)]
@@ -73,6 +97,8 @@ impl Drop for RunningChannel {
 pub(super) struct Hub {
     /// Every record the thread emits, typed, to every client; each serialized at most once.
     pub(super) lines: broadcast::Sender<Arc<Outgoing>>,
+    /// What the pump has followed, without loss (`Tally`).
+    pub(super) tally: tokio::sync::watch::Sender<Tally>,
     pub(super) clients: AtomicUsize,
     pub(super) busy: AtomicBool,
     /// The pool's tasks working beside the conversation's own run (decision D78), as the pump
@@ -113,6 +139,7 @@ impl Hub {
     pub(super) fn new(about: Hello, runtime: &mut nypi_core::runtime::Runtime, job: bool) -> Arc<Self> {
         Arc::new(Hub {
             lines: broadcast::channel(BACKLOG).0,
+            tally: tokio::sync::watch::Sender::new(Tally::default()),
             clients: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
             lanes: Mutex::default(),
@@ -333,6 +360,7 @@ pub(super) async fn pump(
     teller: Teller,
     gate: Option<oneshot::Receiver<()>>,
 ) {
+    let _ended = PumpEnded(hub.clone());
     if let Some(gate) = gate {
         let _ = gate.await;
     }
@@ -351,6 +379,13 @@ pub(super) async fn pump(
             }
         };
         follow(&hub, &teller, &mut run, &mut relays, &out.record).await;
+        // Counted only once `follow` is done with it: a waiter that sees the count may tear the
+        // thread (and this pump) down, and the record's notice is already told.
+        match &out.record.body {
+            FromHub::AgentSettled(_) => hub.tally.send_modify(|tally| tally.settled += 1),
+            FromHub::Response(response) if !response.success => hub.tally.send_modify(|tally| tally.refused = true),
+            _ => {}
+        }
         hub.broadcast(out);
     }
 }

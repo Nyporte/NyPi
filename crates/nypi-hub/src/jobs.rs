@@ -22,11 +22,10 @@ use nypi_core::place::{DeviceFolder, Remote};
 use nypi_core::pulse::{PulseBus, PulseId, PulseSource};
 use nypi_core::runtime::{HandingOver, Runtime, RuntimeOptions, SessionMode};
 use nypi_hub_proto::{Command, Origin, Prompt, Request};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::Notify;
 
 use crate::daemon::{PrimaryStream, Role, Thread};
 use crate::notify::{self, Notice, Notifier, Outlets};
-use crate::records::FromHub;
 
 /// Something to carry out that no conversation asked for.
 #[derive(Debug)]
@@ -188,8 +187,10 @@ impl Jobs {
             return crate::daemon::log(&format!("job not started, the hub is handed over: {}", order.what()));
         }
         let jobs = self.clone();
-        jobs.0.running.fetch_add(1, Ordering::SeqCst);
+        // Counted out by a guard, so a job that panics or is dropped never leaves `running` up.
+        let counted = Running::count(&jobs.0);
         tokio::spawn(async move {
+            let _counted = counted;
             let what = order.what();
             crate::daemon::log(&format!("job: {what}"));
             if let Err(error) = jobs.carry_out(order).await {
@@ -202,8 +203,6 @@ impl Jobs {
                     Notice { source: "jobs", level: AlertLevel::Error, text: &text, task: None, shown_in: None };
                 notify::post(paths, Some(&notifier), notice).await;
             }
-            jobs.0.running.fetch_sub(1, Ordering::SeqCst);
-            jobs.0.settled.notify_waiters();
         });
     }
 
@@ -253,11 +252,13 @@ impl Jobs {
                 if inner.primary.thread().session() == Some(task.session_id.as_str()) {
                     return Ok(());
                 }
-                // One job per session: it takes up every task that session left.
-                if !inner.sessions.lock().unwrap().insert(session.clone()) {
+                // One job per session: it takes up every task that session left. The claim is
+                // a guard, so the session is free again however the job ends: settled, failed,
+                // panicked, or dropped mid-run (a later resume of it is never shut out).
+                let Some(_claim) = SessionClaim::take(&self.0, &session) else {
                     return Ok(());
-                }
-                let ran = async {
+                };
+                async {
                     let opened = SessionMode::Open(session.clone());
                     // A task at another device is taken up there, never with this computer's tools.
                     let runtime = match remote {
@@ -267,9 +268,7 @@ impl Jobs {
                     self.job(runtime, Role::Job { origin: "resume" }).await;
                     anyhow::Ok(())
                 }
-                .await;
-                inner.sessions.lock().unwrap().remove(&session);
-                ran
+                .await
             }
         }
     }
@@ -287,25 +286,61 @@ impl Jobs {
             live.retain(|held| held.strong_count() > 0);
             live.push(Arc::downgrade(&thread));
         }
-        // Subscribed before the records are let go, so the job is seen from its first record.
-        let mut records = thread.records();
+        // Watched before the records are let go, so the job is seen from its first record. The
+        // tally is lossless (a flood of streamed records cannot hide a settlement, as it could on
+        // the lagging record stream) and counts a settlement only after the pump has told its
+        // notice, so closing the thread below never swallows it. A pump that stops, or a
+        // refused command, ends the wait too: no more runs will settle.
+        let mut tally = thread.tally();
         thread.release();
-        let mut left = thread.resuming;
-        while left > 0 {
-            let out = match records.recv().await {
-                Ok(out) => out,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
-            match &out.record.body {
-                FromHub::AgentSettled(_) => left -= 1,
-                // The command was refused: no run will follow.
-                FromHub::Response(response) if !response.success => break,
-                _ => {}
-            }
-        }
+        let left = thread.resuming;
+        let _ = tally.wait_for(|tally| tally.settled >= left || tally.refused || tally.ended).await;
         thread.close().await;
     }
+}
+
+/// One order counted in `Inner::running` until this is dropped, however its job ends.
+struct Running(Arc<Inner>);
+
+impl Running {
+    fn count(inner: &Arc<Inner>) -> Running {
+        inner.running.fetch_add(1, Ordering::SeqCst);
+        Running(inner.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+        self.0.settled.notify_waiters();
+    }
+}
+
+/// A session a job holds in `Inner::sessions`, given back when this is dropped: on a panic or a
+/// cancelled job future too.
+struct SessionClaim<'a> {
+    inner: &'a Inner,
+    session: PathBuf,
+}
+
+impl<'a> SessionClaim<'a> {
+    /// None when another job holds the session.
+    fn take(inner: &'a Inner, session: &std::path::Path) -> Option<SessionClaim<'a>> {
+        let taken = sessions(inner).insert(session.to_path_buf());
+        taken.then(|| SessionClaim { inner, session: session.to_path_buf() })
+    }
+}
+
+impl Drop for SessionClaim<'_> {
+    fn drop(&mut self) {
+        sessions(self.inner).remove(&self.session);
+    }
+}
+
+/// The sessions jobs hold. A panic while the lock was held leaves the set as it was (each change
+/// is one insert or remove), so a poisoned lock is still read: a release must never be skipped.
+fn sessions(inner: &Inner) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+    inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -528,23 +563,19 @@ mod tests {
         assert!(heard.iter().any(|pulse| matches!(pulse.payload, nypi_core::pulse::PulsePayload::RunSettled { .. })));
     }
 
-    #[tokio::test]
-    async fn an_interrupted_task_is_taken_up_again_in_its_own_session_once() {
+    /// A session with one finished run (the first scripted response), and then a task its
+    /// process died in the middle of.
+    async fn left_unfinished(
+        home: &std::path::Path,
+        work: &std::path::Path,
+        make: &MakeRuntime,
+    ) -> (Ledger, TaskRecord) {
         use nypi_core::ledger::{LedgerEvent, new_task_id};
-        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let paths = Paths { home: home.path().to_path_buf() };
-        let faux = FauxProvider::new(vec![
-            FauxResponse::text("Started on it.\n\nDone: first part."),
-            FauxResponse::text("Finished the report.\n\nDone: the report is built."),
-        ]);
-        let make = faux_runtimes(home.path(), &faux);
-
-        // A session with one finished run, and then a task its process died in the middle of.
+        let paths = Paths { home: home.to_path_buf() };
         let (session_id, session_path) = {
-            let mut first =
-                make(work.path().to_path_buf(), SessionMode::New, PulseBus::new(), None, HandingOver::default())
-                    .await
-                    .unwrap();
+            let mut first = make(work.to_path_buf(), SessionMode::New, PulseBus::new(), None, HandingOver::default())
+                .await
+                .unwrap();
             let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
             let job = nypi_core::runtime::Job::Prompt("start the report".into());
             first.run_job(&job, Default::default(), &events).await.unwrap();
@@ -564,7 +595,7 @@ mod tests {
                 parent: None,
                 session_id,
                 session_path: Some(session_path),
-                cwd: work.path().to_path_buf(),
+                cwd: work.to_path_buf(),
                 remote: None,
                 pid: dead_pid(),
                 pulse: None,
@@ -575,6 +606,28 @@ mod tests {
             .unwrap();
         let interrupted = ledger.get(&task).unwrap();
         assert!(interrupted.is_interrupted());
+        (ledger, interrupted)
+    }
+
+    /// Job runtimes from `make`, counting how many were asked for.
+    fn counting(make: MakeRuntime, made: Arc<AtomicUsize>) -> MakeRuntime {
+        Arc::new(move |cwd, session, pulses, place, handing_over| {
+            made.fetch_add(1, Ordering::SeqCst);
+            make(cwd, session, pulses, place, handing_over)
+        })
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_task_is_taken_up_again_in_its_own_session_once() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let faux = FauxProvider::new(vec![
+            FauxResponse::text("Started on it.\n\nDone: first part."),
+            FauxResponse::text("Finished the report.\n\nDone: the report is built."),
+        ]);
+        let make = faux_runtimes(home.path(), &faux);
+        let (ledger, interrupted) = left_unfinished(home.path(), work.path(), &make).await;
+        let task = interrupted.id.clone();
 
         // The watchdog may hand the same session over twice before the first job has it open.
         let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), make);
@@ -587,5 +640,141 @@ mod tests {
         assert_eq!(faux.requests().len(), 2, "the task ran once more, not twice");
         let told = Outbox::new(paths.outbox()).load();
         assert!(told.iter().any(|notice| notice.text == "Done: the report is built."), "{told:?}");
+    }
+
+    /// More streamed records than the record stream keeps (`BACKLOG`) come before the run's
+    /// settlement: a reader of the record stream that does not keep up is told it lagged (the
+    /// stream really did lose records), yet the job still sees its run end (the pump's tally
+    /// loses nothing), closes, gives its session back, and the settlement's notice is in the
+    /// outbox by then, because the pump counts a settlement only after telling it.
+    #[tokio::test]
+    async fn a_flood_of_streamed_records_cannot_hide_a_jobs_end() {
+        use nypi_ai::providers::faux::FauxStep;
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        // Held until the record stream below is watched, so every record of the flood is sent
+        // after it subscribed.
+        let gate = Arc::new(Notify::new());
+        let mut flood = vec![FauxStep::Hold(gate.clone())];
+        flood.extend((0..crate::daemon::BACKLOG + 2000).map(|_| FauxStep::Text("·".into())));
+        flood.push(FauxStep::Text("\n\nDone: the flood is through.".into()));
+        let faux = FauxProvider::new(vec![
+            FauxResponse::text("Started on it.\n\nDone: first part."),
+            FauxResponse { steps: flood, stop_reason: nypi_ai::types::StopReason::Stop, error: None },
+        ]);
+        let make = faux_runtimes(home.path(), &faux);
+        let (ledger, interrupted) = left_unfinished(home.path(), work.path(), &make).await;
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), make);
+        jobs.take(Order::Resume(Box::new(interrupted.clone())));
+
+        // The job's thread is up and its run holds the model's answer: its record stream is
+        // watched by a reader that reads nothing until the job is over.
+        let mut records = None;
+        for _ in 0..800 {
+            let thread = jobs.0.live.lock().unwrap().iter().find_map(std::sync::Weak::upgrade);
+            if let Some(thread) = thread.filter(|_| faux.requests().len() >= 2) {
+                records = Some(thread.records());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let mut records = records.expect("the job is under way");
+        assert!(sessions(&jobs.0).contains(interrupted.session_path.as_ref().unwrap()));
+        gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(60), jobs.wait()).await.expect("the job closed");
+
+        assert!(
+            matches!(records.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(lost)) if lost > 0),
+            "the record stream lost records to the flood"
+        );
+        assert!(sessions(&jobs.0).is_empty(), "the session was given back");
+        assert_eq!(ledger.get(&interrupted.id).unwrap().state, TaskState::Done);
+        let told = Outbox::new(paths.outbox()).load();
+        assert!(told.iter().any(|notice| notice.text == "Done: the flood is through."), "{told:?}");
+    }
+
+    /// A job dropped mid-run (its future cancelled, as a hub shutting down does) gives its
+    /// session back: the next resume of that session opens a runtime of its own instead of being
+    /// taken for a duplicate.
+    #[tokio::test]
+    async fn a_job_dropped_mid_run_gives_its_session_back() {
+        use nypi_ai::providers::faux::FauxStep;
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let gate = Arc::new(Notify::new());
+        let faux = FauxProvider::new(vec![
+            FauxResponse::text("Started on it.\n\nDone: first part."),
+            FauxResponse {
+                steps: vec![FauxStep::Hold(gate)],
+                stop_reason: nypi_ai::types::StopReason::Stop,
+                error: None,
+            },
+        ]);
+        faux.push(FauxResponse::text("Done: taken up again."));
+        let made = Arc::new(AtomicUsize::new(0));
+        let make = counting(faux_runtimes(home.path(), &faux), made.clone());
+        let (_ledger, interrupted) = left_unfinished(home.path(), work.path(), &make).await;
+        made.store(0, Ordering::SeqCst);
+        let session = interrupted.session_path.clone().unwrap();
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), make);
+
+        let order = Order::Resume(Box::new(interrupted.clone()));
+        let first = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.carry_out(order).await }
+        });
+        // Mid-run: the resumed run has asked the model, which holds its answer.
+        for _ in 0..400 {
+            if faux.requests().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(faux.requests().len(), 2, "the job is under way");
+        assert!(sessions(&jobs.0).contains(&session));
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(sessions(&jobs.0).is_empty(), "the dropped job gave its session back");
+
+        let again = jobs.carry_out(Order::Resume(Box::new(interrupted)));
+        tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("not shut out").unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 2, "the second resume opened the session again");
+        assert!(sessions(&jobs.0).is_empty());
+    }
+
+    /// A job that panics is counted out and gives its session back, so the hub's accounting
+    /// stays true and the session can be taken up again.
+    #[tokio::test]
+    async fn a_job_that_panics_gives_its_session_and_count_back() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let panicking: MakeRuntime =
+            Arc::new(|_, _, _, _, _| Box::pin(async { panic!("a job's runtime could not be made") }));
+        let jobs = Jobs::new(paths.clone(), quiet_primary(home.path()), panicking);
+        let session = home.path().join("left.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let ledger = Ledger::new(paths.ledger());
+        let task = nypi_core::ledger::TaskId("t-panics".into());
+        ledger
+            .append(&nypi_core::ledger::LedgerEvent::Created {
+                task: task.clone(),
+                at: chrono::Utc::now().to_rfc3339(),
+                goal: "build the report".into(),
+                prompt: "build the report".into(),
+                owner: "lucia".into(),
+                origin: "cli".into(),
+                parent: None,
+                session_id: "another".into(),
+                session_path: Some(session),
+                cwd: home.path().to_path_buf(),
+                remote: None,
+                pid: dead_pid(),
+                pulse: None,
+            })
+            .unwrap();
+        jobs.take(Order::Resume(Box::new(ledger.get(&task).unwrap())));
+        tokio::time::timeout(std::time::Duration::from_secs(20), jobs.wait()).await.expect("counted out");
+        assert_eq!(jobs.running(), 0);
+        assert!(sessions(&jobs.0).is_empty(), "the panicked job gave its session back");
     }
 }

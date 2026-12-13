@@ -455,7 +455,16 @@ pub async fn serve_hub(
         home,
         listener,
         shutdown,
-        Parts { channels: true, telegram, nodes, network, rounds: true, opened: None },
+        Parts {
+            channels: true,
+            telegram,
+            nodes,
+            network,
+            rounds: true,
+            opened: None,
+            node_socket: None,
+            node_serving: None,
+        },
     )
     .await
 }
@@ -471,6 +480,13 @@ pub(crate) struct Parts {
     pub(crate) rounds: bool,
     /// Told the conversation once it is open, or why it could not open.
     pub(crate) opened: Option<oneshot::Sender<Result<Arc<PrimaryStream>, String>>>,
+    /// The nodes' socket the daemon bound beside the hub's (`run`): let go with it, in the same
+    /// place, so neither is taken away from a successor.
+    pub(crate) node_socket: Option<OwnSocket>,
+    /// What takes the nodes' connections on `node_socket` (`Nodes::serve`): stopped, and its
+    /// listener closed, before the hub's socket is let go, so no node links to a hub that has
+    /// handed the home on.
+    pub(crate) node_serving: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// `serve_hub`, from its parts.
@@ -480,7 +496,19 @@ pub(crate) async fn serve_parts(
     shutdown: CancellationToken,
     parts: Parts,
 ) -> Ended {
-    let Parts { channels, telegram, nodes, network, rounds, opened } = parts;
+    let Parts { channels, telegram, nodes, network, rounds, opened, node_socket, node_serving } = parts;
+    // What says this hub is here, as this hub made it, and the board it hosts: the board stops
+    // and the marks go (each only while it is still this hub's) before the socket is let go,
+    // however the service ends, so no successor's socket or heartbeat is ever taken away and no
+    // write reaches this hub's board once another hub can start.
+    let marks = Marks {
+        paths: home.paths.clone(),
+        hub: OwnSocket::of(&listener),
+        nodes: node_socket,
+        serving_nodes: node_serving,
+        channels,
+    };
+    let board = network.board.clone();
     // Every runtime of this hub sees a move under way the same (decision D95): the home runtime's
     // own flag, given to each runtime made after it (decision D156).
     let handover = Arc::new(Handover::of(home.handing_over()));
@@ -511,6 +539,9 @@ pub(crate) async fn serve_parts(
             let why = format!("the conversation could not open: {error}");
             log(&format!("hub not started: {why}"));
             outlets.clear();
+            // The failed hub's own claim goes before it is let go (with `listener`, as this
+            // returns): the next start finds the home free.
+            marks.release(board.as_deref()).await;
             if let Some(opened) = opened {
                 let _ = opened.send(Err(why.clone()));
             }
@@ -672,6 +703,8 @@ pub(crate) async fn serve_parts(
         // which a link or a job still running could otherwise keep alive past the stop.
         threads.thread().halt();
         jobs.halt();
+        marks.release(board.as_deref()).await;
+        drop(claim);
         return Ended::Stopped;
     }
     // Cut off where it is, as a restart would: the hub that starts from this state resumes it.
@@ -685,9 +718,45 @@ pub(crate) async fn serve_parts(
         handover.finish(outcome);
     }
     handover.outcome().await;
-    remove(&paths);
+    marks.release(board.as_deref()).await;
     drop(claim);
     Ended::Handover(handover)
+}
+
+/// What says a hub is here, as this hub made it: its socket, the nodes' socket when the daemon
+/// bound one (with what takes its connections), its heartbeat, and the Telegram pairing code
+/// when it ran the channels.
+struct Marks {
+    paths: Paths,
+    hub: OwnSocket,
+    nodes: Option<OwnSocket>,
+    serving_nodes: Option<tokio::task::JoinHandle<()>>,
+    channels: bool,
+}
+
+impl Marks {
+    /// Stop the board this hub hosts and the nodes' accept loop, then take away its own marks,
+    /// while the hub's socket is still held: the caller lets the socket go only after this, so a
+    /// successor's files at the same paths are never taken away. The beat writer has stopped (it
+    /// is joined before), so no beat follows. Stopping a board is idempotent.
+    async fn release(self, board: Option<&dyn crate::board_host::HostedBoard>) {
+        if let Some(board) = board {
+            board.stop();
+        }
+        // Joined, not only aborted: the nodes' listener is closed once this returns.
+        if let Some(serving) = self.serving_nodes {
+            serving.abort();
+            let _ = serving.await;
+        }
+        if let Some(nodes) = &self.nodes {
+            nodes.remove();
+        }
+        if self.channels {
+            crate::channels::telegram::remove(&self.paths);
+        }
+        forget_own_heartbeat(&self.paths);
+        self.hub.remove();
+    }
 }
 
 /// Take the home's hub socket for this process (decision D153): an error when another hub has
@@ -725,6 +794,7 @@ pub async fn run(
     // carries the node's protocol only.
     nodes.started();
     let node_listener = nypi_mesh::owner_socket::bind(&paths.nodes_socket(), "hub for nodes")?;
+    let node_socket = OwnSocket::of(&node_listener);
     let registering = tokio::spawn(nodes.clone().serve(node_listener));
     log(&format!(
         "hub started (pid {}), model {}, working in {}",
@@ -744,24 +814,32 @@ pub async fn run(
     };
     let shutdown = CancellationToken::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let serving = serve_hub(runtime, listener, shutdown.clone(), telegram, Some(nodes.clone()), network);
+    let parts = Parts {
+        channels: true,
+        telegram,
+        nodes: Some(nodes.clone()),
+        network,
+        rounds: true,
+        opened: None,
+        node_socket: Some(node_socket),
+        node_serving: Some(registering),
+    };
+    let serving = serve_parts(runtime, listener, shutdown.clone(), parts);
     tokio::pin!(serving);
     let ended = tokio::select! {
         ended = &mut serving => ended,
         _ = terminate.recv() => { shutdown.cancel(); serving.await }
         _ = tokio::signal::ctrl_c() => { shutdown.cancel(); serving.await }
     };
-    registering.abort();
+    // The service stopped the board and the nodes' socket and took away its own marks (sockets,
+    // heartbeat, and Telegram's pairing code) before it let the hub's socket go: nothing here
+    // takes away a file again, since by now a successor may hold the same paths.
     let code = match ended {
         Ended::Stopped => 0,
-        // Nothing of the hub ran: what says one is here goes, and the start is an error, so
-        // the supervisor sees a failed start rather than a hub that holds the home and is dead.
+        // Nothing of the hub ran: what says one is here went with the service, and the start is
+        // an error, so the supervisor sees a failed start rather than a hub that holds the home
+        // and is dead.
         Ended::Failed(why) => {
-            if let Some(board) = &board {
-                board.stop();
-            }
-            remove(&paths);
-            crate::channels::telegram::remove(&paths);
             anyhow::bail!("the hub could not start: {why}");
         }
         // The supervisor runs this machine as what the handover made it.
@@ -781,13 +859,7 @@ pub async fn run(
             }
         },
     };
-    // The board goes with the hub it is part of.
-    if let Some(board) = &board {
-        board.stop();
-    }
     log("hub stopped");
-    remove(&paths);
-    crate::channels::telegram::remove(&paths);
     Ok(code)
 }
 

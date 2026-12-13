@@ -254,6 +254,13 @@ async fn stop_work(remote: &Arc<remote::Remote>) -> Result<(), String> {
     handover.flag.begin();
     let settings = hub_settings(&remote.paths);
     principal_idle(&remote.paths, Duration::from_secs(settings.hub.handover_wait_seconds)).await;
+    // The board stops before the work is quiesced and long before the last difference is
+    // scanned: a setting, a prompt, or an answer written through it after that scan would be
+    // left behind on this machine and lost to the new hub. It is stopped after the Principal's
+    // grace, so a question asked meanwhile can still be answered on it; stopping is idempotent,
+    // and a move that does not happen ends this hub with code 75, so the supervisor starts it
+    // and its board again.
+    stop_board(remote);
     handover.flag.set(true);
     let thread = remote.primary.thread();
     thread.send(Request::new(Some("handover".into()), Command::Abort));
@@ -301,6 +308,11 @@ fn stop_board(remote: &remote::Remote) {
 /// then did not happen. A higher epoch heard while the move runs wins: the move is abandoned and
 /// this hub steps down (decision D132), checked once the work has ended and again before the
 /// hub becomes the target's node.
+///
+/// A move that does not happen is told to the target (`Said::Abandoned`, once, written and
+/// flushed within `SAY_WAIT`) before the handover is finished: finishing lets the service end
+/// and the process exit, which could otherwise cut the link before the word is out and leave the
+/// target waiting on a move nobody will make.
 pub(super) async fn move_out<R, W>(
     remote: &Arc<remote::Remote>,
     peer: &Peer,
@@ -314,29 +326,81 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let Err(Unmoved { reason, outcome, tell }) = moving_out(remote, peer, fingerprint, read, write, via, stop).await
+    else {
+        return Ok(());
+    };
+    let refusal = Said::Abandoned { reason: reason.clone() };
+    if tell && !matches!(tokio::time::timeout(SAY_WAIT, standby::say(write, &refusal)).await, Ok(Ok(()))) {
+        log(&format!("{} was not told that the move did not happen", peer.name));
+    }
+    if let Some(outcome) = outcome {
+        remote.handover.finish(outcome);
+    }
+    Err(reason)
+}
+
+/// How long the target is given to take the word that a move did not happen.
+const SAY_WAIT: Duration = Duration::from_secs(10);
+
+/// A move that did not happen: why, and how the handover ends, when it had begun (the hub
+/// starts again, or it steps down). `move_out` finishes the handover with it only once the
+/// target has been told.
+struct Unmoved {
+    reason: String,
+    outcome: Option<Outcome>,
+    /// Whether the target is still to be told: not when writing to it has failed already, since
+    /// a second word on a broken link would only fail again.
+    tell: bool,
+}
+
+impl From<String> for Unmoved {
+    /// Refused before the handover began: nothing of the hub changed, so nothing is finished.
+    fn from(reason: String) -> Unmoved {
+        Unmoved { reason, outcome: None, tell: true }
+    }
+}
+
+/// `move_out`, up to its end: a move that does not happen comes back as `Unmoved`, never told
+/// and never finished here.
+async fn moving_out<R, W>(
+    remote: &Arc<remote::Remote>,
+    peer: &Peer,
+    fingerprint: &str,
+    read: &mut BufReader<R>,
+    write: &mut W,
+    via: remote::Via,
+    stop: &CancellationToken,
+) -> Result<(), Unmoved>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let handover = remote.handover.clone();
     let paths = &remote.paths;
     // Heard before anything stops (decision D95): the old hub stops its work only for a move that
     // can go through, never for a link that went quiet or said something else.
     let heard = tokio::select! {
         heard = tokio::time::timeout(Duration::from_secs(30), standby::hear(read)) => heard,
-        _ = stop.cancelled() => return Err("the link was closed".into()),
+        _ = stop.cancelled() => return Err(Unmoved::from("the link was closed".to_string())),
     };
     // A restarted active hub is authoritative evidence that the earlier attempt aborted.
     // During an in-flight decision silence leaves the target prepared for another query.
     if matches!(heard, Ok(Ok(Said::Confirm { .. }))) {
         if handover.mode() == Mode::Idle {
+            // The answer to a confirmation, not a move of this hub's: nothing to finish, and
+            // nothing more to say when the answer could not be written.
             standby::say(write, &Said::Abandoned { reason: "the hub did not commit this move".into() })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| Unmoved { reason: e.to_string(), outcome: None, tell: false })?;
         }
         return Ok(());
     }
     let Ok(Ok(Said::Have { manifest, direct })) = heard else {
-        return Err("the machine did not say what its copy has".into());
+        return Err(Unmoved::from("the machine did not say what its copy has".to_string()));
     };
     if !handover.begin() {
-        return Err("a move of the hub is under way already, or it is stepping down".into());
+        return Err(Unmoved::from("a move of the hub is under way already, or it is stepping down".to_string()));
     }
     log(&format!("{} takes the hub's place; stopping work", peer.name));
     let failed = |reason: String| {
@@ -344,12 +408,10 @@ where
         // A higher epoch heard meanwhile is what the hub does instead of starting again.
         if let Err(higher) = handover.may_go_on() {
             log(&format!("the move to {} did not happen ({reason}); a higher epoch was heard", peer.name));
-            settle_step_down(remote, higher);
-            return reason;
+            return Unmoved { reason, outcome: Some(settle_step_down(remote, higher)), tell: true };
         }
         log(&format!("the move to {} did not happen ({reason}); the hub starts again", peer.name));
-        handover.finish(Outcome::Resume { reason: reason.clone() });
-        reason
+        Unmoved { outcome: Some(Outcome::Resume { reason: reason.clone() }), reason, tell: true }
     };
     stop_work(remote).await.map_err(&failed)?;
     if let Err(higher) = handover.may_go_on() {
@@ -422,7 +484,7 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     remote.live.close_all();
-    stop_board(remote);
+    // The board was stopped with the work (`stop_work`), before the last difference.
     handover.flag.set(false);
     match durable {
         Ok(()) => {
@@ -438,21 +500,20 @@ where
 /// How long a move or a standby copy waits for the target to apply a batch.
 const APPLY_WAIT: Duration = Duration::from_secs(600);
 
-/// A move given up for a higher epoch heard while it ran: the target is told, so it keeps its
-/// home as it was, and this hub steps down. Returns why, for the log.
-fn abandoned(remote: &Arc<remote::Remote>, higher: u64) -> String {
+/// A move given up for a higher epoch heard while it ran: the target is told (by `move_out`),
+/// so it keeps its home as it was, and this hub steps down.
+fn abandoned(remote: &Arc<remote::Remote>, higher: u64) -> Unmoved {
     let reason = format!("another hub holds epoch {higher}");
     remote.handover.flag.set(false);
-    settle_step_down(remote, higher);
-    reason
+    Unmoved { reason, outcome: Some(settle_step_down(remote, higher)), tell: true }
 }
 
 /// Step down for `higher` once the work has ended, as the service's end does when no move is
-/// under way: the one place a move that met a higher epoch does it.
-fn settle_step_down(remote: &Arc<remote::Remote>, higher: u64) {
+/// under way: the one place a move that met a higher epoch does it. The outcome is the
+/// handover's to finish with once the target has been told.
+fn settle_step_down(remote: &Arc<remote::Remote>, higher: u64) -> Outcome {
     remote.live.close_all();
-    let outcome = step_down(&remote.paths, higher);
-    remote.handover.finish(outcome);
+    step_down(&remote.paths, higher)
 }
 
 /// Keep a personal node's standby copy current (`standby` link) until the link ends.

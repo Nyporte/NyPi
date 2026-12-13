@@ -102,7 +102,9 @@ pub(super) fn write_heartbeat(paths: &Paths, beat: &Heartbeat) -> std::io::Resul
     status_file(paths).write(beat)
 }
 
-/// Take away what says the hub is there.
+/// Take away what says the hub is there, whoever put it there: for a hub known to be gone. A
+/// hub taking away its own marks as it ends uses `OwnSocket` and `forget_own_heartbeat`, which
+/// leave a successor's alone.
 pub fn remove(paths: &Paths) {
     let _ = std::fs::remove_file(paths.hub_socket());
     let _ = std::fs::remove_file(paths.nodes_socket());
@@ -113,4 +115,55 @@ pub fn remove(paths: &Paths) {
 /// is left alone: binding replaces a dead one and refuses to take a live one.
 pub fn forget_heartbeat(paths: &Paths) {
     let _ = std::fs::remove_file(heartbeat_path(paths));
+}
+
+/// Drop this process's heartbeat, and never a successor's: once this hub let its socket go,
+/// another may already be beating in the same file.
+pub(crate) fn forget_own_heartbeat(paths: &Paths) {
+    status_file(paths).remove_own();
+}
+
+/// What tells one socket file from another put at the same path: its device, its inode, and
+/// when its inode was made (an inode number can be given again once freed).
+type FileId = (u64, u64, i64, i64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|meta| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
+/// A socket file as this hub bound it, taken away only while it is still that very file. A hub
+/// that has let its socket go may find a successor's at the same path (the successor's bind
+/// replaces a dead socket file), and taking that away would leave two hubs, the successor
+/// unreachable; one whose file is not this one's is left as it is.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnSocket {
+    path: PathBuf,
+    id: Option<FileId>,
+}
+
+impl OwnSocket {
+    /// The socket file at `path`, as it is now: read while this hub still listens on it, so it
+    /// is this hub's.
+    pub(crate) fn at(path: &Path) -> OwnSocket {
+        OwnSocket { path: path.to_path_buf(), id: file_id(path) }
+    }
+
+    /// The socket file `listener` is bound to, as it is now.
+    pub(crate) fn of(listener: &UnixListener) -> OwnSocket {
+        let path = listener.local_addr().ok().and_then(|at| at.as_pathname().map(Path::to_path_buf));
+        match path {
+            Some(path) => OwnSocket::at(&path),
+            None => OwnSocket { path: PathBuf::new(), id: None },
+        }
+    }
+
+    /// Unlink the file while it is still this hub's. Done while the listener is still held, so no
+    /// other hub can have bound the path meanwhile; true when it was taken away.
+    pub(crate) fn remove(&self) -> bool {
+        match self.id {
+            Some(id) if file_id(&self.path) == Some(id) => std::fs::remove_file(&self.path).is_ok(),
+            _ => false,
+        }
+    }
 }
