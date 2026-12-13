@@ -1,7 +1,8 @@
 //! The Principal (decision D84): the executive plane of a conversation. The chat module talks
 //! with the user and reads; the task pool's workers act on devices; the Principal, between
 //! them, decides. It runs on the strongest model, never speaks to the user (it asks the chat
-//! module to, with `stimulate_chat`), and its objective is to advance the user's goals: it
+//! module to: `stimulate_chat` tells, and `ask_chairman` puts a decision that is the Chairman's,
+//! decision D220), and its objective is to advance the user's goals: it
 //! starts, steers, reviews, and sends back tasks, and keeps Lucia's own stores (vault, goals,
 //! memory, assets, schedules).
 //!
@@ -49,7 +50,7 @@ pub use fallback::AcpSource;
 
 use journal::{Logs, Transition};
 use runner::{Runner, Touched, Wake};
-use tools::{Attributing, ConcludeActivation, InspectTaskEvidence, StimulateChat, task_tools};
+use tools::{AskChairman, Attributing, ConcludeActivation, InspectTaskEvidence, StimulateChat, task_tools};
 
 /// The module name on pulses and audit records.
 pub const PRINCIPAL_MODULE: &str = "principal";
@@ -571,6 +572,64 @@ pub struct Stimulus {
     /// a reply in words works everywhere.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<DecisionChoice>,
+    /// Which of the Chairman's four matters the question is, as `ask_chairman` named it (decision
+    /// D220). None for everything `stimulate_chat` tells, and for a stimulus written before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<ChairmanMatter>,
+}
+
+/// The four matters that are the Chairman's to decide (decisions D154, D220): the only questions
+/// `ask_chairman` takes, each named by its `category`. Every other choice is the General
+/// Manager's, and `stimulate_chat` cannot ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChairmanMatter {
+    /// Spending money, a paid purchase, or a commercial commitment.
+    Money,
+    /// Credentials or two-factor codes, proving identity, or signing anything legal.
+    CredentialsOrLegal,
+    /// An outside action in the user's name that cannot be undone, or the permanent loss of
+    /// irreplaceable data.
+    IrreversibleOutward,
+    /// A major choice of product, career, business, or life direction where the user's own
+    /// judgment is the point.
+    LifeOrProductDirection,
+}
+
+impl ChairmanMatter {
+    pub const ALL: [ChairmanMatter; 4] = [
+        ChairmanMatter::Money,
+        ChairmanMatter::CredentialsOrLegal,
+        ChairmanMatter::IrreversibleOutward,
+        ChairmanMatter::LifeOrProductDirection,
+    ];
+
+    /// Its name as the tool's schema and the stored stimulus give it.
+    pub fn tag(self) -> &'static str {
+        match self {
+            ChairmanMatter::Money => "money",
+            ChairmanMatter::CredentialsOrLegal => "credentials_or_legal",
+            ChairmanMatter::IrreversibleOutward => "irreversible_outward",
+            ChairmanMatter::LifeOrProductDirection => "life_or_product_direction",
+        }
+    }
+
+    /// The matter a call named, by its tag.
+    pub fn of_tag(tag: &str) -> Option<ChairmanMatter> {
+        ChairmanMatter::ALL.into_iter().find(|matter| matter.tag() == tag.trim())
+    }
+
+    /// What chat is told the decision is about, in its note.
+    pub(crate) fn told(self) -> &'static str {
+        match self {
+            ChairmanMatter::Money => "money or a commercial commitment",
+            ChairmanMatter::CredentialsOrLegal => "credentials, proving identity, or legal signing",
+            ChairmanMatter::IrreversibleOutward => {
+                "an outside action in the user's name that cannot be undone, or data that cannot be replaced"
+            }
+            ChairmanMatter::LifeOrProductDirection => "the direction of the user's product, career, or life",
+        }
+    }
 }
 
 impl Stimulus {
@@ -606,7 +665,7 @@ pub struct DecisionChoice {
 }
 
 impl DecisionChoice {
-    /// The choices a `stimulate_chat` call gave, made tidy: each part trimmed and cut to its
+    /// The choices an `ask_chairman` call gave, made tidy: each part trimmed and cut to its
     /// length, entries without a label dropped, the same label kept once, the reply the label
     /// when none was given, one recommendation at most, and `MAX_CHOICES` at most. Empty when
     /// none were given; an error the model can read when fewer than `MIN_CHOICES` are left.
@@ -923,6 +982,7 @@ pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
         .collect();
     tools.extend(task_tools(&parts.pool, parts.max_rounds, &current, &parts.paths));
     tools.push(Arc::new(StimulateChat { stimulate: parts.stimulate.clone(), current: current.clone() }));
+    tools.push(Arc::new(AskChairman { stimulate: parts.stimulate.clone(), current: current.clone() }));
     tools.push(Arc::new(ConcludeActivation { current: current.clone() }));
     tools.push(Arc::new(InspectTaskEvidence {
         paths: parts.paths.clone(),

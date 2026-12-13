@@ -1088,6 +1088,50 @@ async fn a_call_that_ends_the_activation_takes_one_model_call() {
     }
 }
 
+/// Decision D220: a decision put to the Chairman through `ask_chairman` disposes of the
+/// activation and, with `done: true`, ends it in one model call; the journal says it asked, and
+/// the activation's story keeps the question with the matter it is of. Both tools are offered,
+/// and `stimulate_chat`'s schema has no question.
+#[tokio::test]
+async fn a_question_for_the_chairman_disposes_of_the_activation_and_its_story_keeps_the_matter() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({ "sandbox": "off", "principal": { "enforceDisposition": "always" } }).to_string(),
+    )
+    .unwrap();
+    let ask = (
+        "a1",
+        "ask_chairman",
+        json!({ "category": "money", "headline": "The annual plan is cheaper", "must_convey": ["$96 a year."],
+                "ask_user": "Buy the annual plan?", "done": true }),
+    );
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done.")));
+    let principal_model = principal_once(calls(vec![ask]));
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
+    let activation = chat.principal().wake(signal("Should we save on the plan?", None)).unwrap();
+    let decision = decided(&paths, &activation).await;
+    assert_eq!(principal_model.requests().len(), 1, "one model call");
+    assert_eq!(decision.disposition, "stimulated_chat, asked_chairman");
+    assert!(decision.summary.starts_with("Told the user: The annual plan is cheaper."), "{decision:?}");
+    let events = read_activation(&paths, &activation).unwrap();
+    let asked = events.iter().find_map(|event| match event {
+        ActivationEvent::StimulatedChat { stimulus, .. } => Some(stimulus.clone()),
+        _ => None,
+    });
+    let asked = asked.expect("the story keeps what chat was asked to put");
+    assert_eq!(asked.category, Some(nypi_core::principal::ChairmanMatter::Money));
+    assert_eq!(asked.ask_user.as_deref(), Some("Buy the annual plan?"));
+    assert!(!events.iter().any(|event| matches!(event, ActivationEvent::Nudged { .. })));
+    let tools = &principal_model.requests()[0].tools;
+    let tool = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap_or_else(|| panic!("{name} offered"));
+    assert!(tool("stimulate_chat").parameters["properties"].get("ask_user").is_none());
+    assert!(tool("stimulate_chat").parameters["properties"].get("choices").is_none());
+    assert!(tool("ask_chairman").parameters["properties"].get("category").is_some());
+}
+
 /// A call in the same reply that failed keeps the activation going (decision D113), so the
 /// Principal sees the failure and can recover.
 #[tokio::test]

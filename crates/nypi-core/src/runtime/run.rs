@@ -428,7 +428,7 @@ impl Runtime {
 
         let last = last_assistant(&new_messages).cloned();
         // Stopped for making no progress: that, not "stopped by the user", is how it ended.
-        if let Some(quiet) = self.stuck.lock().unwrap().take() {
+        if let Some(quiet) = *self.stuck.lock().unwrap() {
             status = Some(status::RunStatus {
                 kind: status::StatusKind::Failed,
                 text: format!(
@@ -910,6 +910,8 @@ impl Runtime {
     /// It watches for as long as the handle is held: left behind by a dropped run, it would stop
     /// the next one for that one's silence (decision D134).
     fn spawn_stuck_watch(&self, progress: &Arc<Mutex<tokio::time::Instant>>) -> Option<AbortOnDropHandle<()>> {
+        // A request starts with no stop of its own: what an earlier one left is not this one's.
+        *self.stuck.lock().unwrap() = None;
         let limit = std::time::Duration::try_from_secs_f64(self.settings.stuck_minutes * 60.0).ok()?;
         if limit.is_zero() {
             return None;

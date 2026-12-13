@@ -307,8 +307,9 @@ async fn hub_command(
     cwd: &std::path::Path,
     cli: &Cli,
     asking: Asking,
-    nodes: Option<&nypi_hub::nodes::Nodes>,
+    hub: Option<&nypi_hub::protocol::AdminContext>,
 ) -> anyhow::Result<i32> {
+    let nodes = hub.and_then(|hub| hub.nodes.as_deref());
     match &cli.command {
         // Run in the daemon, which holds the register of nodes (decision D98).
         Some(Command::Update { node: Some(name), version, .. }) => {
@@ -329,7 +330,8 @@ async fn hub_command(
             return tasks::show(paths, id);
         }
         Some(Command::Tasks { action: Some(TasksCommand::Cancel { id }), .. }) => {
-            return tasks::cancel(paths, id);
+            // Inside the hub, its pool stops the task's run (decision D221).
+            return tasks::cancel(paths, id, hub.and_then(|hub| hub.pool.as_ref()));
         }
         Some(Command::Memory { action }) => {
             let paths = paths.clone();
@@ -478,11 +480,10 @@ pub(crate) fn admin_runner() -> nypi_hub::protocol::AdminRunner {
                 return (format!("{why}\n"), 2);
             }
             // Typed on this machine, in that folder; from another, at the user's home here.
-            let cwd = context.cwd.or_else(dirs::home_dir).unwrap_or_else(|| paths.home.clone());
+            let cwd = context.cwd.clone().or_else(dirs::home_dir).unwrap_or_else(|| paths.home.clone());
             let asking = Asking::Carried(input.map(|hidden| hidden.0));
-            let nodes = context.nodes;
             let (result, mut text) =
-                nypi_hub::output::capture(hub_command(&paths, &cwd, &cli, asking, nodes.as_deref())).await;
+                nypi_hub::output::capture(hub_command(&paths, &cwd, &cli, asking, Some(&context))).await;
             match result {
                 Ok(code) => (text, code),
                 Err(error) => {

@@ -66,11 +66,9 @@ impl TaskState {
         }
     }
 
-    /// The state a finished run leaves its task in.
-    pub fn from_run(status: &RunStatus, aborted: bool) -> Self {
-        if aborted {
-            return TaskState::Cancelled;
-        }
+    /// The state a finished run leaves its task in. A run that was stopped leaves it cancelled
+    /// instead, whatever it said (`Runtime::end_task`, decision D221).
+    pub fn from_run(status: &RunStatus) -> Self {
         match status.kind {
             StatusKind::Done => TaskState::Done,
             StatusKind::Blocked => TaskState::BlockedOnUser,
@@ -754,14 +752,44 @@ impl Ledger {
     /// share the ledger's write lock; the board hears only of a committed transition.
     pub fn append_when(&self, event: LedgerEvent, applies: impl FnOnce(&TaskRecord) -> bool) -> std::io::Result<bool> {
         let id = event.task().clone();
+        self.append_all_when(&id, vec![event], applies)
+    }
+
+    /// `append_when` for several events of one task, written as one (a send-back round's start).
+    pub fn append_all_when(
+        &self,
+        id: &TaskId,
+        events: Vec<LedgerEvent>,
+        applies: impl FnOnce(&TaskRecord) -> bool,
+    ) -> std::io::Result<bool> {
+        let id = id.clone();
         let changed = self.tasks.append_with(|tasks| {
             let applies = tasks.0.get(&id).is_some_and(applies);
-            (applies.then_some(event).into_iter().collect(), applies)
+            (if applies { events } else { Vec::new() }, applies)
         })?;
         if changed {
             crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![id.0]);
         }
         Ok(changed)
+    }
+
+    /// Write how a task's run left it (decision D221), only while the record is not already
+    /// settled: a run that ends after its task was cancelled, or after another settlement, never
+    /// writes over it. False when the record was settled already, or there is none.
+    pub fn settle(&self, event: LedgerEvent) -> std::io::Result<bool> {
+        self.append_when(event, |task| !task.state.is_terminal())
+    }
+
+    /// The user cancels a task (decision D221): recorded only while it has not settled, so a
+    /// cancel never closes work already done, failed, or cancelled. False when it had.
+    pub fn cancel(&self, id: &TaskId) -> std::io::Result<bool> {
+        let event = LedgerEvent::State {
+            task: id.clone(),
+            at: now(),
+            state: TaskState::Cancelled,
+            note: "cancelled by the user".into(),
+        };
+        self.settle(event)
     }
 
     /// A stale board action must never close work that resumed or became blocked again.

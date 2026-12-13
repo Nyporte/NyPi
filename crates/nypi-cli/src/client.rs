@@ -850,4 +850,50 @@ mod tests {
         assert!(Link::hub(&paths, None, false).await.unwrap().is_none(), "no hub is left here");
         assert!(!paths.hub_status().exists(), "nor its heartbeat");
     }
+
+    /// Decision D221: `nypi tasks cancel`, typed on the hub's machine while it runs, is carried to
+    /// the hub, which records the cancel and stops the task's run in its pool; the run settles
+    /// stopped, nothing reviews it, and the ledger keeps the cancel. With the hub gone, a cancel is
+    /// the ledger's alone, and a settled task stays as it settled.
+    #[tokio::test]
+    async fn tasks_cancel_is_carried_to_the_hub_and_stops_the_run() {
+        use nypi_ai::providers::faux::FauxStep;
+        use nypi_core::ledger::{Ledger, TaskId, TaskState};
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let hold = std::sync::Arc::new(tokio::sync::Notify::new());
+        let held = FauxResponse { steps: vec![FauxStep::Hold(hold.clone())], ..FauxResponse::text("Done: counted.") };
+        let faux = planes(&["On it.\n[[PRINCIPAL]]"], "Count the files.", vec![held]);
+        let runtime = faux_runtime(home.path(), work.path(), &faux);
+        let mut link = Link::hosted(runtime, true, crate::admin::for_hub()).await.unwrap();
+        link.send(&message("m1", "count the files")).await.unwrap();
+        let started = next_of(&mut link, "task_started").await;
+        let task = started["lane"].as_str().expect("a task of the pool").to_string();
+        let ledger = Ledger::new(paths.ledger());
+        assert_eq!(ledger.get(&TaskId(task.clone())).unwrap().state, TaskState::Running);
+
+        let cancel = |id: &str| ["tasks", "cancel", id].map(String::from).to_vec();
+        let socket = hub_socket(&paths).await.expect("the hub's socket answers");
+        let mut bytes = Vec::new();
+        let code = admin_over(socket, cancel(&task), None, Some(work.path()), &mut bytes).await.unwrap();
+        let said = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            (code, said.as_str()),
+            (0, format!("Cancelled task {task}. The hub is stopping its run.\n").as_str())
+        );
+        let settled = next_of(&mut link, "agent_settled").await;
+        assert_eq!(settled["status"]["kind"], "blocked", "{settled}");
+        assert!(settled.get("review").is_none(), "a cancelled task is not reviewed: {settled}");
+        let record = ledger.get(&TaskId(task.clone())).unwrap();
+        assert_eq!((record.state, record.note.as_str()), (TaskState::Cancelled, "cancelled by the user"));
+        // Let a stale hold go: nothing it finishes writes over the cancel.
+        hold.notify_waiters();
+
+        let socket = hub_socket(&paths).await.expect("the hub's socket answers");
+        let mut bytes = Vec::new();
+        assert_eq!(admin_over(socket, cancel(&task), None, None, &mut bytes).await.unwrap(), 0);
+        assert_eq!(String::from_utf8(bytes).unwrap(), format!("Task {task} is already cancelled.\n"));
+        let Left::Ended { .. } = link.leave().await else { panic!("the hub was this process's") };
+        assert_eq!(ledger.get(&TaskId(task)).unwrap().state, TaskState::Cancelled);
+    }
 }

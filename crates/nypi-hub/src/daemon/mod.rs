@@ -184,7 +184,7 @@ async fn client(
         return;
     }
     if let Some(Request { command: Command::Admin { argv, input, cwd }, .. }) = request {
-        let context = AdminContext { nodes: primary.nodes(), cwd };
+        let context = AdminContext { nodes: primary.nodes(), cwd, pool: primary.pool() };
         let answer = admin.answer(&paths, argv, input, context, true);
         let _ = write_admin_answer(&paths, answer, &mut lines, &mut write).await;
         return;

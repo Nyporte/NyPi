@@ -266,7 +266,11 @@ async fn an_abort_ends_the_backoff() {
         .await
         .expect("the abort ends the 60 s wait");
 
-    assert_eq!(outcome.final_stop, Some(StopReason::Error));
+    // The user stopped it: its task ends cancelled, as any stopped run's does (decision D221).
+    assert_eq!(outcome.final_stop, Some(StopReason::Aborted));
+    let ledger = nypi_core::ledger::Ledger::new(nypi_core::config::Paths { home: home.path().into() }.ledger());
+    let task = ledger.get(outcome.task.as_ref().unwrap()).unwrap();
+    assert_eq!(task.state, nypi_core::ledger::TaskState::Cancelled);
     assert_eq!(faux.requests().len(), 1);
     assert_eq!(retry_events(&mut seen), ["start 1/3", "end failed 1: Retry cancelled"]);
 }

@@ -191,7 +191,8 @@ impl Runtime {
         let title = ledger::short_title(request.title.as_deref().unwrap_or(text));
         let running =
             LedgerEvent::State { task: id.clone(), at: ledger::now(), state: TaskState::Running, note: String::new() };
-        let mut events = if round > 0 && self.ledger.try_snapshot()?.contains_key(&id) {
+        let reopening = round > 0 && self.ledger.try_snapshot()?.contains_key(&id);
+        let mut events = if reopening {
             let reopened = LedgerEvent::Reopened {
                 task: id.clone(),
                 at: ledger::now(),
@@ -254,9 +255,20 @@ impl Runtime {
         }
         // A complete start includes its attribution even if the write tears before Running.
         events.push(running);
-        if let Err(error) = self.ledger.append_all(&events) {
-            self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
-            return Err(error);
+        // A send-back round never takes up a task that was cancelled meanwhile (decision D221).
+        let written = match reopening {
+            true => self.ledger.append_all_when(&id, events, |record| record.state != TaskState::Cancelled),
+            false => self.ledger.append_all(&events).map(|()| true),
+        };
+        match written {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(std::io::Error::other(format!("task {id} was cancelled; it is not taken up again")));
+            }
+            Err(error) => {
+                self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
+                return Err(error);
+            }
         }
         *self.task.lock().unwrap() = Some(id.clone());
         self.report_task(Some(crate::board_link::LinkTask {
@@ -275,18 +287,30 @@ impl Runtime {
         }
     }
 
-    /// Record how the run left its task, and hand the outcome back.
+    /// Record how the run left its task, and hand the outcome back. `stopped`: the run's scope
+    /// was cancelled (a cancel of the task, the board's Stop, `/abort`, or the no-progress
+    /// watchdog, whose stop ends the task failed instead) before it ended.
+    ///
+    /// A task that was stopped, or that the ledger already holds as cancelled, ends cancelled
+    /// whatever its last turn said (decision D221): a run that finished as the cancel came, or
+    /// after `nypi tasks cancel` recorded it, never writes Done over it, and its outcome says it
+    /// was stopped, so nothing reviews it as done. The settlement is written only while the
+    /// record is not already settled (`Ledger::settle`).
     pub(super) fn end_task(
         &mut self,
         task: Option<TaskId>,
         outcome: anyhow::Result<RunOutcome>,
+        stopped: bool,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
         *self.task.lock().unwrap() = None;
         self.report_task(None);
+        // The watchdog stops a run that made no progress through the same scope; that stop is
+        // the harness's, and the run's status already says it failed.
+        let stuck = self.stuck.lock().unwrap().take().is_some();
         let Some(id) = task else { return outcome };
+        let stopped = !stuck && (stopped || outcome.as_ref().is_ok_and(|o| o.final_stop == Some(StopReason::Aborted)));
         // Stopped for a move of the hub: left running, for the next hub to take up.
-        let stopped = outcome.as_ref().is_ok_and(|o| o.final_stop == Some(StopReason::Aborted));
         if stopped && self.handing_over.is_on() {
             return outcome.map(|mut outcome| {
                 outcome.task = Some(id);
@@ -294,10 +318,8 @@ impl Runtime {
             });
         }
         let (state, note) = match &outcome {
-            Ok(outcome) => (
-                TaskState::from_run(&outcome.status, outcome.final_stop == Some(StopReason::Aborted)),
-                ledger::excerpt(&outcome.status.to_string()),
-            ),
+            _ if stopped => (TaskState::Cancelled, ledger::excerpt(&status::stopped().to_string())),
+            Ok(outcome) => (TaskState::from_run(&outcome.status), ledger::excerpt(&outcome.status.to_string())),
             Err(error) => (TaskState::Failed, ledger::excerpt(&format!("{error:#}"))),
         };
         let wake = outcome.as_ref().map(|o| o.wake.clone()).unwrap_or_default();
@@ -307,13 +329,23 @@ impl Runtime {
         } else {
             LedgerEvent::State { task: id.clone(), at: ledger::now(), state, note }
         };
-        if let Err(error) = self.ledger.append(&event) {
-            self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
-            // The model has finished, but callers and reviewers still need a durable task result.
-            return Err(error).context("could not record task settlement");
-        }
+        let cancelled = match self.ledger.settle(event) {
+            Ok(true) => state == TaskState::Cancelled,
+            // Settled before this run ended: what the record holds stands.
+            Ok(false) => self.ledger.get(&id).is_some_and(|record| record.state == TaskState::Cancelled),
+            Err(error) => {
+                self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
+                // The model has finished, but callers and reviewers still need a durable task result.
+                return Err(error).context("could not record task settlement");
+            }
+        };
         outcome.map(|mut outcome| {
             outcome.task = Some(id);
+            if cancelled {
+                outcome.final_stop = Some(StopReason::Aborted);
+                outcome.status = status::stopped();
+                outcome.wake.clear();
+            }
             outcome
         })
     }

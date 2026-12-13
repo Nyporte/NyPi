@@ -219,7 +219,8 @@ pub const PROMPTS: &[PromptInfo] = &[
     PromptInfo {
         name: "chat-stimulus",
         title: "Chat: relaying from Principal",
-        reads: "Sent to Chat when the Principal calls `stimulate_chat` to relay information to the user.",
+        reads: "Sent to Chat when the Principal calls `stimulate_chat` to tell the user something, or \
+                `ask_chairman` to put a decision to them.",
         builtin: include_str!("../prompts/chat-stimulus.md"),
         placeholders: &[
             "{{kind}}",
@@ -947,10 +948,7 @@ mod tests {
         }
         let verdict = text("principal-review-verdict");
         assert!(verdict.contains("never pass it on as it stands"), "{verdict}");
-        assert!(
-            verdict.contains("Do not call stimulate_chat with a question or `choices` for any of these"),
-            "{verdict}"
-        );
+        assert!(verdict.contains("Do not call ask_chairman for any of these"), "{verdict}");
         assert!(text("principal-review-task").contains("not a message to pass on"));
 
         // The workers' side: local trouble is not Blocked, and a coding agent stops only at the
@@ -1037,21 +1035,20 @@ mod tests {
         for said in [
             "Give rich executive updates, never housekeeping quizzes",
             "the outcome, decisive proof, current state, and the next move",
-            "Such an update has no `choices` and no `ask_user`",
-            "never pads updates with housekeeping options",
-            "Only when a decision is truly the Chairman's",
+            "`stimulate_chat` only tells",
+            "never pads itself with housekeeping options",
+            "Only `ask_chairman` holds a message waiting on the user",
             "`recommended: true`",
-            "(no `choices`, no `ask_user`)",
         ] {
             assert!(charter.contains(said), "the charter does not say {said:?}");
         }
         let idle = text("principal-idle");
-        assert!(idle.contains("no `choices` and no `ask_user`"), "{idle}");
+        assert!(idle.contains("`stimulate_chat`, which only tells"), "{idle}");
         assert!(idle.contains("without disturbing uncommitted user work or pushing externally"), "{idle}");
         let verdict = text("principal-review-verdict");
         assert!(verdict.contains("finished work is put in place, not offered"), "{verdict}");
-        assert!(verdict.contains("with no `choices` and no `ask_user`"), "{verdict}");
-        assert!(text("principal-review-batch").contains("as a short update with no `choices` and no `ask_user`"));
+        assert!(verdict.contains("stimulate_chat, which only tells"), "{verdict}");
+        assert!(text("principal-review-batch").contains("as a short update through stimulate_chat, which only tells"));
         assert!(text("goal-review").contains("finished, checked, and landed"));
 
         // Chat tells an update as news, not as a question.
@@ -1087,6 +1084,53 @@ mod tests {
             "leave it parked",
         ] {
             assert!(rule.contains(named), "the worker's rule does not say {named:?}");
+        }
+    }
+
+    /// Decision D220: telling and asking are two tools. Every Principal prompt that has the user
+    /// told something also names `ask_chairman` for a Chairman's decision, and none hands
+    /// `stimulate_chat` a question or choices. The Reversible Execution Rule closes "direction"
+    /// to execution: what can be undone locally and leaves the user's goals as they are is the
+    /// General Manager's, and the charter names the forks that were taken for direction.
+    #[test]
+    fn a_reversible_choice_is_never_the_chairmans() {
+        let text = |name: &str| info(name).unwrap().builtin_text();
+        for name in [
+            "principal",
+            "principal-idle",
+            "principal-review-verdict",
+            "principal-review-batch",
+            "principal-user-signal",
+            "principal-acp-opening",
+            "disposition-nudge",
+        ] {
+            let prompt = text(name);
+            assert!(prompt.contains("ask_chairman"), "{name} does not name ask_chairman");
+            for gone in
+                ["no `choices` and no `ask_user`", "(no `choices`, no `ask_user`)", "with a question or `choices`"]
+            {
+                assert!(!prompt.contains(gone), "{name} still says {gone:?}");
+            }
+        }
+        for name in ["principal", "principal-idle", "principal-review-verdict", "principal-review-batch"] {
+            assert!(text(name).contains("Reversible Execution Rule"), "{name} does not name the rule");
+        }
+        let charter = text("principal");
+        for matter in crate::principal::ChairmanMatter::ALL {
+            assert!(charter.contains(&format!("(`{}`)", matter.tag())), "the charter does not name {}", matter.tag());
+        }
+        // The rule's test, and the execution forks it names as never the Chairman's.
+        for said in [
+            "can be undone locally",
+            "leaves the user's product, career, and life goals as they are",
+            "Direction means where the user is headed, never how you get the work there",
+            "patch, draft, or branch after a rule, convention, or baseline changed",
+            "restarting, pausing, or resuming an engineering or refactoring campaign",
+            "worktrees, branches, rebases, and local merges",
+            "ordinary engineering approaches",
+            "which workstream to advance next",
+        ] {
+            assert!(charter.contains(said), "the charter does not say {said:?}");
         }
     }
 

@@ -94,6 +94,8 @@ pub(super) struct Touched {
     pub(super) tasks: Vec<String>,
     pub(super) goals: Vec<String>,
     pub(super) stimulated: bool,
+    /// What it had chat tell was a decision put to the Chairman (`ask_chairman`, decision D220).
+    pub(super) asked_chairman: bool,
     /// It started, steered, cancelled, or sent back a task.
     pub(super) tasks_acted: bool,
     /// It changed one of the stores (vault, goals, memory, assets, schedules).
@@ -137,6 +139,7 @@ impl Touched {
         }
         let did: Vec<&str> = [
             (self.stimulated, "stimulated_chat"),
+            (self.asked_chairman, "asked_chairman"),
             (self.tasks_acted, "tasks_touched"),
             (self.stores_changed, "stores_changed"),
         ]
@@ -546,6 +549,7 @@ impl Runner {
             trace_id: Some(trace_id.clone()),
             direct: Some(id.to_string()),
             choices: Vec::new(),
+            category: None,
         });
         (self.parts.reviewed)(settled, true, true, settled.round);
         let decision = Decision {
@@ -1670,6 +1674,7 @@ impl Runner {
             trace_id: Some(activation.trace_id.clone()),
             direct: None,
             choices: Vec::new(),
+            category: None,
         });
         for settled in tasks {
             self.parts.pool.release(&settled.task, settled.round);
@@ -1744,11 +1749,8 @@ pub(super) async fn log_steps(
                 arguments.insert(call_id, given);
             }
             AgentEvent::ToolExecutionEnd { call_id, tool_name, output, duration_ms } => {
-                if tool_name == "stimulate_chat"
-                    && !output.is_error
-                    && let Some(stimulus) =
-                        output.details.clone().and_then(|details| serde_json::from_value::<Stimulus>(details).ok())
-                {
+                // What `stimulate_chat` or `ask_chairman` had chat tell, as the tool named it.
+                if let Some(stimulus) = super::tools::told(&tool_name, &output) {
                     let _ = logs.event(&id, &ActivationEvent::StimulatedChat { at: now(), stimulus });
                 }
                 let text: String = nypi_ai::text_of(&output.content).chars().take(LOGGED_OUTPUT_CHARS).collect();

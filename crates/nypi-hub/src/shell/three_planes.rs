@@ -56,10 +56,12 @@ pub async fn serve(
     channel: &str,
     interrupted: Vec<TaskRecord>,
     options: ChatOptions,
+    pool: LivePool,
 ) -> Vec<String> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
     let (chat, events) = chat::start_in_hub(runtime, options);
+    let _ = pool.set(chat.pool().clone());
     if let Some(note) = nypi_core::worker::resume_interrupted(chat.worker(), &interrupted) {
         shell.records.emit(alert_record(&Alert::new(AlertLevel::Notice, note)));
     }
@@ -68,6 +70,10 @@ pub async fn serve(
     let planes = ThreePlanes { chat, events, paths, held: Held::default(), bash: Arc::default(), reflections };
     super::serve(shell, planes, commands).await
 }
+
+/// Where a conversation's task pool is handed out once its planes are up (decision D221): the
+/// hub's commands stop a cancelled task's run through it, in process.
+pub type LivePool = Arc<std::sync::OnceLock<nypi_core::task_pool::TaskPool>>;
 
 pub(crate) struct ThreePlanes {
     chat: ChatHandle,
@@ -563,7 +569,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &FauxProvider::new(vec![]));
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
         commands
             .send(crate::shell::request_of(json!({ "id": 1, "type": "prompt", "message": "is anything running?" })))
             .unwrap();
@@ -607,7 +615,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
         let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         // Small talk is answered by chat alone: no task.
@@ -716,7 +726,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
         let fired = json!({
             "id": "s", "type": "prompt", "message": "Check whether the build finished.",
             "source": { "type": "timer", "schedule": schedule }, "origin": "timer",
@@ -799,7 +811,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&FauxProvider::new(vec![]), &principal);
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
         let review = |id: &str, origin: &str, message: &str| {
             let source = json!({ "type": "dmn" });
             crate::shell::request_of(
@@ -910,7 +924,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = options(&chat);
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
         let send = |v: Value| commands.send(crate::shell::request_of(v)).unwrap();
 
         send(json!({ "id": 1, "type": "set_session_name", "name": "Trip" }));
@@ -961,7 +977,9 @@ mod tests {
             let (commands, inbox) = mpsc::unbounded_channel();
             let (out, mut records) = crate::shell::wire();
             let chat_options = options(&chat);
-            let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+            let server = tokio::spawn(async move {
+                serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+            });
             commands.send(crate::shell::request_of(json!({ "id": 1, "type": "prompt", "message": said }))).unwrap();
             assert_eq!(next_of(&mut records, "chat_settled").await["reply"], reply);
             drop(commands);
@@ -1044,7 +1062,9 @@ mod tests {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (out, mut records) = crate::shell::wire();
         let chat_options = with_principal(&chat, &principal);
-        let server = tokio::spawn(async move { serve(runtime, inbox, out, "hub", Vec::new(), chat_options).await });
+        let server = tokio::spawn(async move {
+            serve(runtime, inbox, out, "hub", Vec::new(), chat_options, Default::default()).await
+        });
 
         // The Principal's verdict, and what it had chat say, as a chat reply with nothing more to
         // come: they come over different paths, so in no fixed order, and the exchange is over

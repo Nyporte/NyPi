@@ -124,6 +124,12 @@ pub fn parse(text: &str) -> Option<RunStatus> {
     None
 }
 
+/// The status of a run stopped before it finished: aborted, or its task cancelled while it ran
+/// (decision D221).
+pub fn stopped() -> RunStatus {
+    RunStatus { kind: StatusKind::Blocked, text: "stopped by the user before it finished".into(), synthesized: true }
+}
+
 /// The status of a finished run when the reply did not state one.
 pub fn synthesize(last: Option<&AssistantMessage>) -> RunStatus {
     let (kind, text) = match last {
@@ -132,7 +138,7 @@ pub fn synthesize(last: Option<&AssistantMessage>) -> RunStatus {
             StopReason::Error => {
                 (StatusKind::Failed, message.error_message.clone().unwrap_or_else(|| "the model request failed".into()))
             }
-            StopReason::Aborted => (StatusKind::Blocked, "stopped by the user before it finished".into()),
+            StopReason::Aborted => return stopped(),
             StopReason::Length => (StatusKind::Failed, "the reply was cut off at the output token limit".into()),
             StopReason::Stop | StopReason::ToolUse => {
                 let first = message.text().lines().find(|l| !l.trim().is_empty()).map(clean).unwrap_or_default();

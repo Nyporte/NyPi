@@ -54,7 +54,9 @@ as Done. The Principal treats a worker's Blocked, conflict, or question as a cla
 decision that is the Chairman's, and lands verified work itself; everything else it decides itself, without a word.
 Since decision D159 the Principal's charter states this as its governance and leaves how to land a change to the
 workers, and a task's coding agent on a device whose user turned approvals off runs without stopping on its own
-questions, inside NyPi's sandbox and guard as before.
+questions, inside NyPi's sandbox and guard as before. Since decision D220 telling and asking are two tools: an update cannot ask,
+and a question names which of the Chairman's four matters it is; a choice that can be undone locally and leaves the
+user's goals as they are is never the Chairman's.
 
 ### B2. Specialization: delegate to masters
 

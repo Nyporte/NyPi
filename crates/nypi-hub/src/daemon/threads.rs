@@ -32,6 +32,9 @@ pub(crate) struct Thread {
     pub(super) release: Mutex<Option<oneshot::Sender<()>>>,
     /// Runs this thread began by itself: the tasks its session's last process left unfinished.
     pub(crate) resuming: usize,
+    /// A conversation's task pool, once its planes are up (decision D221): what the hub's
+    /// commands stop a cancelled task's run through. Never set on a job.
+    pub(crate) pool: crate::shell::three_planes::LivePool,
 }
 
 impl Thread {
@@ -86,12 +89,16 @@ impl Thread {
         // A conversation's worker takes up only the newest task its last process left; a job
         // takes up every one its session left.
         let resuming = if conversation { interrupted.len().min(1) } else { interrupted.len() };
+        let pool = crate::shell::three_planes::LivePool::default();
         // The sender is kept in the thread, so the runtime never sees its input close when an
         // interface leaves.
         let serving = match conversation {
-            true => tokio::spawn(async move {
-                let options = nypi_core::chat::ChatOptions::default();
-                crate::shell::three_planes::serve(runtime, inbox, out, channel, interrupted, options).await
+            true => tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    let options = nypi_core::chat::ChatOptions::default();
+                    crate::shell::three_planes::serve(runtime, inbox, out, channel, interrupted, options, pool).await
+                }
             }),
             false => tokio::spawn(async move {
                 let first: Vec<Job> = interrupted.into_iter().map(|task| Job::Resume(task.id)).collect();
@@ -106,6 +113,7 @@ impl Thread {
             pumping,
             release: Mutex::new(Some(release)),
             resuming,
+            pool,
         }
     }
 

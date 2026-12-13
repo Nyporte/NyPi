@@ -862,6 +862,32 @@ impl TaskPool {
         if run.worker.abort() { Ok(id.0) } else { Err(format!("Task {id} is not working.")) }
     }
 
+    /// Stop a task the user cancelled (decision D221), whose cancel the ledger holds already: its
+    /// run is told to stop, by the pool or the conversation's own worker, and its settlement
+    /// then writes nothing over the cancel. A task whose round had ended, waiting for the
+    /// Principal, is let go, so it is never sent back.
+    pub fn stop(&self, task: &TaskId) -> Stop {
+        {
+            let mut runs = self.0.runs.lock().unwrap();
+            if let Some(run) = runs.get(task) {
+                if run.settled.is_some() {
+                    runs.remove(task);
+                    return Stop::LetGo;
+                }
+                // A send-back still queued has no run to stop yet, and its round will not begin.
+                run.worker.abort();
+                return Stop::Stopping;
+            }
+        }
+        if self.0.own.abort_task(task) { Stop::Stopping } else { Stop::NotHere }
+    }
+
+    /// Whether the ledger holds `task` as cancelled (decision D221).
+    fn cancelled(&self, task: &TaskId) -> bool {
+        let ledger = crate::ledger::Ledger::new(self.0.own.paths().ledger());
+        ledger.get(task).is_some_and(|record| record.state == crate::ledger::TaskState::Cancelled)
+    }
+
     /// Stop everything that works. Returns whether anything did.
     pub fn cancel_all(&self) -> bool {
         let runs = self.0.runs.lock().unwrap();
@@ -937,8 +963,13 @@ impl TaskPool {
     }
 
     /// A task's run ended. Returns what the principal reviews: the brief, the workspace, the
-    /// round, and how it came out. None for a task the pool does not know.
+    /// round, and how it came out. None for a task the pool does not know, and for one that was
+    /// cancelled (decision D221): whoever cancelled it knows, and it is let go unreviewed.
     pub fn settled(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
+        if self.cancelled(task) {
+            self.0.runs.lock().unwrap().remove(task);
+            return None;
+        }
         let settlement = Settlement::of(outcome);
         let (review, runner, reported) = {
             let mut runs = self.0.runs.lock().unwrap();
@@ -1000,6 +1031,10 @@ impl TaskPool {
         cause: Option<PulseId>,
     ) -> Result<(u32, PulseId), String> {
         let id = TaskId(task.trim().to_string());
+        if self.cancelled(&id) {
+            self.0.runs.lock().unwrap().remove(&id);
+            return Err(format!("Task {task} was cancelled by the user; it is not sent back."));
+        }
         // Claim this settled round before queueing. Cancellation restores its settlement.
         let (mut back, wrote, round, request) = {
             let mut runs = self.0.runs.lock().unwrap();
@@ -1133,6 +1168,17 @@ impl TaskPool {
             runs.remove(&id);
         }
     }
+}
+
+/// What `TaskPool::stop` did for a task the user cancelled (decision D221).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Its run was told to stop; it ends cancelled.
+    Stopping,
+    /// Its round had ended, waiting for the Principal: let go, never sent back.
+    LetGo,
+    /// No run of it is here.
+    NotHere,
 }
 
 /// What the principal is given to review when a task settles.
@@ -1283,6 +1329,80 @@ mod tests {
         assert!(pool.doing(&started.task.0).is_some_and(|doing| doing.contains("Settled (")));
         assert_eq!(pool.doing("t-00000000"), None);
         assert!(pool.describe(Some("t-00000000")).starts_with("No task t-00000000 here."));
+    }
+
+    /// Decision D221: a task the user cancelled while it works is stopped through the pool, and
+    /// its settlement is let go unreviewed; one cancelled while its ended round waits for the
+    /// Principal is let go at once and never sent back.
+    #[tokio::test]
+    async fn a_cancelled_task_is_stopped_and_never_reviewed_or_sent_back() {
+        use crate::ledger::{Ledger, TaskState};
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let paths = crate::config::Paths { home: home.path().into() };
+        let (hold, asked) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let faux = FauxProvider::answering({
+            let (hold, asked) = (hold.clone(), asked.clone());
+            move |ctx| {
+                let asked_of = |message: &nypi_ai::Message| match message {
+                    nypi_ai::Message::User(user) => nypi_ai::text_of(&user.content),
+                    _ => String::new(),
+                };
+                Some(if ctx.messages.iter().any(|message| asked_of(message).contains("get blocked")) {
+                    FauxResponse::text("Blocked: the user's API key is needed.")
+                } else {
+                    asked.notify_one();
+                    FauxResponse { steps: vec![FauxStep::Hold(hold.clone())], ..FauxResponse::text("Done: three.") }
+                })
+            }
+        });
+        crate::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], serde_json::json!(["native"])).unwrap();
+        let runtime = Runtime::new(crate::runtime::RuntimeOptions {
+            cwd: work.path().to_path_buf(),
+            paths: Some(paths.clone()),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(faux.stream_fn()),
+            session: crate::runtime::SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        let (own, mut events) = crate::worker::spawn(runtime);
+        let pool = TaskPool::new(own, 2, None);
+        let ledger = Ledger::new(paths.ledger());
+        let brief = |instruction: &str| TaskBrief {
+            instruction: instruction.into(),
+            workspace: Some(false),
+            review_policy: ReviewPolicy::Immediate,
+            ..Default::default()
+        };
+        let mut settled = async |task: &TaskId| loop {
+            if let crate::worker::WorkerEvent::Settled { task: Some(of), outcome, .. } = events.recv().await.unwrap()
+                && &of == task
+            {
+                break outcome;
+            }
+        };
+
+        let working = pool.start(brief("count the files"), PulseSource::module("test"), None).await.unwrap();
+        asked.notified().await;
+        assert!(ledger.cancel(&working.task).unwrap());
+        assert_eq!(pool.stop(&working.task), Stop::Stopping);
+        let outcome = settled(&working.task).await;
+        assert!(pool.settled(&working.task, &outcome).is_none(), "a cancelled task is not reviewed");
+        assert!(!pool.knows(&working.task));
+        assert_eq!(ledger.get(&working.task).unwrap().state, TaskState::Cancelled);
+
+        let waiting = pool.start(brief("get blocked"), PulseSource::module("test"), None).await.unwrap();
+        let outcome = settled(&waiting.task).await;
+        assert!(pool.settled(&waiting.task, &outcome).is_some(), "Blocked is reviewed");
+        assert_eq!(ledger.get(&waiting.task).unwrap().state, TaskState::BlockedOnUser);
+        assert!(ledger.cancel(&waiting.task).unwrap());
+        assert_eq!(pool.stop(&waiting.task), Stop::LetGo);
+        let sent = pool.continue_task(&waiting.task.0, "try again", 3, PulseSource::module("test"), None).await;
+        assert!(sent.unwrap_err().contains("cancelled"));
+        assert_eq!(ledger.get(&waiting.task).unwrap().state, TaskState::Cancelled);
+        assert_eq!(pool.stop(&TaskId("t-00000000".into())), Stop::NotHere);
     }
 
     /// Starts and send-backs contend for one permit. Cancelling a queued send-back restores its

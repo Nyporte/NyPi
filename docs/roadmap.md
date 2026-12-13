@@ -348,6 +348,8 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | Preserve uncertain tool effects across repeated recovery and missing session records (D217). | A4, B6 | done |
 | Report task completion only when the terminal ledger write succeeds (D218). | A1, B6 | done |
 | Set each executor's thinking level per plane beside its model, with each harness's offered levels discovered on the settings visit (D219). | A2, B2 | done |
+| Split one-way reports from the Chairman's decisions at the tool layer (`stimulate_chat`, `ask_chairman` with its matter), and close "direction" to execution with the Reversible Execution Rule (D220). | B1, B2 | done |
+| Make `nypi tasks cancel` stop the hub's live run, and keep a settled task settled against a late completion, a send-back, and a review (D221). | A1, B6 | done |
 | Offer missed notices on the interactive terminal’s own link to the hub and confirm each displayed notice by id (D195). | A1, A3, B6 | done |
 | Keep notices pending across failed terminal output and confirm carried displays with the hub (D194). | A1, A3, B6 | done |
 | Keep a live native work selection pending across session write errors and stop before sending that run to an earlier model (D193). | A1, B2 | done |

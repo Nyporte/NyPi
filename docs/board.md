@@ -492,8 +492,9 @@ works in temporary homes of its own and never shows on the board.
 ## 7. What phase 1 left out, and what became of it
 
 - Replying to a blocked task: the Principal decides what a task asks, or asks the user as a decision in the
-  conversation (decisions D146, D152); the board has no card for the task's own question. Resume and cancel are
-  still the ledger's (`nypi tasks resume`, `nypi tasks cancel`).
+  conversation (decisions D146, D152); the board has no card for the task's own question. Resume is still the
+  ledger's (`nypi tasks resume`); `nypi tasks cancel` goes to the running hub, which stops the task's run as the
+  board's Stop does (decision D221).
 - The Evidence tab: a task's page shows its 核验记录 beside its 执行报告 (decision D87), and the raw events are
   under Traces (`/traces?tab=raw`). The story keeps tool output up to 20,000 characters.
 - Notices link to the board: NyPi.app's notifications and the notices open their card by its deep link (§2.7).

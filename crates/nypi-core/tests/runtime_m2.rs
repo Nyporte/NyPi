@@ -289,4 +289,8 @@ async fn a_run_that_makes_no_progress_is_stopped_and_says_so() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped long before the command ended");
     assert_eq!(outcome.status.kind, StatusKind::Failed);
     assert!(outcome.status.text.contains("no progress"), "{}", outcome.status.text);
+    // The harness stopped it, not the user: its task failed, it was not cancelled (decision D221).
+    let ledger = nypi_core::ledger::Ledger::new(nypi_core::config::Paths { home: home.path().into() }.ledger());
+    let task = ledger.get(outcome.task.as_ref().unwrap()).unwrap();
+    assert_eq!(task.state, nypi_core::ledger::TaskState::Failed);
 }

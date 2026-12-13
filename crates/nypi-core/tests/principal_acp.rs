@@ -1122,6 +1122,34 @@ async fn an_agent_that_fails_after_the_last_call_has_finished() {
     assert!(planes.runner().contains("in cooldown"), "{}", planes.runner());
 }
 
+/// Decision D220: an ACP Principal puts a Chairman's decision through the bridge's
+/// `ask_chairman` like any NyPi tool: it disposes of the activation, `done` ends it, and no
+/// native model is asked; a question handed to `stimulate_chat` is refused there and tells
+/// nothing.
+#[tokio::test]
+async fn an_agent_asks_the_chairman_through_the_bridge() {
+    let agent = Agent::new(|prompt: Prompt| async move {
+        let question = json!({ "kind": "question", "headline": "Buy it?", "must_convey": [], "ask_user": "Buy it?" });
+        prompt.call("stimulate_chat", question).await;
+        let asked = json!({ "category": "irreversible_outward", "headline": "The release is ready",
+                            "must_convey": ["Tests pass."], "ask_user": "Publish v2 to the public registry?", "done": true });
+        prompt.call("ask_chairman", asked).await;
+        Ok("end_turn")
+    });
+    let native = never();
+    let planes = Planes::start(Some(&agent), &native, json!({}));
+    let id = planes.asks("Is the release ready?");
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "stimulated_chat, asked_chairman");
+    assert_eq!(decision.summary, "Told the user: The release is ready.");
+    assert!(native.requests().is_empty());
+    assert_eq!(planes.tools(&id), ["stimulate_chat", "ask_chairman"]);
+    let refused = planes.story(&id).into_iter().any(
+        |event| matches!(event, ActivationEvent::ToolResult { tool, is_error: true, .. } if tool == "stimulate_chat"),
+    );
+    assert!(refused, "stimulate_chat has no question");
+}
+
 /// Stage C2: it had started a task and then failed: NyPi's own loop goes on from what was done,
 /// told so, and does not start it again.
 #[tokio::test]

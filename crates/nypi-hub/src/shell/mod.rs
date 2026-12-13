@@ -728,7 +728,15 @@ mod tests {
         let current = Request::new(Some("current".into()), Command::GetState);
         commands.send(Input::channel(current, relays.clone(), Some(handled))).unwrap();
         drop(commands);
-        let serving = tokio::spawn(three_planes::serve(runtime, inbox, out, "hub", Vec::new(), Default::default()));
+        let serving = tokio::spawn(three_planes::serve(
+            runtime,
+            inbox,
+            out,
+            "hub",
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+        ));
         receipt.await.unwrap();
         serving.await.unwrap();
         // The state response follows every command already dispatched by this shell.
@@ -823,7 +831,15 @@ mod tests {
                 false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
                 true => {
                     let options = ChatOptions { stream_fn: Some(faux.stream_fn()), ..Default::default() };
-                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                    tokio::spawn(three_planes::serve(
+                        runtime,
+                        input,
+                        out,
+                        "hub",
+                        Vec::new(),
+                        options,
+                        Default::default(),
+                    ))
                 }
             };
             for line in &lines {
@@ -889,7 +905,15 @@ mod tests {
                         principal_stream_fn: Some(principal.stream_fn()),
                         ..Default::default()
                     };
-                    let server = tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options));
+                    let server = tokio::spawn(three_planes::serve(
+                        runtime,
+                        input,
+                        out,
+                        "hub",
+                        Vec::new(),
+                        options,
+                        Default::default(),
+                    ));
                     commands.send(review(1, "dmn", "")).unwrap();
                     let answered = answers(records, 1).await;
                     assert_eq!(answered["1"]["success"], true, "{}", answered["1"]);
@@ -921,7 +945,15 @@ mod tests {
                 false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
                 true => {
                     let options = ChatOptions { stream_fn: Some(faux.stream_fn()), ..Default::default() };
-                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                    tokio::spawn(three_planes::serve(
+                        runtime,
+                        input,
+                        out,
+                        "hub",
+                        Vec::new(),
+                        options,
+                        Default::default(),
+                    ))
                 }
             };
             let named = |path: &str| json!([{ "path": path, "name": "x.png" }]);
@@ -976,7 +1008,15 @@ mod tests {
                 false => tokio::spawn(worker_only::serve(runtime, input, out, "hub", Vec::new())),
                 true => {
                     let options = ChatOptions { stream_fn: Some(faux.stream_fn()), ..Default::default() };
-                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                    tokio::spawn(three_planes::serve(
+                        runtime,
+                        input,
+                        out,
+                        "hub",
+                        Vec::new(),
+                        options,
+                        Default::default(),
+                    ))
                 }
             };
             let started = work.path().join("started");
@@ -1037,7 +1077,15 @@ mod tests {
                 true => {
                     let chat = FauxProvider::answering(|_| Some(FauxResponse::text("Done.")));
                     let options = ChatOptions { stream_fn: Some(chat.stream_fn()), ..Default::default() };
-                    tokio::spawn(three_planes::serve(runtime, input, out, "hub", Vec::new(), options))
+                    tokio::spawn(three_planes::serve(
+                        runtime,
+                        input,
+                        out,
+                        "hub",
+                        Vec::new(),
+                        options,
+                        Default::default(),
+                    ))
                 }
             };
             let line = json!({ "id": 1, "type": "prompt", "message": "/skill:where", "focus": { "cwd": there } });

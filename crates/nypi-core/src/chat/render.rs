@@ -144,6 +144,10 @@ fn stimulus_note(prompts: &crate::prompt_book::PromptBook, agent_name: &str, sti
     let headline = without_citations(&stimulus.headline);
     let mut ask =
         stimulus.ask_user.as_ref().map(|ask| format!("\nAsk the user: {}", without_citations(ask))).unwrap_or_default();
+    // What `ask_chairman` named the decision as (decision D220): chat says why it is theirs.
+    if let Some(matter) = stimulus.category {
+        ask.push_str(&format!("\nIt is the user's to decide, as it concerns {}.", matter.told()));
+    }
     // The choices ride with the question (decision D144): `chat-stimulus` keeps the placeholders
     // a version of the user's was saved with. The board draws them as cards beneath the reply, but
     // the terminal and Telegram show the same words with nothing beneath: the reply names each one
@@ -398,6 +402,14 @@ mod tests {
         assert!(!note.contains("[t2]") && !note.contains("[t4]"), "{note}");
         let plain = stimulus_note(&book, "Lucia", &Stimulus { choices: Vec::new(), ..with_choices() });
         assert!(!plain.contains("The choices the user picks from"), "{plain}");
+        // What `ask_chairman` named the decision as is said to chat (decision D220).
+        assert!(!note.contains("It is the user's to decide"), "{note}");
+        let money = Some(crate::principal::ChairmanMatter::Money);
+        let asked = stimulus_note(&book, "Lucia", &Stimulus { category: money, ..with_choices() });
+        assert!(
+            asked.contains("It is the user's to decide, as it concerns money or a commercial commitment."),
+            "{asked}"
+        );
     }
 
     /// The plain words, for a channel with no buttons or a phrasing that failed, name the choices,

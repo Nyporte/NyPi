@@ -1,4 +1,5 @@
-//! The Principal's tools beside the stores': `stimulate_chat`, the task pool's controls,
+//! The Principal's tools beside the stores': `stimulate_chat` and `ask_chairman` (decision D220),
+//! the task pool's controls,
 //! `conclude_activation`, `inspect_task_evidence`, and the store wrapper that records what each
 //! change was for. (Chat's `tasks_inspect` became `inspect_task` in crate::observe, D114.)
 
@@ -17,59 +18,113 @@ use crate::task_pool::{TaskBrief, TaskPool};
 
 use super::*;
 
-/// `stimulate_chat`: the Principal's one way to the user, through the chat module's voice.
+/// `stimulate_chat`: the Principal's one-way word to the user, through the chat module's voice
+/// (decision D220). It tells and never asks: it has no question and no choices, so a report of
+/// work never waits on the user as a decision.
 pub(super) struct StimulateChat {
     pub(super) stimulate: Arc<dyn Fn(Stimulus) + Send + Sync>,
     pub(super) current: CurrentSlot,
 }
+
+/// The kinds of what `stimulate_chat` tells (decision D220): a question is `ask_chairman`'s.
+const TOLD_KINDS: [&str; 3] = ["result", "update", "alert"];
 
 #[async_trait]
 impl Tool for StimulateChat {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "stimulate_chat".into(),
-            description: "Have the chat module tell the user something. You never speak to the user yourself: chat \
-                          does, in Lucia's one voice, keeping every fact you put in must_convey (results, numbers, \
-                          options, [tN] citations, links). Use it for an answer, a result, something they must know \
-                          now, or a decision that is the Chairman's: money or a commercial commitment, credentials \
-                          or two-factor codes, proving identity or signing, an outside action in the user's name \
-                          that cannot be undone (a push, an email or message to others, a public post or release) \
-                          or permanently deleting irreplaceable files, or a choice of direction where the user's \
-                          own judgment is the point. Report finished work, local commits and merges included, as a \
-                          short update with no `choices` and no `ask_user`: either one makes the message wait on \
-                          the user as a decision. Never add housekeeping or decorative choices (keep the draft, \
-                          export a patch, delete the worktree, merge now or later, what next?). Only for a \
-                          Chairman's decision with a few clear answers, give them as `choices`: the user picks one \
-                          with a click on the board, so chat explains the context and your recommendation without \
-                          asking them to type a letter."
+            description: "Have the chat module tell the user something, one way. You never speak to the user \
+                          yourself: chat does, in Lucia's one voice, keeping every fact you put in must_convey \
+                          (results, numbers, [tN] citations, links). Use it for an answer, a result, finished work \
+                          (local commits and merges included) with its proof and the next move you are taking, or a \
+                          risk they must know now. It cannot ask anything and nothing waits on a reply: what you \
+                          could decide yourself you decide and report here. Only a decision that is the Chairman's \
+                          (money, credentials or legal signing, an outside action in the user's name that cannot be \
+                          undone, the direction of their product, career, or life) goes through ask_chairman."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "required": ["kind", "headline", "must_convey"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["result", "question", "update", "alert"] },
+                    "kind": { "type": "string", "enum": TOLD_KINDS },
                     "headline": { "type": "string", "description": "What it is about, in a line" },
                     "must_convey": { "type": "array", "items": { "type": "string" }, "description": "Every fact the user must hear" },
-                    "ask_user": { "type": "string", "description": "A question that is the Chairman's to answer (money, credentials or identity, an outside action in the user's name that cannot be undone, a choice of direction), when there is one. Leave it out of an update on finished work" },
                     "vault_ref": { "type": "string", "description": "A vault note with the details" },
-                    "artifacts": {
-                        "type": "array",
-                        "description": "Notes, files, or links worth opening beneath chat's message. The reports and evidence of this activation's tasks are attached without asking",
-                        "items": {
-                            "type": "object",
-                            "required": ["kind", "target"],
-                            "properties": {
-                                "kind": { "type": "string", "enum": ["vault", "file", "url"] },
-                                "label": { "type": "string", "description": "A few words naming it" },
-                                "target": { "type": "string", "description": "The vault path, the file's path, or the https:// address" }
-                            }
-                        }
-                    },
+                    "artifacts": artifacts_schema(),
+                    "done": { "type": "boolean", "description": DONE_DESCRIPTION }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+        // The schema has no question: one given anyway is refused, never dropped, so the model
+        // does not believe it asked (decision D220).
+        if ["ask_user", "choices"].iter().any(|key| !args[*key].is_null()) {
+            return Ok(ToolOutput::error(
+                "stimulate_chat only tells: it has no `ask_user` or `choices`. Decide what is yours and report it \
+                 here; a decision that is the Chairman's (money, credentials or legal signing, an outside action \
+                 in the user's name that cannot be undone, the direction of their product, career, or life) goes \
+                 through ask_chairman.",
+            ));
+        }
+        let kind = match args["kind"].as_str().map(str::trim) {
+            None | Some("") => "update",
+            Some(kind) if let Some(known) = TOLD_KINDS.into_iter().find(|known| *known == kind) => known,
+            Some(other) => {
+                return Ok(ToolOutput::error(format!(
+                    "kind is result, update, or alert, not {other}; a question for the Chairman goes through \
+                     ask_chairman"
+                )));
+            }
+        };
+        let told = Told { kind, ask_user: None, choices: Vec::new(), category: None };
+        Ok(tell(&self.stimulate, &self.current, &args, told))
+    }
+}
+
+/// `ask_chairman`: the one way a decision reaches the user (decision D220), for the four matters
+/// that are the Chairman's alone. Its message waits on the user's answer, so it asks for the
+/// matter by name and for the question itself.
+pub(super) struct AskChairman {
+    pub(super) stimulate: Arc<dyn Fn(Stimulus) + Send + Sync>,
+    pub(super) current: CurrentSlot,
+}
+
+#[async_trait]
+impl Tool for AskChairman {
+    fn definition(&self) -> ToolDefinition {
+        let categories: Vec<&str> = ChairmanMatter::ALL.iter().map(|matter| matter.tag()).collect();
+        ToolDefinition {
+            name: "ask_chairman".into(),
+            description: "Put a decision that only the Chairman can make to the user, through chat, and hold it \
+                          waiting for their answer. Only four matters qualify, named as `category`: money \
+                          (spending, a paid purchase, a commercial commitment); credentials_or_legal (credentials or \
+                          two-factor codes, proving identity, signing anything legal); irreversible_outward (an \
+                          outside action in the user's name that cannot be undone, such as a push, an email or \
+                          message to others, a public post or release, or permanently deleting irreplaceable data); \
+                          life_or_product_direction (a major choice of the user's product, career, business, or life \
+                          direction where their own judgment is the point). Everything that can be undone locally \
+                          and leaves those goals as they are is yours to decide, never a question: reusing or \
+                          rewriting a patch, draft, or branch; pausing, restarting, or reordering a campaign; \
+                          worktrees, branches, and local merges; one engineering approach over another; which \
+                          work comes next. Finish everything up to the decision first, then ask once, with the \
+                          context and your recommendation."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["category", "headline", "must_convey", "ask_user"],
+                "properties": {
+                    "category": { "type": "string", "enum": categories, "description": "Which of the Chairman's four matters this decision is" },
+                    "headline": { "type": "string", "description": "What the decision is about, in a line" },
+                    "must_convey": { "type": "array", "items": { "type": "string" }, "description": "The context the user needs to decide: what was done up to this point, what each answer leads to, and your recommendation" },
+                    "ask_user": { "type": "string", "description": "The question, as the Chairman is to answer it" },
                     "choices": {
                         "type": "array",
                         "minItems": MIN_CHOICES,
                         "maxItems": MAX_CHOICES,
-                        "description": "Two to four answers the user may pick from, only for a decision that is the Chairman's and has a few clear ones; leave it out for an open question and for every update on finished work. Never offer housekeeping (keep or drop a draft or branch, export a patch, merge now or later). Each reply is sent as the user's own message when picked, so make it whole in itself",
+                        "description": "Two to four answers the user may pick from, when the decision has a few clear ones; leave it out for an open question. Each reply is sent as the user's own message when picked, so make it whole in itself",
                         "items": {
                             "type": "object",
                             "required": ["label", "reply"],
@@ -81,6 +136,8 @@ impl Tool for StimulateChat {
                             }
                         }
                     },
+                    "vault_ref": { "type": "string", "description": "A vault note with the details" },
+                    "artifacts": artifacts_schema(),
                     "done": { "type": "boolean", "description": DONE_DESCRIPTION }
                 }
             }),
@@ -88,64 +145,132 @@ impl Tool for StimulateChat {
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
-        let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let named = args["category"].as_str().unwrap_or_default();
+        let Some(category) = ChairmanMatter::of_tag(named) else {
+            return Ok(ToolOutput::error(
+                "`category` is money, credentials_or_legal, irreversible_outward, or life_or_product_direction. A \
+                 choice that fits none of them is yours to decide: decide it, and report it with stimulate_chat.",
+            ));
+        };
+        let Some(ask_user) = text_of(&args, "ask_user") else {
+            return Ok(ToolOutput::error("`ask_user` is the question the Chairman is to answer"));
+        };
         let choices = match DecisionChoice::from_args(&args["choices"]) {
             Ok(choices) => choices,
             Err(error) => return Ok(ToolOutput::error(error)),
         };
-        let must_convey: Vec<String> = args["must_convey"]
-            .as_array()
-            .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        let Some(headline) = text("headline") else { return Ok(ToolOutput::error("`headline` is required")) };
-        let current = self.current.lock().unwrap().clone().unwrap_or_default();
-        let artifacts: Vec<ArtifactRef> = args["artifacts"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let field = |key: &str| item[key].as_str().map(str::trim).unwrap_or_default().to_string();
-                        let (kind, target) = (field("kind"), field("target"));
-                        let known = ["vault", "file", "url"].contains(&kind.as_str());
-                        (known && !target.is_empty()).then(|| {
-                            let label = Some(field("label")).filter(|label| !label.is_empty());
-                            ArtifactRef { label: label.unwrap_or_else(|| target.clone()), kind, target }
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (task_ids, task_rounds) = {
-            let work = current.work.lock().unwrap();
-            (work.ledger_tasks.clone(), work.task_rounds.clone())
-        };
-        let stimulus = Stimulus {
-            activation: current.id.clone(),
-            kind: text("kind").unwrap_or_else(|| "update".into()),
-            headline,
-            must_convey,
-            ask_user: text("ask_user"),
-            vault_ref: text("vault_ref"),
-            // The tasks it reviewed or started, by their ledger ids (decision D114).
-            task_ids,
-            task_rounds,
-            artifacts,
-            trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
-            direct: None,
-            choices,
-        };
-        {
-            let mut work = current.work.lock().unwrap();
-            work.stimulated = true;
-            work.headlines.push(stimulus.headline.clone());
-        }
-        (self.stimulate)(stimulus.clone());
-        let mut output = ToolOutput::text("Chat tells the user, in its own words, as soon as it is free.")
-            .with_details(serde_json::to_value(&stimulus).unwrap_or(Value::Null));
-        output.terminate = done(&args);
-        Ok(output)
+        let told = Told { kind: "question", ask_user: Some(ask_user), choices, category: Some(category) };
+        Ok(tell(&self.stimulate, &self.current, &args, told))
     }
+}
+
+/// What one of the two tools that reach the user adds to what they share.
+struct Told {
+    kind: &'static str,
+    ask_user: Option<String>,
+    choices: Vec<DecisionChoice>,
+    category: Option<ChairmanMatter>,
+}
+
+/// A call's trimmed text argument, when it says something.
+fn text_of(args: &Value, key: &str) -> Option<String> {
+    args[key].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+/// The notes, files, and links a call attaches beneath chat's message (decision D114).
+fn artifacts_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Notes, files, or links worth opening beneath chat's message. The reports and evidence of this activation's tasks are attached without asking",
+        "items": {
+            "type": "object",
+            "required": ["kind", "target"],
+            "properties": {
+                "kind": { "type": "string", "enum": ["vault", "file", "url"] },
+                "label": { "type": "string", "description": "A few words naming it" },
+                "target": { "type": "string", "description": "The vault path, the file's path, or the https:// address" }
+            }
+        }
+    })
+}
+
+/// Hand chat what a `stimulate_chat` or `ask_chairman` call gave (decision D220): one stimulus,
+/// one way to the user. The activation is disposed of, and what was told is the result's
+/// `details`, which its story keeps (`told`).
+fn tell(
+    stimulate: &Arc<dyn Fn(Stimulus) + Send + Sync>,
+    current: &CurrentSlot,
+    args: &Value,
+    told: Told,
+) -> ToolOutput {
+    let must_convey: Vec<String> = args["must_convey"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let Some(headline) = text_of(args, "headline") else { return ToolOutput::error("`headline` is required") };
+    let current = current.lock().unwrap().clone().unwrap_or_default();
+    let artifacts: Vec<ArtifactRef> = args["artifacts"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let field = |key: &str| item[key].as_str().map(str::trim).unwrap_or_default().to_string();
+                    let (kind, target) = (field("kind"), field("target"));
+                    let known = ["vault", "file", "url"].contains(&kind.as_str());
+                    (known && !target.is_empty()).then(|| {
+                        let label = Some(field("label")).filter(|label| !label.is_empty());
+                        ArtifactRef { label: label.unwrap_or_else(|| target.clone()), kind, target }
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (task_ids, task_rounds) = {
+        let work = current.work.lock().unwrap();
+        (work.ledger_tasks.clone(), work.task_rounds.clone())
+    };
+    let stimulus = Stimulus {
+        activation: current.id.clone(),
+        kind: told.kind.into(),
+        headline,
+        must_convey,
+        ask_user: told.ask_user,
+        vault_ref: text_of(args, "vault_ref"),
+        // The tasks it reviewed or started, by their ledger ids (decision D114).
+        task_ids,
+        task_rounds,
+        artifacts,
+        trace_id: Some(current.trace_id.clone()).filter(|trace| !trace.is_empty()),
+        direct: None,
+        choices: told.choices,
+        category: told.category,
+    };
+    {
+        let mut work = current.work.lock().unwrap();
+        work.stimulated = true;
+        work.asked_chairman |= stimulus.category.is_some();
+        work.headlines.push(stimulus.headline.clone());
+    }
+    stimulate(stimulus.clone());
+    let said = match stimulus.category {
+        Some(_) => {
+            "Chat puts the question to the user as soon as it is free; their answer comes to you as their message."
+        }
+        None => "Chat tells the user, in its own words, as soon as it is free.",
+    };
+    let mut output = ToolOutput::text(said).with_details(serde_json::to_value(&stimulus).unwrap_or(Value::Null));
+    output.terminate = done(args);
+    output
+}
+
+/// What a `stimulate_chat` or `ask_chairman` call had chat tell, from its result's `details`
+/// (`tell` writes them): what the activation's story keeps as `StimulatedChat`.
+pub(super) fn told(tool: &str, output: &ToolOutput) -> Option<Stimulus> {
+    if output.is_error || !matches!(tool, "stimulate_chat" | "ask_chairman") {
+        return None;
+    }
+    serde_json::from_value(output.details.clone()?).ok()
 }
 
 /// The task a `start_task` call began, as its result's `details` name it (decision D150): what
@@ -155,7 +280,7 @@ pub(super) fn started_task(output: &ToolOutput) -> Option<&str> {
     output.details.as_ref()?.get("task")?.as_str()
 }
 
-/// What `done` on `start_task` and `stimulate_chat` means (decision D113).
+/// What `done` on `start_task`, `stimulate_chat`, and `ask_chairman` means (decision D113).
 const DONE_DESCRIPTION: &str = "True when this call is the last thing this activation needs: the activation ends as \
                                 soon as it succeeds, with no further reply from you. Default false.";
 
@@ -654,8 +779,8 @@ impl Tool for ConcludeActivation {
             description: "Say that this activation needs nothing more, and why: already_handled (it was done \
                           before, or by another activation), waiting_on_running_task (a task under way will settle \
                           it; name the task), noted_only (nothing to do, and the user need not hear of it). Use it \
-                          only when no task, store change, or stimulate_chat is called for. It ends the activation \
-                          at once: the reason is its summary."
+                          only when no task, store change, stimulate_chat, or ask_chairman is called for. It ends \
+                          the activation at once: the reason is its summary."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -777,62 +902,112 @@ mod tests {
         assert!(DecisionChoice::from_args(&json!("Yes or no")).is_err());
     }
 
-    /// `stimulate_chat` puts the choices on the stimulus chat is given, and an older stimulus
-    /// without them reads and writes as before.
     fn ctx() -> ToolContext {
         let (sink, _) = tokio::sync::mpsc::unbounded_channel();
         ToolContext::new("c1".into(), "stimulate_chat".into(), tokio_util::sync::CancellationToken::new(), sink)
     }
 
+    type Heard = Arc<Mutex<Vec<Stimulus>>>;
+
+    fn hearing() -> (Heard, Arc<dyn Fn(Stimulus) + Send + Sync>) {
+        let told: Heard = Arc::default();
+        let to = told.clone();
+        (told, Arc::new(move |stimulus| to.lock().unwrap().push(stimulus)))
+    }
+
+    /// Decision D220: `stimulate_chat` tells and never asks. Its schema has no question, no
+    /// choices, and no `question` kind, and a call that gives one anyway is refused with nothing
+    /// told, so a report never waits on the user as a decision and the model never believes it
+    /// asked.
     #[tokio::test]
-    async fn stimulate_chat_carries_its_choices_and_old_stimuli_read_without_them() {
-        let told: Arc<Mutex<Vec<Stimulus>>> = Arc::default();
-        let tool = StimulateChat {
-            stimulate: {
-                let told = told.clone();
-                Arc::new(move |stimulus| told.lock().unwrap().push(stimulus))
-            },
-            current: Arc::default(),
-        };
-        let args = json!({
-            "kind": "question", "headline": "The fix is ready", "must_convey": ["Tests pass on nypi/fix."],
-            "choices": [{ "label": "Merge", "reply": "Merge nypi/fix.", "recommended": true }, { "label": "Drop", "reply": "Drop nypi/fix." }]
-        });
+    async fn stimulate_chat_only_tells() {
+        let (heard, stimulate) = hearing();
+        let tool = StimulateChat { stimulate, current: Arc::default() };
+        let definition = tool.definition();
+        let properties = definition.parameters["properties"].as_object().unwrap();
+        assert!(!properties.contains_key("ask_user") && !properties.contains_key("choices"), "{properties:?}");
+        assert!(!properties.contains_key("category"));
+        assert_eq!(properties["kind"]["enum"], json!(["result", "update", "alert"]));
+
+        for refused in [
+            json!({ "kind": "update", "headline": "The fix is ready", "must_convey": [], "ask_user": "Merge it?" }),
+            json!({ "kind": "result", "headline": "The fix is ready", "must_convey": [],
+                    "choices": [{ "label": "Merge", "reply": "Merge." }, { "label": "Drop", "reply": "Drop." }] }),
+            json!({ "kind": "question", "headline": "The fix is ready", "must_convey": [] }),
+        ] {
+            let output = tool.execute(refused.clone(), ctx()).await.unwrap();
+            assert!(output.is_error, "{refused}");
+            assert!(nypi_ai::text_of(&output.content).contains("ask_chairman"), "{refused}");
+        }
+        assert!(heard.lock().unwrap().is_empty(), "nothing is told from a refused call");
+
+        let args =
+            json!({ "kind": "result", "headline": "The fix is merged", "must_convey": ["Tests pass."], "done": true });
         let output = tool.execute(args, ctx()).await.unwrap();
-        assert!(!output.is_error);
-        let stimulus = told.lock().unwrap().pop().unwrap();
-        assert_eq!(stimulus.choices.len(), 2);
+        assert!(!output.is_error && output.terminate);
+        let stimulus = heard.lock().unwrap().pop().unwrap();
+        assert_eq!((stimulus.kind.as_str(), stimulus.category), ("result", None));
+        assert!(!stimulus.asks_user());
+        assert_eq!(told("stimulate_chat", &output), Some(stimulus), "the story keeps what the result names");
+    }
+
+    /// Decision D220: `ask_chairman` takes a decision only with its Chairman's matter named, and
+    /// the question itself; its choices are made tidy as before (decision D144), and the stimulus
+    /// it gives chat waits on the user. An older stimulus reads without choices or a matter.
+    #[tokio::test]
+    async fn ask_chairman_names_its_matter_and_carries_its_question_and_choices() {
+        let (heard, stimulate) = hearing();
+        let tool = AskChairman { stimulate, current: Arc::default() };
+        let definition = tool.definition();
+        let required = definition.parameters["required"].as_array().unwrap();
+        for key in ["category", "headline", "must_convey", "ask_user"] {
+            assert!(required.contains(&json!(key)), "{key} is required");
+        }
+        let tags: Vec<&str> = ChairmanMatter::ALL.iter().map(|matter| matter.tag()).collect();
+        assert_eq!(tags, ["money", "credentials_or_legal", "irreversible_outward", "life_or_product_direction"]);
+        assert_eq!(definition.parameters["properties"]["category"]["enum"], json!(tags));
+        for matter in ChairmanMatter::ALL {
+            assert_eq!(ChairmanMatter::of_tag(matter.tag()), Some(matter));
+            assert_eq!(serde_json::to_value(matter).unwrap(), json!(matter.tag()), "stored as named");
+        }
+
+        let base = json!({ "category": "money", "headline": "The annual plan is cheaper", "must_convey": ["$96 a year."], "ask_user": "Buy it?" });
+        let with = |key: &str, value: Value| {
+            let mut args = base.clone();
+            args[key] = value;
+            args
+        };
+        for refused in [
+            with("category", Value::Null),
+            with("category", json!("engineering")),
+            with("ask_user", json!("  ")),
+            with("choices", json!([{ "label": "Only" }])),
+        ] {
+            assert!(tool.execute(refused.clone(), ctx()).await.unwrap().is_error, "{refused}");
+        }
+        assert!(heard.lock().unwrap().is_empty(), "nothing is asked from a refused call");
+
+        let choices = json!([{ "label": "Buy", "reply": "Buy the annual plan for $96.", "recommended": true }, { "label": "Not now", "reply": "Not now." }]);
+        let output = tool.execute(with("choices", choices), ctx()).await.unwrap();
+        assert!(!output.is_error && !output.terminate);
+        let stimulus = heard.lock().unwrap().pop().unwrap();
+        assert_eq!(told("ask_chairman", &output), Some(stimulus.clone()));
+        assert_eq!((stimulus.kind.as_str(), stimulus.category), ("question", Some(ChairmanMatter::Money)));
+        assert_eq!(stimulus.ask_user.as_deref(), Some("Buy it?"));
+        assert!(stimulus.asks_user());
         let written = serde_json::to_value(&stimulus).unwrap();
-        assert_eq!(written["choices"][0], json!({ "label": "Merge", "reply": "Merge nypi/fix.", "recommended": true }));
-        assert_eq!(written["choices"][1], json!({ "label": "Drop", "reply": "Drop nypi/fix." }));
-        let refused = tool
-            .execute(json!({ "headline": "One", "must_convey": [], "choices": [{ "label": "Only" }] }), ctx())
-            .await
-            .unwrap();
-        assert!(refused.is_error && told.lock().unwrap().is_empty(), "nothing is told with a broken choice list");
+        assert_eq!(written["category"], "money");
+        assert_eq!(
+            written["choices"][0],
+            json!({ "label": "Buy", "reply": "Buy the annual plan for $96.", "recommended": true })
+        );
+        assert_eq!(written["choices"][1], json!({ "label": "Not now", "reply": "Not now." }));
 
         let old: Stimulus =
             serde_json::from_value(json!({ "activation": "a-1", "kind": "result", "headline": "Done" })).unwrap();
-        assert!(old.choices.is_empty());
-        assert!(serde_json::to_value(&old).unwrap().get("choices").is_none(), "an empty list is not written");
-    }
-
-    /// Decision D154: the schema the Principal reads keeps `choices` and `ask_user` for the
-    /// Chairman's decisions, so a report of finished work never waits on the user as a decision.
-    #[test]
-    fn stimulate_chat_keeps_choices_for_the_chairmans_decisions() {
-        let tool = StimulateChat { stimulate: Arc::new(|_| {}), current: Arc::default() };
-        let definition = tool.definition();
-        let said = &definition.description;
-        assert!(said.contains("as a short update with no `choices` and no `ask_user`"), "{said}");
-        assert!(said.contains("Never add housekeeping or decorative choices"), "{said}");
-        assert!(said.contains("Only for a Chairman's decision with a few clear answers"), "{said}");
-        let choices = definition.parameters["properties"]["choices"]["description"].as_str().unwrap();
-        assert!(choices.contains("only for a decision that is the Chairman's"), "{choices}");
-        assert!(choices.contains("for every update on finished work"), "{choices}");
-        let ask = definition.parameters["properties"]["ask_user"]["description"].as_str().unwrap();
-        assert!(ask.contains("Leave it out of an update on finished work"), "{ask}");
-        assert!(!definition.parameters.to_string().contains("Merge the branch"), "no housekeeping example");
+        assert!(old.choices.is_empty() && old.category.is_none());
+        let written = serde_json::to_value(&old).unwrap();
+        assert!(written.get("choices").is_none() && written.get("category").is_none(), "nothing empty is written");
     }
 
     /// A task named without a review policy is reviewed unless it is plainly a quick lookup

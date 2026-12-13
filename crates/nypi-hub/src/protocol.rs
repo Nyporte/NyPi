@@ -184,12 +184,14 @@ pub fn admin_allowed(argv: &[String], input: bool) -> Result<(), String> {
 }
 
 /// What the hub gives a command it runs: the register of its nodes, for `update --node` and
-/// `update --all` (decision D98), and the folder a command typed on this machine was typed in
-/// (decision D153), which a personal machine's never names.
+/// `update --all` (decision D98), the folder a command typed on this machine was typed in
+/// (decision D153), which a personal machine's never names, and the conversation's task pool,
+/// for `tasks cancel` to stop the run of the task it cancels (decision D221).
 #[derive(Clone, Default)]
 pub struct AdminContext {
     pub nodes: Option<std::sync::Arc<crate::nodes::Nodes>>,
     pub cwd: Option<std::path::PathBuf>,
+    pub pool: Option<nypi_core::task_pool::TaskPool>,
 }
 
 /// How the hub runs an admin command: the program registers it at start (it holds the

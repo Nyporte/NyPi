@@ -542,7 +542,7 @@ where
                 // A folder it names is on that machine, and nothing here.
                 Some(Command::Admin { argv, input, cwd: _ }) => {
                     log(&format!("{} asks for nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
-                    let context = AdminContext { nodes: Some(nodes.clone()), cwd: None };
+                    let context = AdminContext { nodes: Some(nodes.clone()), cwd: None, pool: primary.pool() };
                     let personal = peer.trust == Trust::Personal;
                     let answer = remote.admin.answer(paths, argv, input, context, personal);
                     tokio::select! {

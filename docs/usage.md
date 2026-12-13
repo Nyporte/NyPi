@@ -481,7 +481,11 @@ she hands the work over.
   and what she recommends. Everything else she decides herself and you are not asked: verified work is committed and
   merged locally (or left on its branch while your checkout has uncommitted changes), a task your own work in
   progress made out of date is put off or dropped, a temporary worktree of her own is removed, an ordinary engineering
-  choice is made, an error is tried another way. You hear of finished work as a short update, never as a question.
+  choice is made, an error is tried another way. How the work gets done is hers even when it feels weighty: whether
+  to reuse or rewrite an earlier patch after a rule changed, when to pause or restart a refactoring campaign, how
+  branches and worktrees are arranged, and which piece of work comes next (decision D220). You hear of finished work
+  as a short update, never as a question; a question reaches you only for one of the four matters above, and says
+  which.
 - A task with a real goal gets a folder in the vault, `10-workspaces/<date>-<name>/`: `brief.md` is what was asked,
   `findings.md` is what the worker has found and ruled out. It is the worker's memory for the task (it sees both on
   every turn, so a long task does not repeat what already failed), and yours to read. Before it ends Done or
@@ -748,7 +752,11 @@ tasks have their own session, so resume them explicitly:
 nypi tasks resume t-dc32a39bf266
 ```
 
-`nypi tasks cancel <id>` closes a task that will not continue.
+`nypi tasks cancel <id>` closes a task that will not continue. While the hub runs, the command goes to it: the hub
+records the cancel and stops the task's run, its worker or coding agent included, and says so ("The hub is stopping
+its run."). A task whose round had ended and waits for Lucia's review is let go and never sent back. With no hub
+running, the cancel is recorded in the ledger alone. Either way a cancelled task stays cancelled: a run that finishes
+afterwards cannot mark it done, and Lucia does not review it. A task that already ended is left as it ended.
 
 ### Coding agents
 

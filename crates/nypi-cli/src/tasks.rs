@@ -3,7 +3,8 @@
 
 use anyhow::bail;
 use nypi_core::config::Paths;
-use nypi_core::ledger::{Ledger, LedgerEvent, RESTART_LIMIT, TaskId, TaskRecord, TaskState};
+use nypi_core::ledger::{Ledger, RESTART_LIMIT, TaskId, TaskRecord};
+use nypi_core::task_pool::{Stop, TaskPool};
 
 pub fn list(paths: &Paths, all: bool) -> anyhow::Result<i32> {
     let ledger = Ledger::new(paths.ledger());
@@ -84,25 +85,38 @@ pub fn show(paths: &Paths, id: &str) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-pub fn cancel(paths: &Paths, id: &str) -> anyhow::Result<i32> {
+/// `nypi tasks cancel` (decision D221). The cancel is recorded first, and only while the task
+/// has not settled, so a run that ends after it never writes Done over it. Run inside the hub
+/// (carried there while one runs, decision D153), `live` is the hub's task pool, and the run of
+/// the task is stopped through it: a worker's, a coding agent's and its process alike. With no
+/// hub running, or for a task no run of the hub holds, the ledger's cancel is all there is.
+pub fn cancel(paths: &Paths, id: &str, live: Option<&TaskPool>) -> anyhow::Result<i32> {
     let ledger = Ledger::new(paths.ledger());
-    let Some(task) = ledger.get(&TaskId(id.to_string())) else {
+    let id = TaskId(id.to_string());
+    let Some(task) = ledger.get(&id) else {
         nypi_hub::errln!("No task {id} in the ledger.");
         return Ok(1);
     };
-    if task.state.is_terminal() {
-        nypi_hub::outln!("Task {id} is already {}.", task.state.label());
+    if !ledger.cancel(&id)? {
+        // Settled already, or as this was asked.
+        let state = ledger.get(&id).map_or(task.state, |now| now.state);
+        nypi_hub::outln!("Task {id} is already {}.", state.label());
         return Ok(0);
     }
-    ledger.append(&LedgerEvent::State {
-        task: task.id.clone(),
-        at: nypi_core::ledger::now(),
-        state: TaskState::Cancelled,
-        note: "cancelled by the user".into(),
-    })?;
-    nypi_hub::outln!("Cancelled task {id}.");
-    if !task.is_interrupted() && nypi_core::ledger::process_alive(task.pid) && task.pid != std::process::id() {
-        nypi_hub::outln!("Its process (pid {}) is still running; stop the run there (Ctrl-C or /abort).", task.pid);
+    match live.map(|pool| pool.stop(&id)) {
+        Some(Stop::Stopping) => nypi_hub::outln!("Cancelled task {id}. The hub is stopping its run."),
+        Some(Stop::LetGo) => {
+            nypi_hub::outln!("Cancelled task {id}. Its last round had ended; the Principal will not send it back.")
+        }
+        Some(Stop::NotHere) | None => {
+            nypi_hub::outln!("Cancelled task {id}.");
+            if !task.is_interrupted() && nypi_core::ledger::process_alive(task.pid) && task.pid != std::process::id() {
+                nypi_hub::outln!(
+                    "Its process (pid {}) is still running; stop the run there (Ctrl-C or /abort).",
+                    task.pid
+                );
+            }
+        }
     }
     Ok(0)
 }
@@ -119,5 +133,59 @@ pub fn resumable(paths: &Paths, id: &str) -> anyhow::Result<TaskRecord> {
         Some(path) if path.exists() => Ok(task),
         Some(path) => bail!("Task {id}'s session file {} no longer exists", path.display()),
         None => bail!("Task {id} ran without a saved session, so it cannot be resumed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nypi_core::ledger::{LedgerEvent, TaskState, now};
+
+    /// A task the ledger holds, of a process that is gone, in `state`.
+    fn recorded(paths: &Paths, id: &str, state: TaskState) -> TaskId {
+        let task = TaskId(id.into());
+        let created = LedgerEvent::Created {
+            task: task.clone(),
+            at: now(),
+            goal: "count the files".into(),
+            prompt: "count the files".into(),
+            owner: "worker".into(),
+            origin: "hub".into(),
+            parent: None,
+            session_id: "s".into(),
+            session_path: None,
+            cwd: paths.home.clone(),
+            remote: None,
+            pid: i32::MAX as u32 - 7,
+            pulse: None,
+        };
+        let settled = LedgerEvent::State { task: task.clone(), at: now(), state, note: String::new() };
+        Ledger::new(paths.ledger()).append_all(&[created, settled]).unwrap();
+        task
+    }
+
+    /// Decision D221: with no hub running, a cancel is the ledger's alone, recorded only while the
+    /// task has not settled; a task that settled stays as it settled, and an unknown one is an
+    /// error.
+    #[tokio::test]
+    async fn without_a_hub_a_cancel_is_the_ledgers_and_never_closes_settled_work() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let waiting = recorded(&paths, "t-waiting", TaskState::Waiting);
+        let done = recorded(&paths, "t-done", TaskState::Done);
+        let cancel = |id: &str| {
+            let (paths, id) = (paths.clone(), id.to_string());
+            nypi_hub::output::capture(async move { cancel(&paths, &id, None) })
+        };
+
+        let (code, said) = cancel("t-waiting").await;
+        assert_eq!((code.unwrap(), said.as_str()), (0, "Cancelled task t-waiting.\n"));
+        assert_eq!(ledger.get(&waiting).unwrap().state, TaskState::Cancelled);
+        let (code, said) = cancel("t-done").await;
+        assert_eq!((code.unwrap(), said.as_str()), (0, "Task t-done is already done.\n"));
+        assert_eq!(ledger.get(&done).unwrap().state, TaskState::Done);
+        let (code, said) = cancel("t-none").await;
+        assert_eq!((code.unwrap(), said.as_str()), (1, "No task t-none in the ledger.\n"));
     }
 }

@@ -87,7 +87,7 @@ Notable module folders:
 | `nypi-core/src/mcp/` | MCP servers (decision D134): `mod.rs` (the client, its requests and lists), `transport.rs` (stdio, Streamable HTTP, legacy HTTP+SSE), `tools.rs` (a server's tools as NyPi's), `tests.rs` |
 | `nypi-core/src/acp_worker/` | A coding agent as a task's driver (§4.2.4, decision D134): `mod.rs` (the session and its prompts), `translate.rs` (updates become the loop's events and messages; no waiting in it), `mcp_call.rs` (how an agent names a call of an MCP tool, eagerly or through agy's lazy `call_mcp_tool`, for the Principal, the fabric, and the Inspector; decision D140), `launch.rs` (how one is started), `check.rs` (`nypi acp check`) |
 | `nypi-core/src/chat/` | Chat (§4.2.2, decision D124): `mod.rs` (the handle and the loop that orders what comes in), `turn.rs` (the first reply, the lookup, a stimulus), `marker.rs` (the handoff markers and their streaming filter), `history.rs` (chat's own history, the line a harness note opens with, and the conversation handed up), `log.rs` (`chat/turns.jsonl`), `render.rs` (the system prompt, `<runtime_status>`, a stimulus as chat is told it), `state.rs` (what chat is doing, one state behind one lock, decision D129) |
-| `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `harness.rs` (native call reports and scoped permissions), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
+| `nypi-core/src/principal/` | The Principal (§4.2.3): `mod.rs` (triggers, priorities, the handle), `runner.rs` (the queue, suspension, the four rings, dispositions), `acp.rs` (its turns in a coding agent: the warm program, a session for each activation, the MCP bridge to its tools; decision D137), `harness.rs` (native call reports and scoped permissions), `fallback.rs` (what each activation runs on, the cooldown, the handover to NyPi's own loop), `tools.rs` (`stimulate_chat` and `ask_chairman`, the pool's tools, `conclude_activation`, `inspect_task_evidence`), `journal.rs` (the decision journal, activation stories, the status file) |
 | `nypi-core/src/read_model/` | The read model (decision D121, §4.12): `cache.rs` (`ReadCache`, what is kept between reads, owned by the reader: each audit file read once for every reader, the kept scans, the views), `audit.rs` (the audit log told apart by raw text; the scan of the workers' calls and the harness's notes, kept as records come in, `Scanner`, decision D157), `usage.rs` (tokens as billed, the one cache hit rate), `economics.rs` (what each plane spent, and health), `activations.rs` (the Principal's activations as the board and the economics read them, decision D135), `traces.rs` (the causal graph across the planes), `story.rs` (a worker's task as steps, decision D135), `pulses.rs` (the chain behind a pulse) |
 | `nypi-core/src/tools/` | The device tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), command tools, `http_request`, and Lucia's own tools (`memory`, `goals`, `schedule`, `self_prompt`, the six `vault_*` tools in `vault.rs`, `asset_manage` in `assets.rs`) |
 | `nypi-vault/src/` | What NyPi keeps (§4.4, decision D126): `jsonl.rs` (the logs, their folds, `Position`, the per-file write locks), `atomic.rs` (whole-file writes, and a text replaced with the version before it kept), `shared.rs` (`SharedByKey`), `ranking.rs` (the one blend of words and meaning), `embed.rs` (the `Embed` trait and memory's calibration), `episodic.rs`, `vault.rs`, `index.rs`, `store.rs` (`VaultStore`), `assets.rs`, `secrets.rs`; and beneath every process (decision D130) `home.rs` (`Paths`, `real_path`, `lexical_path`), `process_status.rs` (the run files, `process_alive`), `round_lock.rs` |
@@ -1166,9 +1166,14 @@ way; everything below holds for both.
   the command the worker is in is stopped, and it reads the steer on its next turn; decision D104), `cancel_task`,
   `task_status` (a running call shows how long it has run and its latest output lines, `\r`-redrawn lines taken at
   their last state and scrubbed),
-  `continue_task { task_id, critique }`); `inspect_task_evidence`; `conclude_activation`; and
-  `stimulate_chat { kind: result | question | update | alert, headline, must_convey, ask_user?, vault_ref?,
-  artifacts?, choices?, done? }`, its one way to the user. The native loop uses this NyPi tool set. An ACP runner also has its harness tools.
+  `continue_task { task_id, critique }`); `inspect_task_evidence`; `conclude_activation`; and its two ways to the
+  user (decision D220): `stimulate_chat { kind: result | update | alert, headline, must_convey, vault_ref?,
+  artifacts?, done? }`, which only tells, and `ask_chairman { category: money | credentials_or_legal |
+  irreversible_outward | life_or_product_direction, headline, must_convey, ask_user, choices?, vault_ref?,
+  artifacts?, done? }`, which puts a decision that is the Chairman's and holds it waiting on the user. Both hand chat
+  one `Stimulus` the same way (`tools::tell`): a question's is `kind: question` with its `category`
+  (`ChairmanMatter`), and the activation's story keeps either as `stimulatedChat`. The native loop uses this NyPi tool
+  set; an ACP runner reaches the same tools through its bridge and also has its harness tools.
 - **What chat is asked to say carries what can be opened** (decision D114). A `Stimulus` names the ledger tasks
   (`t-...`, never the pool's keys) it tells of in `task_ids`, filled in by the harness from the tasks the activation
   reviewed, started, or sent back (and, for a direct delivery or a review that failed twice, the tasks delivered),
@@ -1178,9 +1183,9 @@ way; everything below holds for both.
   adds a line pointing at `nypi tasks show`. A stimulus also names the causal trace it tells of (`trace_id`), and a
   direct task's answer says it is one (`direct`: the id its delivery's line in the decision journal is under), so
   the read model links it to its task by ids (decision D121).
-- **Decisions the user picks** (decisions D144, D154). When a decision is the Chairman's (§4.2.3) and has a few clear
-  answers (buy the plan or not, send the email as drafted, plan A or plan B for a change of direction),
-  `stimulate_chat` gives them as `choices`: two to four
+- **Decisions the user picks** (decisions D144, D154, D220). When a decision is the Chairman's (§4.2.3) and has a few
+  clear answers (buy the plan or not, send the email as drafted, plan A or plan B for a change of direction),
+  `ask_chairman` gives them as `choices`: two to four
   `{ label, reply, description?, recommended? }`, made tidy by `DecisionChoice::from_args` (trimmed, unlabelled and
   repeated labels dropped, the reply the label when none was given, one recommendation at most, four at most; one
   alone is refused as no choice). A stimulus with choices is always told (`must_be_told`). Chat's note lists them
@@ -1189,13 +1194,16 @@ way; everything below holds for both.
   Telegram show only the words, so chat names each choice by its label and never says to click, tap, or use a button;
   the plain fallback (`stimulus_text`) lists them too. The record carries them (`Stimulus.choices`, in
   `chat/turns.jsonl`, and `StimulusView.choices` on the board, left out when there are none). A choice picked is only
-  the user's message (`reply`): it reaches chat like anything typed, and nothing else records the pick. Finished
-  work, local commits and merges included, is told as an update with no `choices` and no `ask_user`, since either
-  makes the turn an `InboxItem::Decision` (§4.10); the tool's description and its `choices` and `ask_user` parameters
-  say so, `principal.md`'s `<governance>` forbids padding an update with housekeeping options (keep the draft,
-  export a patch, delete the worktree, merge now or later), and `chat`'s rule 5 and `chat-stimulus` have chat tell an update as news, never as a question.
-  The prompts and `prompt_book`'s and `tools.rs`'s tests hold this; no code filters a stimulus's choices (decision
-  D78).
+  the user's message (`reply`): it reaches chat like anything typed, and nothing else records the pick. Telling
+  and asking are two tools (decision D220), so a report cannot wait on the user by accident: `stimulate_chat` has no
+  `ask_user`, no `choices`, and no `question` kind, and refuses a call that gives one (an error the model reads,
+  naming `ask_chairman`, never a question dropped in silence); only `ask_chairman`'s stimulus can become an
+  `InboxItem::Decision` (§4.10), and it takes one only with its matter named among the four. Chat's note says which
+  matter it is (`ChairmanMatter::told`); the board's wire is unchanged. Finished work, local commits and merges
+  included, is an update; `principal.md`'s `<governance>` forbids padding an update with housekeeping options, and
+  `chat`'s rule 5 and `chat-stimulus` have chat tell an update as news, never as a question. The split is the
+  tools' schemas; whether a question fits its matter is the prompts' to say and `prompt_book`'s and `tools.rs`'s
+  tests to hold, and no code reads a question's words to judge it (decision D78).
 - **What runs on what** (decision D144, `runtime::RunsOn`). A runtime sets what each run is carried out on when its
   model and level are fixed: NyPi's own loop as `provider/model, thinking <level>`, an ACP agent as `agy/<model>` once
   its session named the model (the agent's name before that). The worker's handle and the task pool read the same
@@ -1204,7 +1212,7 @@ way; everything below holds for both.
   says what the Principal runs on now (the agent and its model, or NyPi's loop after a fallback), filled from the
   fallback's standing when the status is asked for and never saved.
 - **Ending in one step** (decision D113). `conclude_activation` ends the activation as soon as it succeeds, and
-  `start_task` or `stimulate_chat` with `done: true` does too, through the agent loop's `terminate` (§3.3): no model
+  `start_task`, `stimulate_chat`, or `ask_chairman` with `done: true` does too, through the agent loop's `terminate` (§3.3): no model
   call follows to say what was done. The journal's summary is then the closing call's own text, else
   `disposition: reason`, else what it did (`Told the user: <headline>. Started t-… (<name>)`). An activation so ended
   is disposed of and never nudged.
@@ -1243,7 +1251,8 @@ way; everything below holds for both.
      reviews before it came to. Logged as the story's `briefed` event.
   4. *The activation's own transcript*, with `<resumption_delta>` after a suspension.
 - **Dispositions** (decision D87). An activation records what it did about what woke it: a task started, steered,
-  sent back, or cancelled; a store changed (any store call but the reading ones, `introspect::reads_only`); chat told;
+  sent back, or cancelled; a store changed (any store call but the reading ones, `introspect::reads_only`); chat told
+  (`stimulated_chat`), or a decision put to the Chairman (`stimulated_chat, asked_chairman`, decision D220);
   or `conclude_activation { disposition: already_handled | waiting_on_running_task | noted_only, reason }`. A user's
   signal, a review, material, or a schedule's prompt that ends with none of these is told once (`[NyPi harness] You
   ended this activation without ...`, logged as `nudged`); a Global Duty Review is not (`NOTHING` is its answer,
@@ -1264,12 +1273,18 @@ way; everything below holds for both.
   repository, an email or message to others, a public post or release, a change through an outside service that
   affects others) or permanently deleting irreplaceable files with no backup or version history; and a choice of
   direction with real stakes where the user's own judgment is the point. Then it finishes everything up to that point
-  and has chat ask once, with the options and its recommendation. Everything else is routine operations, decided at
-  once without asking, with no `stimulate_chat` question and no `choices`: verified work is committed and merged
-  locally, or parked on its branch while the user's checkout is dirty (§4.6); a task that the user's own uncommitted
-  work or a refactor under way made out of date is put off or dropped (a note in the plan, `conclude_activation` with
-  the reason); a temporary worktree or branch of Lucia's own is removed; an ordinary engineering choice is made; an
-  error is worked around another way (`continue_task`). A verified Done is landed before it is told
+  and asks once through `ask_chairman`, with the matter, the options, and its recommendation. Everything else is
+  routine operations, decided at once without asking. The prompts call this the Reversible Execution Rule
+  (decision D220): a choice that can be undone locally (no money or commercial commitment, no credentials, identity,
+  or legal signing, no outside action in the user's name that cannot be undone, no loss of irreplaceable data) and
+  that leaves the user's product, career, and life goals as they are is never the Chairman's, since direction is
+  where the user is headed, not how the work gets there. So verified work is committed and merged locally, or parked
+  on its branch while the user's checkout is dirty (§4.6); a patch or branch made before a rule or baseline changed
+  is reused, adapted, or rewritten; a campaign is ordered, restarted, paused, or resumed; a task that the user's own
+  uncommitted work or a refactor under way made out of date is put off or dropped (a note in the plan,
+  `conclude_activation` with the reason); a temporary worktree or branch of Lucia's own is removed; an ordinary
+  engineering choice is made, and the next workstream chosen; an error is worked around another way
+  (`continue_task`). A verified Done is landed before it is told
   (`principal-review-verdict`), and the user hears it as an update. This is what the prompts say and `prompt_book`'s tests hold them to; no counter or filter in
   code judges a report (decision D78).
 - **Delivered without a review** (decision D105). With `review_policy: "direct"`, a task that settles Done is released,
@@ -1596,8 +1611,8 @@ reviews like any other.
   `30-entities/`, `00-inbox/`), fresh value rather than checks of ground that did not change (principle A8). Which
   work that is, the prompts leave to the Principal's judgment rather than a list of examples. (5) Signal discipline: the
   work goes on in the background without check-ins, and the user is told, through `stimulate_chat`, only of a
-  result worth knowing (an update with no `choices` and no `ask_user`), a real risk, or a decision that is the
-  Chairman's (§4.2.3), never that a review took place. A review answers `NOTHING` only when the running tasks
+  result worth knowing or a real risk, and asked, through `ask_chairman`, only a decision that is the Chairman's
+  (§4.2.3), never that a review took place. A review answers `NOTHING` only when the running tasks
   already fill the capacity with the most valuable work and every duty is on course; a goal that waits on the user,
   or a plan with no open `[ ]` item, is not that case and sends it on to the fourth duty. That is the prompts' rule: no
   code counts reviews that did nothing or turns one away (decision D78).
@@ -2005,6 +2020,25 @@ Its fold is a snapshot its readers share (`Ledger::snapshot`, decision D157): th
 many times a minute, and it is copied only when an event arrives while one of them still holds the last one.
 
 - States: `Planned`, `Running`, `BlockedOnUser`, `Done`, `Failed`, `Cancelled`, `Stalled`, `Waiting`.
+- **A settled task stays settled** (decision D221). A run's end is written through `Ledger::settle`, only while the
+  record is not already `Done`, `Failed`, or `Cancelled`, and a user's cancel through `Ledger::cancel`, on the same
+  terms (both `append_when` under the ledger's write lock). A run that was stopped (its scope cancelled, or its last
+  reply aborted) ends `Cancelled` whatever it said, except a run the no-progress watchdog stopped (`stuckMinutes`),
+  which the harness stopped, not the user, and ends `Failed` as its status says; one that ends after its task was cancelled writes nothing, and
+  `Runtime::end_task` hands back its outcome as stopped (`status::stopped`, `final_stop: aborted`), so no reader
+  takes it for Done. A send-back round never reopens a cancelled task (`reopened` is appended only while the record
+  is not `Cancelled`), a run given up fails only a task still `Running`, and the pool lets a cancelled task's
+  settlement go unreviewed (`TaskPool::settled` returns none and drops the run, which ends its runtime and any coding
+  agent with it) and refuses to send one back. Whoever cancelled it, the user or the Principal's `cancel_task`, knows.
+- **`nypi tasks cancel <id>`** (decision D221) is one of the hub's commands (§4.9, decisions D96, D153):
+  while a hub runs it is carried there, whose `AdminContext` holds the conversation's task pool (handed out by
+  `three_planes::serve` once its planes are up, `Thread::pool`). It records the cancel first, then `TaskPool::stop`
+  stops the task's run: a pool task's worker, or the conversation's own worker when its run is of that task
+  (`WorkerHandle::abort_task`), aborting the run's scope, which a coding agent's driver turns into the end of its
+  turn and session; a task whose round had ended and waits for the Principal is let go and never sent back. The
+  command says which (`Stop::Stopping`, `LetGo`, `NotHere`). With no hub running, or for a task no run of the hub
+  holds (one in a job's thread, a historical one), the ledger's cancel is all there is, and a run elsewhere that
+  ends later cannot write over it. The board's Stop on a task's run aborts the same scope and ends it the same way.
 - Every run of a runtime is a task: `created` (goal, full prompt, owner, origin, session, working folder and device,
   pid, the pulse that started it), attribution and `running` are synced before preparation or execution (D161).
   A failed append returns an error before a provider or tool is called. The run's status sets its end state. Other events: `titled` (the task's name in lists, decision D116: the Principal's `title` for a task it
@@ -2141,8 +2175,8 @@ of its worktree and branch; when it is dirty, a commit on its branch, left parke
 which a later review merges once the checkout is clean. It never overwrites, resets, or stashes the user's uncommitted
 changes, and never pushes. Elsewhere the file is updated in place once checked, keeping the old version where the file
 has no history of its own; a draft beside the original (`<name>.draft.<ext>`, or `drafts/`) is only for a risky or
-subjective rewrite or a document that waits on a Chairman's decision. What landed is told as an update with no
-`choices` (§4.2.3). Work already done is not done again while nothing has changed since (no new commits or files),
+subjective rewrite or a document that waits on a Chairman's decision. What landed is told as an update through
+`stimulate_chat`, which cannot ask (§4.2.3). Work already done is not done again while nothing has changed since (no new commits or files),
 and a decision already waiting on the user is not asked about again; neither ends a review, which goes on to another
 milestone, another goal, or its fourth duty (decision D146). `worker-rules` says the same from the worker's side: no
 push and no switch, reset, or overwrite of the user's checkout unless the brief says the user asked, a local commit
@@ -2707,7 +2741,9 @@ as `MeshSettings::entry`, read again before each link. A hub with no entry
   asked (`OLDER_NAMES`: `dmn` is `review`, decision D149). `ADMIN_COMMANDS` and `NOT_CARRIED` are the one table, naming every command once, and tests in `nypi-cli` hold the
   command line and `hub_use` to it (decision D136). That list is a first filter on the words; what decides is the parsed command (decision D125): the program
   hands the hub it starts how such a command runs (`protocol::Admin`, decision D128: given to the hub, not set for the
-  process), the hub's socket and a personal machine's talk link answer it through the same `Admin::answer`, and its
+  process), the hub's socket and a personal machine's talk link answer it through the same `Admin::answer`, with the
+  same `AdminContext` (the register of nodes, and the conversation's task pool, which `tasks cancel` stops a run
+  through, decision D221), and its
   runner parses the line as its own command
   line and runs it only when `carried` (in `nypi-cli/src/admin.rs`) accepts it: `hub_use`, an exhaustive match over every command
   and subcommand, names it as carried, the line gives none of a run's flags (`--no-session`, `--all`, `--model`, a
@@ -2959,6 +2995,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   wait, the machines and browsers asking to join, the alerts not yet acknowledged, and what
   Lucia asked in the conversation that nobody answered (`InboxItem::Decision`, key `decision:<turn_id>`): a
   `principalStimulus` turn of `chat/turns.jsonl` that was told, with `choices` or a question in words (`ask_user`),
+  which only `ask_chairman` gives (decision D220),
   carrying the turn's id, headline, question, choice labels and time. Chat folds the log once per appended
   turn. Each new user turn records `input.replyTo`, null for an ordinary message. A reply closes the named
   decision, as does acknowledging `decision:<turn_id>` after its dismissal record is persisted (D173). If that
@@ -3254,7 +3291,7 @@ the only record (decision D107); the read model writes nothing and keeps no trac
   trace (the user's turn behind a signal, the trace a settled task was started in, the first task of a batch that
   names one) or, woken by a schedule, inbound material, or a Global Duty Review, of its own id; `start_task` puts the
   activation's trace on the task's brief, the runtime records it in the ledger (`campaign`), and a resumed task keeps
-  it; `stimulate_chat`, a direct delivery, and a failed review's update put it on the stimulus, and chat's turn for
+  it; `stimulate_chat`, `ask_chairman`, a direct delivery, and a failed review's update put it on the stimulus, and chat's turn for
   the stimulus carries it on. A direct task's answer is marked as one (`Stimulus::direct`, the id of its delivery's
   line in the decision journal), beside the ledger task its `task_ids` name. A batch review is of its first task's
   trace; each task in it keeps its own.

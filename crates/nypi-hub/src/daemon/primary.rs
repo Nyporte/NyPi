@@ -51,6 +51,11 @@ impl PrimaryStream {
         self.nodes.lock().unwrap().clone()
     }
 
+    /// The conversation's task pool, once its planes are up (decision D221).
+    pub(crate) fn pool(&self) -> Option<nypi_core::task_pool::TaskPool> {
+        self.thread.pool.get().cloned()
+    }
+
     /// Let interfaces say they are at the devices in `nodes`.
     pub(crate) fn with_nodes(&self, nodes: Arc<crate::nodes::Nodes>) {
         *self.nodes.lock().unwrap() = Some(nodes);

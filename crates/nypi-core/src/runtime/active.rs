@@ -40,7 +40,8 @@ impl<'a> ActiveRun<'a> {
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
         let task = self.task.take();
-        self.runtime.end_task(task, outcome, sink)
+        let stopped = self.cancel.is_cancelled();
+        self.runtime.end_task(task, outcome, stopped, sink)
     }
 }
 
@@ -94,12 +95,13 @@ impl Runtime {
         let (ledger, inspector, moving) = (self.ledger.clone(), self.inspector.clone(), self.handing_over.clone());
         let fail = move |why: &str| {
             // Asked again: what is spawned below runs a moment later.
-            if moving.is_on() || ledger.get(&task).is_none_or(|record| record.state != TaskState::Running) {
+            if moving.is_on() {
                 return;
             }
             let (at, note) = (ledger::now(), why.to_string());
             let event = LedgerEvent::State { task: task.clone(), at, state: TaskState::Failed, note };
-            if let Err(error) = ledger.append(&event) {
+            // Only a task still running fails: one cancelled meanwhile stays so (decision D221).
+            if let Err(error) = ledger.append_when(event, |record| record.state == TaskState::Running) {
                 inspector.alert(Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
             }
         };

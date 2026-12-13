@@ -106,6 +106,10 @@ before changing what a rule protects. Code is named only where a change must go 
 - **A schedule's time** is read through `Schedule::due_at` and `instant_of` alone (D136): what fires is what is shown.
 - **What a record is of is written with it** (its task, round, and trace), never worked out later (D135). A round's
   `report.md` is set aside before the next starts. A task's state is `TaskRecord::standing`.
+- **A settled task stays settled** (D221). Write a run's end through `Ledger::settle` and a user's cancel through
+  `Ledger::cancel`, never a bare `State` append; a stopped run ends `Cancelled`, a send-back never reopens a cancelled
+  task, and a cancelled task is not reviewed. `nypi tasks cancel` stops the live run through the hub's pool
+  (`AdminContext::pool`, `TaskPool::stop`), never by a pid.
 
 ## The three planes (D84)
 
@@ -122,8 +126,9 @@ before changing what a rule protects. Code is named only where a change must go 
   reply joins chat's history, as text: never tool calls, tool results, or a failed reply (D104).
 - **Chat's state is one state behind one lock** (`chat/state.rs`, D129); never add a flag beside it. A stimulus stays
   in `chat/stimuli.json` until the user was told, and every way telling one ends is a `Conveyed` (D133).
-- **The Principal** (`nypi-core/src/principal/`) decides. It holds the stores' tools, the task pool's, and
-  `stimulate_chat`, its only way to the user. On ACP it also uses the harness's local tools for quick checks
+- **The Principal** (`nypi-core/src/principal/`) decides. It holds the stores' tools, the task pool's, and its two
+  ways to the user (D220): `stimulate_chat`, which only tells, and `ask_chairman`, which alone asks, naming the
+  Chairman's matter as its typed `category`. Never give `stimulate_chat` a question or choices back. On ACP it also uses the harness's local tools for quick checks
   and small changes (D166). Substantial, multi-step, risky and parallel work belongs in worker tasks.
 - **The one exception is chat's `web_fetch`** (D105): a GET of one public `https://` page, safe by code, not prompt:
   no credentials, every resolved address public and pinned, redirects checked again, 3.5 seconds at most, the result
@@ -155,8 +160,8 @@ before changing what a rule protects. Code is named only where a change must go 
   prompt carries no counters and is ordered by what does not change. Audit records are written whole, without partial
   tool output. A browser that only looks at the entry asks nothing.
 - **Review by dossier** (D87): the worker's `report.md` and the evidence manifest, which only the harness writes.
-  `[tN]` never reaches chat's bubbles. An activation ends disposed of (a task, a store change, `stimulate_chat`, or
-  `conclude_activation`); the one nudge is the whole enforcement.
+  `[tN]` never reaches chat's bubbles. An activation ends disposed of (a task, a store change, `stimulate_chat`,
+  `ask_chairman`, or `conclude_activation`); the one nudge is the whole enforcement.
 - **Four rings of context** (D88): the system prompt (cache-stable; what changes opens the activation),
   `<situational_radar>`, `<briefing_pack>`, the transcript. The pack never waits: words only, the vault's index only
   when free, no embedding, no network.
@@ -205,9 +210,12 @@ before changing what a rule protects. Code is named only where a change must go 
   changes, and cleaning up its own worktrees and branches. Never write a prompt that stops verified local work at a
   draft for permission. The user's uncommitted changes are never overwritten, reset, or stashed: while a checkout is
   dirty, work goes in a `nypi/<short-name>` worktree and stays parked until it is clean.
-- **An update is not a quiz**: finished work is told through `stimulate_chat` with no `choices` and no `ask_user`, so
-  it never becomes an `InboxItem::Decision`; `choices` are for a Chairman's decision alone, never for housekeeping.
-  This is said in the prompts and `stimulate_chat`'s schema and held by tests, never by a filter in code (D78), and it
+- **An update is not a quiz** (D220): finished work is told through `stimulate_chat`, which cannot ask, so it never
+  becomes an `InboxItem::Decision`; only `ask_chairman` asks, with `choices` for a Chairman's decision alone, never
+  for housekeeping. Under the Reversible Execution Rule a choice that can be undone locally and leaves the user's
+  goals as they are (reusing or rewriting a patch, ordering or pausing a campaign, branches and local merges, an
+  engineering approach, the next workstream) is the General Manager's. This is said in the prompts and the tools'
+  schemas and held by tests, never by a filter in code that reads a question's words (D78), and it
   never loosens the Inspector, `Protected`, the sandbox, or the scrubber.
 
 ## Prompts and settings

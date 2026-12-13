@@ -426,6 +426,7 @@ pub struct Runtime {
     /// The current request's settings for the turn hook (`TurnPreparation`).
     turn_run: Arc<Mutex<Option<TurnSettings>>>,
     /// Set when the run was stopped for making no progress (`stuckMinutes`): how long it was quiet.
+    /// Its task ends failed, not cancelled: the harness stopped it, not the user (`end_task`).
     stuck: Arc<Mutex<Option<std::time::Duration>>>,
     /// The link to the board service, which reports this runtime while a board runs (D56).
     board: Option<Arc<crate::board_link::BoardLink>>,
@@ -467,6 +468,12 @@ impl Runtime {
 
     pub fn model(&self) -> &Model {
         &self.agent.config.model
+    }
+
+    /// The ledger task its run is of, as the run accepted it: what a worker reads to stop the
+    /// run of a task the user cancelled (decision D221).
+    pub(crate) fn running_task(&self) -> Arc<Mutex<Option<TaskId>>> {
+        self.task.clone()
     }
 
     /// What this runtime's runs are carried out on (decision D144): a copy that follows it.

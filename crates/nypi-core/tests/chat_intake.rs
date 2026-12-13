@@ -1166,10 +1166,20 @@ async fn abort_stops_a_stimulus_being_phrased() {
 
 /// A Principal that answers the user's signal by having chat tell them `stimulus`.
 fn principal_that_tells(stimulus: serde_json::Value) -> FauxProvider {
+    principal_that_calls("stimulate_chat", stimulus)
+}
+
+/// A Principal that answers the user's signal by putting a Chairman's decision to them
+/// (`ask_chairman`, decision D220).
+fn principal_that_asks(question: serde_json::Value) -> FauxProvider {
+    principal_that_calls("ask_chairman", question)
+}
+
+fn principal_that_calls(tool: &'static str, args: serde_json::Value) -> FauxProvider {
     FauxProvider::answering(move |ctx| {
         Some(match after_a_tool(ctx) {
             true => FauxResponse::text("Handled."),
-            false => FauxResponse::tool_call("p1", "stimulate_chat", stimulus.clone()),
+            false => FauxResponse::tool_call("p1", tool, args.clone()),
         })
     })
 }
@@ -1209,8 +1219,8 @@ async fn a_phrasing_that_fails_is_told_in_the_principals_words() {
             FauxResponse::text("On it.\n[[PRINCIPAL]]")
         })
     });
-    let principal_model = principal_that_tells(json!({
-        "kind": "question",
+    let principal_model = principal_that_asks(json!({
+        "category": "money",
         "headline": "The shop has it",
         "must_convey": ["It costs 12 EUR [t3]", "The key is tok-4f9a-very-secret"],
         "ask_user": "Order it?",
@@ -1257,8 +1267,8 @@ async fn a_question_for_the_user_is_never_skipped() {
             false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
         })
     });
-    let principal_model = principal_that_tells(json!({
-        "kind": "question", "headline": "Two flights fit", "must_convey": [], "ask_user": "Which one?",
+    let principal_model = principal_that_asks(json!({
+        "category": "money", "headline": "Two flights fit", "must_convey": [], "ask_user": "Which one?",
     }));
     let worker_model = FauxProvider::new(vec![]);
     let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
@@ -1279,20 +1289,22 @@ async fn a_decision_with_choices_is_never_skipped_and_its_turn_keeps_them() {
             false => FauxResponse::text("On it.\n[[PRINCIPAL]]"),
         })
     });
-    let principal_model = principal_that_tells(json!({
-        "kind": "question", "headline": "The fix is ready", "must_convey": ["Tests pass on nypi/fix."],
+    let principal_model = principal_that_asks(json!({
+        "category": "money", "headline": "The annual plan is cheaper", "must_convey": ["It costs $96 a year."],
+        "ask_user": "Buy it?",
         "choices": [
-            { "label": "Merge it", "reply": "Merge nypi/fix into main.", "description": "Tests pass.", "recommended": true },
-            { "label": "Not now", "reply": "Keep nypi/fix for now." }
+            { "label": "Buy the annual plan", "reply": "Buy the annual plan for $96.", "description": "Saves $24.", "recommended": true },
+            { "label": "Not now", "reply": "Keep the monthly plan for now." }
         ],
     }));
     let worker_model = FauxProvider::new(vec![]);
     let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker_model), &chat_model, &principal_model);
-    chat.say("fix the importer");
+    chat.say("look at the plans");
     assert_eq!(replied(&mut events).await, "On it.");
     assert_eq!(
         replied(&mut events).await,
-        "The fix is ready\n\nTests pass on nypi/fix.\n\n- Merge it (recommended): Tests pass.\n- Not now"
+        "The annual plan is cheaper\n\nIt costs $96 a year.\n\nBuy it?\n\n- Buy the annual plan (recommended): Saves \
+         $24.\n- Not now"
     );
     let note = format!("{:?}", chat_model.requests().last().unwrap().messages);
     assert!(
@@ -1306,8 +1318,12 @@ async fn a_decision_with_choices_is_never_skipped_and_its_turn_keeps_them() {
         .find(|turn| turn["origin"] == "principalStimulus")
         .expect("the stimulus turn");
     assert_eq!(told["skipped"], false);
-    assert_eq!(told["stimulus"]["choices"][0]["reply"], "Merge nypi/fix into main.");
-    assert_eq!(told["stimulus"]["choices"][1], json!({ "label": "Not now", "reply": "Keep nypi/fix for now." }));
+    assert_eq!(told["stimulus"]["choices"][0]["reply"], "Buy the annual plan for $96.");
+    assert_eq!(
+        told["stimulus"]["choices"][1],
+        json!({ "label": "Not now", "reply": "Keep the monthly plan for now." })
+    );
+    assert_eq!(told["stimulus"]["category"], "money", "the turn keeps what the decision is");
 }
 
 /// What the Principal asked chat to tell outlives a clean stop (decision D133): the one being

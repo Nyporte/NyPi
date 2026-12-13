@@ -178,6 +178,8 @@ pub struct WorkerHandle {
     origin: String,
     /// What the runtime's runs are carried out on (decision D144).
     runs_on: crate::runtime::RunsOn,
+    /// The ledger task of the run under way, once accepted (decision D221).
+    running_task: Arc<Mutex<Option<TaskId>>>,
 }
 
 impl crate::runtime::RuntimeOptions {
@@ -303,6 +305,14 @@ impl WorkerHandle {
 
     pub fn runs_on(&self) -> Option<String> {
         self.runs_on.describe()
+    }
+
+    /// Stop the run under way if it is of `task` (decision D221): the task its request named, or
+    /// the one the ledger accepted it as. Whether it was.
+    pub fn abort_task(&self, task: &TaskId) -> bool {
+        let named = self.current().is_some_and(|run| run.id.as_ref() == Some(task));
+        let accepted = self.running_task.lock().unwrap().as_ref() == Some(task);
+        (named || accepted) && self.abort()
     }
 
     /// The id of the worker's session (the conversation the chat module's history belongs to).
@@ -615,6 +625,7 @@ pub fn spawn_then(
         template: Arc::new(runtime.beside("")),
         origin: runtime.channel().to_string(),
         runs_on: runtime.runs_on(),
+        running_task: runtime.running_task(),
     };
     let lane = task;
     tokio::spawn(async move {

@@ -334,6 +334,71 @@ async fn a_failed_settlement_write_reaches_the_caller() {
     assert_eq!(provider.requests().len(), 1);
 }
 
+/// Decision D221: a run that finishes after the user cancelled its task (`nypi tasks cancel`
+/// recorded it while the model was still answering) writes nothing over the cancel, and its
+/// outcome says it was stopped, so nothing downstream takes it for Done.
+#[tokio::test]
+async fn a_run_that_ends_after_its_task_was_cancelled_never_writes_done_over_it() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ledger = Ledger::new(Paths { home: home.path().into() }.ledger());
+    let provider = FauxProvider::answering({
+        let ledger = Ledger::new(Paths { home: home.path().into() }.ledger());
+        move |_| {
+            // The user cancels while the model answers: the task is the one running.
+            let running = ledger.load().into_values().find(|task| task.state == TaskState::Running).unwrap();
+            assert!(ledger.cancel(&running.id).unwrap(), "a running task can be cancelled");
+            Some(FauxResponse::text("Done: checked."))
+        }
+    });
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Ephemeral);
+    let (tx, _events) = mpsc::unbounded_channel();
+    let outcome = run.prompt("Check once", &tx).await.unwrap();
+    let id = outcome.task.clone().unwrap();
+    let task = ledger.get(&id).unwrap();
+    assert_eq!((task.state, task.note.as_str()), (TaskState::Cancelled, "cancelled by the user"));
+    assert_eq!(outcome.final_stop, Some(StopReason::Aborted));
+    assert_eq!(outcome.status, nypi_core::status::stopped());
+    // A settled task is settled: neither another settlement nor a second cancel writes over it.
+    let done = LedgerEvent::State { task: id.clone(), at: now(), state: TaskState::Done, note: String::new() };
+    assert!(!ledger.settle(done).unwrap());
+    assert!(!ledger.cancel(&id).unwrap());
+    assert_eq!(ledger.get(&id).unwrap().state, TaskState::Cancelled);
+    let states = std::fs::read_to_string(ledger.path()).unwrap().lines().filter(|l| l.contains("\"state\"")).count();
+    assert_eq!(states, 2, "running, then the cancel, and nothing after");
+}
+
+/// Decision D221: a task stopped while its run works (the board's Stop, a cancel through the
+/// hub) ends cancelled.
+#[tokio::test]
+async fn a_stopped_run_leaves_its_task_cancelled() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (held, asked) =
+        (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let provider = FauxProvider::answering({
+        let (held, asked) = (held.clone(), asked.clone());
+        move |_| {
+            asked.notify_one();
+            Some(FauxResponse {
+                steps: vec![nypi_ai::providers::faux::FauxStep::Hold(held.clone())],
+                stop_reason: StopReason::Stop,
+                error: None,
+            })
+        }
+    });
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Ephemeral);
+    let agent = run.handle();
+    let (tx, _events) = mpsc::unbounded_channel();
+    let stopping = async {
+        asked.notified().await;
+        agent.abort();
+    };
+    let (outcome, ()) = tokio::join!(run.prompt("Check slowly", &tx), stopping);
+    let outcome = outcome.unwrap();
+    let task = run.ledger().get(outcome.task.as_ref().unwrap()).unwrap();
+    assert_eq!(task.state, TaskState::Cancelled);
+    assert_eq!(outcome.status, nypi_core::status::stopped());
+}
+
 /// A second crash just after the first resume claim leaves the original tool's effects uncertain.
 #[tokio::test]
 async fn two_crashes_preserve_a_dispatched_tools_interruption_receipt() {
