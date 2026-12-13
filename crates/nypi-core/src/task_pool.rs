@@ -351,22 +351,87 @@ struct SendingBack<'a> {
     settled: Option<Settlement>,
     reported: Option<u32>,
     workspace: Option<String>,
-    /// Where the last report was set aside, when there was one.
-    aside: Option<String>,
+    /// Where the last report was set aside, shared with the blocking move that sets it there.
+    aside: Arc<Mutex<Aside>>,
+}
+
+/// The move of a send-back's last report aside (decision D135), run off the async threads. The
+/// move and the `SendingBack` that waits for it may end in either order (a send-back can be
+/// dropped while the move is under way): whichever learns last that the round will not start
+/// puts the report back, under this lock, so it is never left under another name.
+#[derive(Default)]
+struct Aside {
+    /// Where the report went, once the move finished and the send-back still wanted it.
+    moved: Option<String>,
+    finished: bool,
+    /// The send-back went before the move finished: the move puts the report back itself.
+    abandoned: bool,
+}
+
+impl SendingBack<'_> {
+    /// Where the last report is now, once its move finished.
+    fn aside(&self) -> Option<String> {
+        self.aside.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).moved.clone()
+    }
 }
 
 impl Drop for SendingBack<'_> {
     fn drop(&mut self) {
         let Some(settled) = self.settled.take() else { return };
-        if let (Some(aside), Some(workspace), Some(vault)) = (&self.aside, &self.workspace, &self.pool.0.vault)
-            && let Err(error) = vault.rename(aside, &format!("{workspace}/{}", crate::evidence::REPORT_FILE))
-        {
-            self.pool.warn(format!("Task {}: its report stays at {aside}: {error}", self.task));
+        let moved = {
+            let mut aside = self.aside.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !aside.finished {
+                aside.abandoned = true;
+            }
+            aside.moved.take()
+        };
+        // On this failure path the rename back is done here, before the settlement is put back,
+        // so a later send-back never sets aside a report that is still being moved. It is one
+        // rename inside the vault; nothing here may panic or be left detached in a drop.
+        if let (Some(aside), Some(workspace)) = (&moved, &self.workspace) {
+            self.pool.put_report_back(&self.task, workspace, aside);
         }
         let mut runs = self.pool.0.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(run) = runs.get_mut(&self.task) {
             (run.settled, run.reported) = (Some(settled), self.reported);
         }
+    }
+}
+
+/// How long the Principal waits for a free task slot before its call fails in band: long enough
+/// for a quick task's slot to pass to the next start in the same activation, short enough that a
+/// full pool never wedges the Principal's one loop (a P0 request of the user's cancels the wait
+/// at once through the call's own token).
+pub(crate) const PRINCIPAL_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How a caller waits for a slot of the pool: until it is cancelled, or for so long at most.
+/// The default waits as long as it takes, as `start` and `continue_task` always did.
+#[derive(Clone, Default)]
+pub(crate) struct Admission {
+    pub(crate) cancel: Option<tokio_util::sync::CancellationToken>,
+    pub(crate) within: Option<std::time::Duration>,
+}
+
+impl Admission {
+    /// The Principal's: bounded by `PRINCIPAL_SLOT_WAIT`, and given up at once when its call is
+    /// cancelled.
+    pub(crate) fn principal(cancel: tokio_util::sync::CancellationToken) -> Admission {
+        Admission { cancel: Some(cancel), within: Some(PRINCIPAL_SLOT_WAIT) }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+}
+
+/// Run `work` (the vault's files and index) on Tokio's blocking threads, off the async workers.
+/// A panic in it goes on as the panic it was, never swallowed; None only when the runtime is
+/// shutting down and the work never ran to an end.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => Some(done),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => None,
     }
 }
 
@@ -424,8 +489,37 @@ impl TaskPool {
     }
 
     /// Both admission paths wait here. The semaphore lives with the pool and is never closed.
+    #[cfg(test)]
     async fn slot(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.0.slots.clone().acquire_owned().await.expect("pool semaphore stays open")
+        self.admit(&Admission::default()).await.expect("an unbounded admission always gets a slot")
+    }
+
+    /// Wait for a slot as `admission` says: a cancel ends the wait at once (and wins over a slot
+    /// that is free at the same moment), and so does the end of its bound. Waiting takes nothing
+    /// of the task: whatever is given up here leaves the pool as it was.
+    async fn admit(&self, admission: &Admission) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        let cancelled = async {
+            match &admission.cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let bound = async {
+            match admission.within {
+                Some(within) => tokio::time::sleep(within).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => Err("Cancelled while waiting for a free task slot; nothing was started.".into()),
+            permit = self.0.slots.clone().acquire_owned() => Ok(permit.expect("pool semaphore stays open")),
+            () = bound => Err(format!(
+                "All task slots are in use (tasks.maxConcurrent) and none came free within {}s, so nothing was \
+                 started. A settling task wakes you: start it then, or cancel or steer a running task instead.",
+                admission.within.unwrap_or_default().as_secs()
+            )),
+        }
     }
 
     /// The conversation's own worker.
@@ -535,6 +629,14 @@ impl TaskPool {
         }
     }
 
+    /// Put a send-back's report back under its own name, where it was set aside.
+    fn put_report_back(&self, task: &TaskId, workspace: &str, aside: &str) {
+        let Some(vault) = &self.0.vault else { return };
+        if let Err(error) = vault.rename(aside, &format!("{workspace}/{}", crate::evidence::REPORT_FILE)) {
+            self.warn(format!("Task {task}: its report stays at {aside}: {error}"));
+        }
+    }
+
     /// Wait for capacity, then prepare and start the task in its own runtime.
     pub async fn start(
         &self,
@@ -542,27 +644,58 @@ impl TaskPool {
         source: PulseSource,
         cause: Option<PulseId>,
     ) -> Result<Started, String> {
+        self.start_within(brief, source, cause, &Admission::default()).await
+    }
+
+    /// `start`, waiting for capacity as `admission` says (the Principal's calls, decision D129).
+    pub(crate) async fn start_within(
+        &self,
+        brief: TaskBrief,
+        source: PulseSource,
+        cause: Option<PulseId>,
+        admission: &Admission,
+    ) -> Result<Started, String> {
         if brief.what().is_empty() {
             return Err("a task needs a topic or an instruction".into());
         }
-        let slot = self.slot().await;
+        let slot = self.admit(admission).await?;
         let task = ledger::new_task_id();
         let settings = self.0.own.settings_now().tasks;
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         let may_handoff = brief.specialist.is_none() && settings.order(&brief.runner)?.len() > 1;
         let (runner, worker, fabric_note) = self.prepare_worker(&task, &brief, settings).await?;
+        // Preparing (choosing a device, opening an agent) can take a while: a call cancelled
+        // meanwhile starts nothing, and nothing of the task is left behind.
+        const GIVEN_UP: &str = "Cancelled while the task was being prepared; nothing was started.";
+        if admission.cancelled() {
+            return Err(GIVEN_UP.into());
+        }
         // A workspace is the principal's choice (decision D105); without one stated, a brief
         // that says what counts as done is worth one. A quick lookup leaves nothing in the vault,
         // and neither does a task nothing could carry out: it is made once a worker is there
         // (decision D134).
         let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
-        let workspace = if worth { self.provision(&brief, &task) } else { None };
+        // The vault's folder, notes, and index are written off the async threads.
+        let workspace = match worth {
+            true => {
+                let (pool, brief, task) = (self.clone(), brief.clone(), task.clone());
+                blocking(move || pool.provision(&brief, &task)).await.flatten()
+            }
+            false => None,
+        };
         let text = match &runner {
             WorkerRunner::Acp(_) => {
                 brief.for_agent(&self.0.own.paths(), workspace.as_deref(), fabric_note.as_deref(), &prompts)
             }
             _ => brief.for_worker(workspace.as_deref(), &prompts),
         };
+        if admission.cancelled() {
+            if let Some(workspace) = workspace {
+                let pool = self.clone();
+                blocking(move || pool.unprovision(&workspace, &task)).await;
+            }
+            return Err(GIVEN_UP.into());
+        }
         let mut request = self.request(&brief, task.clone(), workspace.clone(), 0);
         if may_handoff {
             // Render the original request for whichever executor actually accepts a clean handoff.
@@ -576,8 +709,9 @@ impl TaskPool {
             Ok(pulse) => pulse,
             Err(error) => {
                 drop(runs);
-                if let Some(workspace) = &workspace {
-                    self.unprovision(workspace, &task);
+                if let Some(workspace) = workspace {
+                    let pool = self.clone();
+                    blocking(move || pool.unprovision(&workspace, &task)).await;
                 }
                 return Err(error);
             }
@@ -888,6 +1022,16 @@ impl TaskPool {
         ledger.get(task).is_some_and(|record| record.state == crate::ledger::TaskState::Cancelled)
     }
 
+    /// A task the user cancelled is let go of the pool, its settlement unreviewed (decision
+    /// D221). Reads the ledger: called on a blocking thread from async code.
+    fn let_go_if_cancelled(&self, task: &TaskId) -> bool {
+        let cancelled = self.cancelled(task);
+        if cancelled {
+            self.0.runs.lock().unwrap().remove(task);
+        }
+        cancelled
+    }
+
     /// Stop everything that works. Returns whether anything did.
     pub fn cancel_all(&self) -> bool {
         let runs = self.0.runs.lock().unwrap();
@@ -966,55 +1110,104 @@ impl TaskPool {
     /// round, and how it came out. None for a task the pool does not know, and for one that was
     /// cancelled (decision D221): whoever cancelled it knows, and it is let go unreviewed.
     pub fn settled(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
-        if self.cancelled(task) {
-            self.0.runs.lock().unwrap().remove(task);
+        let settlement = Settlement::of(outcome);
+        let settling = self.settling(task)?;
+        let reported = self.keep_report(task, &settling, &settlement.answer);
+        if self.let_go_if_cancelled(task) {
             return None;
         }
+        self.commit(task, settling, settlement, reported)
+    }
+
+    /// `settled`, its ledger read and its `report.md` written on Tokio's blocking threads, for a
+    /// caller on the async ones (chat's forwarder): the report is on disk before the review is
+    /// handed back, as with `settled`, so the Principal never reviews a round without it. The
+    /// round reads as settled only from `commit`, after the disk work, with no wait between it
+    /// and the caller's handoff: a sibling's batch hold must not see this round settled before
+    /// its review is on its way, or it would be let go alone (decision D87).
+    pub async fn settled_async(&self, task: &TaskId, outcome: &Result<RunOutcome, String>) -> Option<Review> {
         let settlement = Settlement::of(outcome);
-        let (review, runner, reported) = {
-            let mut runs = self.0.runs.lock().unwrap();
-            let run = runs.get_mut(task)?;
-            run.settled = Some(settlement.clone());
-            let review = Review {
-                task: task.clone(),
-                brief: run.brief.clone(),
-                workspace: run.workspace.clone(),
-                round: run.round,
-                pulse: run.pulse.clone(),
-                settlement,
-            };
-            (review, run.worker.executor(), run.reported)
-        };
-        // What is written to disk is written with the pool let go: every reader of the pool
-        // (chat's status, the Principal's tools) would otherwise wait on the vault and the log.
-        // An ACP agent cannot write the vault: its final reply is the workspace's report.
-        if let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) = (&runner, &review.workspace, &self.0.vault) {
-            let answer = &review.settlement.answer;
-            let mut kept = false;
-            if !answer.trim().is_empty() {
-                let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
-                let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
-                match vault.write(&path, &scrubber.scrub(answer), nypi_vault::vault::WriteMode::Replace) {
-                    Ok(_) => kept = true,
-                    Err(error) => self.warn(format!("Task {task}: its reply was not kept as report.md: {error}")),
-                }
+        let (pool, id, answer) = (self.clone(), task.clone(), settlement.answer.clone());
+        let (settling, reported) = blocking(move || {
+            let settling = pool.settling(&id)?;
+            let reported = pool.keep_report(&id, &settling, &answer);
+            // The run was not settled while its report was kept, so a stop could not let it go:
+            // a cancel that came meanwhile is honoured here (decision D221), never reviewed.
+            if pool.let_go_if_cancelled(&id) {
+                return None;
             }
-            // A round that left no report is not reviewed by an earlier one's: one is there only
-            // when it could not be set aside as the task was sent back.
-            let now = match reported {
-                _ if kept => Some(review.round),
-                Some(earlier) if earlier < review.round => {
-                    self.set_report_aside(task, Some(workspace), earlier).is_none().then_some(earlier)
-                }
-                other => other,
-            };
-            if now != reported
-                && let Some(run) = self.0.runs.lock().unwrap().get_mut(task)
-            {
-                run.reported = now;
+            Some((settling, reported))
+        })
+        .await
+        .flatten()?;
+        self.commit(task, settling, settlement, reported)
+    }
+
+    /// What a settlement's disk work needs of its run, read under the pool's lock; None for a
+    /// task the pool does not know, or one the user cancelled (let go here).
+    fn settling(&self, task: &TaskId) -> Option<Settling> {
+        if self.let_go_if_cancelled(task) {
+            return None;
+        }
+        let runs = self.0.runs.lock().unwrap();
+        let run = runs.get(task)?;
+        Some(Settling {
+            brief: run.brief.clone(),
+            workspace: run.workspace.clone(),
+            round: run.round,
+            pulse: run.pulse.clone(),
+            runner: run.worker.executor(),
+            reported: run.reported,
+        })
+    }
+
+    /// Keep the round's report on disk with the pool let go: every reader of the pool (chat's
+    /// status, the Principal's tools) would otherwise wait on the vault and the log. An ACP
+    /// agent cannot write the vault: its final reply is the workspace's report. Gives back the
+    /// round whose report the workspace now holds.
+    fn keep_report(&self, task: &TaskId, settling: &Settling, answer: &str) -> Option<u32> {
+        let reported = settling.reported;
+        let (WorkerRunner::Acp(_), Some(workspace), Some(vault)) =
+            (&settling.runner, &settling.workspace, &self.0.vault)
+        else {
+            return reported;
+        };
+        let mut kept = false;
+        if !answer.trim().is_empty() {
+            let scrubber = crate::shared::live_scrubber(&self.0.own.paths().home);
+            let path = format!("{workspace}/{}", crate::evidence::REPORT_FILE);
+            match vault.write(&path, &scrubber.scrub(answer), nypi_vault::vault::WriteMode::Replace) {
+                Ok(_) => kept = true,
+                Err(error) => self.warn(format!("Task {task}: its reply was not kept as report.md: {error}")),
             }
         }
-        Some(review)
+        // A round that left no report is not reviewed by an earlier one's: one is there only
+        // when it could not be set aside as the task was sent back.
+        match reported {
+            _ if kept => Some(settling.round),
+            Some(earlier) if earlier < settling.round => {
+                self.set_report_aside(task, Some(workspace), earlier).is_none().then_some(earlier)
+            }
+            other => other,
+        }
+    }
+
+    /// The round is settled: from here it reads so, and the review is what is handed on. None
+    /// when the run went meanwhile (stopped by the user while its report was kept).
+    fn commit(
+        &self,
+        task: &TaskId,
+        settling: Settling,
+        settlement: Settlement,
+        reported: Option<u32>,
+    ) -> Option<Review> {
+        let mut runs = self.0.runs.lock().unwrap();
+        // Only the round whose report was kept: a settlement never lands on a later round's run.
+        let run = runs.get_mut(task).filter(|run| run.round == settling.round)?;
+        run.settled = Some(settlement.clone());
+        run.reported = reported;
+        let Settling { brief, workspace, round, pulse, .. } = settling;
+        Some(Review { task: task.clone(), brief, workspace, round, pulse, settlement })
     }
 
     /// Send a settled task back to the agent that reported on it, with what its report lacks.
@@ -1030,15 +1223,24 @@ impl TaskPool {
         source: PulseSource,
         cause: Option<PulseId>,
     ) -> Result<(u32, PulseId), String> {
+        self.continue_task_within(task, critique, max_rounds, source, cause, &Admission::default()).await
+    }
+
+    /// `continue_task`, waiting for capacity as `admission` says. Nothing of the task is taken
+    /// while it waits: its settlement stays in the pool, so it reads as settled, `stop` lets it
+    /// go, and a wait that is given up (cancelled, out of time, or dropped) leaves it as it was.
+    pub(crate) async fn continue_task_within(
+        &self,
+        task: &str,
+        critique: &str,
+        max_rounds: u32,
+        source: PulseSource,
+        cause: Option<PulseId>,
+        admission: &Admission,
+    ) -> Result<(u32, PulseId), String> {
         let id = TaskId(task.trim().to_string());
-        if self.cancelled(&id) {
-            self.0.runs.lock().unwrap().remove(&id);
-            return Err(format!("Task {task} was cancelled by the user; it is not sent back."));
-        }
-        // Claim this settled round before queueing. Cancellation restores its settlement.
-        let (mut back, wrote, round, request) = {
-            let mut runs = self.0.runs.lock().unwrap();
-            let Some(run) = runs.get_mut(&id) else { return Err(format!("No task {task} here. {}", list(&runs))) };
+        let claimable = |runs: &BTreeMap<TaskId, Run>| -> Result<(), String> {
+            let Some(run) = runs.get(&id) else { return Err(format!("No task {task} here. {}", list(runs))) };
             if run.settled.is_none() {
                 return Err(format!("Task {task} is still working; steer it instead."));
             }
@@ -1052,6 +1254,31 @@ impl TaskPool {
             if critique.trim().is_empty() {
                 return Err("`critique` must say what the report lacks".into());
             }
+            Ok(())
+        };
+        let refused_by_user = || {
+            self.0.runs.lock().unwrap().remove(&id);
+            Err(format!("Task {task} was cancelled by the user; it is not sent back."))
+        };
+        if self.cancelled(&id) {
+            return refused_by_user();
+        }
+        claimable(&self.0.runs.lock().unwrap())?;
+        let slot = self.admit(admission).await?;
+        // The wait may have been long: the user may have cancelled the task, the Principal's call
+        // been stopped, or another send-back or a stop taken the round meanwhile. Each is looked
+        // at again before anything is taken.
+        if admission.cancelled() {
+            return Err("Cancelled while waiting for a free task slot; nothing was sent back.".into());
+        }
+        if self.cancelled(&id) {
+            return refused_by_user();
+        }
+        // Claim this settled round only now, with a slot in hand. Dropping it puts it back.
+        let (mut back, wrote, round, request) = {
+            let mut runs = self.0.runs.lock().unwrap();
+            claimable(&runs)?;
+            let run = runs.get_mut(&id).expect("claimable");
             let round = run.round + 1;
             let back = SendingBack {
                 pool: self,
@@ -1059,19 +1286,32 @@ impl TaskPool {
                 settled: run.settled.take(),
                 reported: run.reported,
                 workspace: run.workspace.clone(),
-                aside: None,
+                aside: Arc::default(),
             };
             // An ACP agent's report that is still there may be older than the last round's.
             let wrote = run.reported.unwrap_or(run.round);
             let request = self.request(&run.brief, id.clone(), run.workspace.clone(), round);
             (back, wrote, round, request)
         };
-        let slot = self.slot().await;
-        back.aside = self.set_report_aside(&id, back.workspace.as_deref(), wrote);
+        // The report is moved aside on a blocking thread. If this send-back goes first, the move
+        // puts it back itself (`Aside`).
+        let (pool, aside, task_id, workspace) = (self.clone(), back.aside.clone(), id.clone(), back.workspace.clone());
+        blocking(move || {
+            let moved = pool.set_report_aside(&task_id, workspace.as_deref(), wrote);
+            let mut state = aside.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.finished = true;
+            match (state.abandoned, moved, workspace) {
+                (true, Some(moved), Some(workspace)) => pool.put_report_back(&task_id, &workspace, &moved),
+                (true, ..) => {}
+                (false, moved, _) => state.moved = moved,
+            }
+        })
+        .await;
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
         let round_str = round.to_string();
         let max_str = max_rounds.to_string();
-        let last = back.aside.as_deref().map(|aside| format!("; your last report is now {aside}")).unwrap_or_default();
+        let set_aside = back.aside();
+        let last = set_aside.as_deref().map(|aside| format!("; your last report is now {aside}")).unwrap_or_default();
         let brief_ref = back.workspace.as_deref().map(|w| format!(" ({w}/brief.md{last})")).unwrap_or_default();
         let text = prompts.render(
             "worker-review-feedback",
@@ -1099,7 +1339,7 @@ impl TaskPool {
         }
         let pulse = run.worker.start_in_slot(&text, source, cause, request, Some(slot))?;
         (run.pulse, run.round) = (pulse.clone(), round);
-        if back.aside.is_some() {
+        if set_aside.is_some() {
             run.reported = None;
         }
         back.settled = None;
@@ -1179,6 +1419,16 @@ pub enum Stop {
     LetGo,
     /// No run of it is here.
     NotHere,
+}
+
+/// A settling round's run, as its report is kept (`TaskPool::settling`).
+struct Settling {
+    brief: TaskBrief,
+    workspace: Option<String>,
+    round: u32,
+    pulse: PulseId,
+    runner: WorkerRunner,
+    reported: Option<u32>,
 }
 
 /// What the principal is given to review when a task settles.
@@ -1470,6 +1720,84 @@ mod tests {
             .unwrap_err()
             .is_panic()
         );
+        assert_eq!(pool.0.slots.available_permits(), 1);
+    }
+
+    /// The Principal's wait for a slot (P1-12): a cancelled call gives up at once, even when a slot
+    /// is free; a full pool answers within its bound; and a send-back that waited takes nothing
+    /// of the task until it holds a slot, so a stop meanwhile wins and the round stays settled.
+    #[tokio::test]
+    async fn a_principal_waiting_for_a_slot_gives_up_cleanly() {
+        use nypi_ai::providers::faux::{FauxProvider, FauxResponse, FauxStep, faux_model};
+        let home = tempfile::tempdir().unwrap();
+        let faux = FauxProvider::new(vec![
+            FauxResponse::text("Done: first."),
+            FauxResponse { steps: vec![FauxStep::Hold(Arc::default())], ..FauxResponse::text("Done: second.") },
+        ]);
+        crate::config::Settings::save_global(
+            &crate::config::Paths { home: home.path().into() },
+            &["tasks", "runnerOrder"],
+            serde_json::json!(["native"]),
+        )
+        .unwrap();
+        let runtime = Runtime::new(crate::runtime::RuntimeOptions {
+            cwd: home.path().into(),
+            paths: Some(crate::config::Paths { home: home.path().into() }),
+            model: Some("faux/faux-1".into()),
+            extra_model: Some(faux_model()),
+            stream_fn: Some(faux.stream_fn()),
+            session: crate::runtime::SessionMode::Ephemeral,
+            ..Default::default()
+        })
+        .unwrap();
+        let (own, mut events) = crate::worker::spawn(runtime);
+        let pool = TaskPool::new(own, 1, None);
+        let brief = TaskBrief { instruction: "count".into(), workspace: Some(false), ..Default::default() };
+        let source = || PulseSource::module("test");
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let given_up = Admission { cancel: Some(cancelled.clone()), within: None };
+
+        // A free slot, but the call was already stopped: nothing starts.
+        let refused = pool.start_within(brief.clone(), source(), None, &given_up).await.unwrap_err();
+        assert!(refused.starts_with("Cancelled while waiting"), "{refused}");
+        assert!(pool.views().is_empty());
+        assert_eq!(pool.0.slots.available_permits(), 1);
+
+        let first = pool.start(brief.clone(), source(), None).await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let crate::worker::WorkerEvent::Settled { outcome, .. } = event {
+                // Settled off the async threads, as `settled` does it: the round it ended.
+                assert_eq!(pool.settled_async(&first.task, &outcome).await.unwrap().round, 0);
+                break;
+            }
+        }
+        let second = pool.start(brief.clone(), source(), None).await.unwrap();
+        assert_eq!(pool.0.slots.available_permits(), 0);
+
+        let refused = pool.start_within(brief.clone(), source(), None, &given_up).await.unwrap_err();
+        assert!(refused.starts_with("Cancelled while waiting"), "{refused}");
+        let bounded = Admission { cancel: None, within: Some(std::time::Duration::from_millis(50)) };
+        let refused = pool.start_within(brief, source(), None, &bounded).await.unwrap_err();
+        assert!(refused.starts_with("All task slots are in use"), "{refused}");
+        let refused =
+            pool.continue_task_within(&first.task.0, "recount", 2, source(), None, &bounded).await.unwrap_err();
+        assert!(refused.starts_with("All task slots are in use"), "{refused}");
+        assert_eq!(pool.views().len(), 2);
+        let view = pool.views().into_iter().find(|view| view.task == first.task.0).unwrap();
+        assert_eq!((view.round, view.settled.is_some()), (0, true), "a send-back that waited took nothing");
+
+        // A stop while the send-back waits wins: once a slot comes free, there is no task to send.
+        let waiting = Admission::principal(tokio_util::sync::CancellationToken::new());
+        let mut queued = Box::pin(pool.continue_task_within(&first.task.0, "recount", 2, source(), None, &waiting));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        assert!(matches!(pool.stop(&first.task), Stop::LetGo));
+        while faux.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        pool.0.runs.lock().unwrap()[&second.task].worker.abort();
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), queued).await.unwrap().unwrap_err();
+        assert!(refused.starts_with("No task"), "{refused}");
         assert_eq!(pool.0.slots.available_permits(), 1);
     }
 

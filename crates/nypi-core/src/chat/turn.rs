@@ -399,7 +399,7 @@ impl Module {
                 .iter()
                 .rev()
                 .find(|t| t.turn_id == id && t.origin == "principalStimulus")
-                .map(|t| format!("[Reply to decision {id}: {}]\n{text}", t.reply_text))
+                .map(|t| super::history::decision_reply(id, &t.reply_text, &text))
         });
         let message = self.attaching.message(quoted.as_deref().unwrap_or(&text), &attachments, focus.as_ref());
         let mut conversation = agent.messages.clone();
@@ -779,15 +779,13 @@ impl Module {
         }
         let reply = last.map(|a| a.text()).unwrap_or_default();
         let mut changed = false;
+        // Joined to chat's history before the handoff, so the conversation the Principal is
+        // handed has what the lookup found. Its reply pulse follows the handoff, as Stage 1's
+        // does, so what the bus says of this turn is in the order it happened.
         if !reply.trim().is_empty() {
             append_to_last_reply(&mut chat.messages, reply.trim());
             changed = true;
         }
-        self.bus.publish(
-            PulseSource::module(CHAT_MODULE),
-            Some(request.pulse.clone()),
-            PulsePayload::Reply { text: reply.clone() },
-        );
         let urgency = match action {
             HandoffAction::Principal { interrupt: true } => Some("interrupt"),
             HandoffAction::Principal { interrupt: false } => Some("normal"),
@@ -803,6 +801,12 @@ impl Module {
             Ok(None)
         };
         let input = self.decision_input(unaccepted(&fired));
+        // A lookup that said nothing but its marker still leaves a line of what came of it, as
+        // Stage 1 does: chat's next turns read that the message did not go up.
+        if reply.trim().is_empty() && urgency.is_some() && fired.is_err() {
+            append_to_last_reply(&mut chat.messages, "(The Principal could not take the message.)");
+            changed = true;
+        }
         // The conversation teaches later turns only the handoffs the Principal accepted.
         if fired.is_ok()
             && let Some(marker) = action.principal_marker()
@@ -813,6 +817,11 @@ impl Module {
         if changed {
             self.keep(&chat.messages);
         }
+        self.bus.publish(
+            PulseSource::module(CHAT_MODULE),
+            Some(request.pulse.clone()),
+            PulsePayload::Reply { text: reply.clone() },
+        );
         let fired = match fired {
             Ok(signal) => {
                 self.replied(

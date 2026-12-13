@@ -32,6 +32,7 @@ use crate::status::StatusKind;
 use crate::task_pool::{Review, TaskBrief, TaskPool};
 
 mod acp;
+mod direct;
 mod fallback;
 pub mod handed;
 mod harness;
@@ -466,9 +467,22 @@ impl Trigger {
         dossiers: &[crate::evidence::Dossier],
     ) -> String {
         match self {
-            Trigger::UserSignal { urgency, conversation, gathered, focus, .. } => {
+            Trigger::UserSignal { urgency, conversation, gathered, focus, reply_to, user_text, .. } => {
                 let where_line =
                     focus.as_ref().map(|focus| format!("\nWhere the user is: {focus}")).unwrap_or_default();
+                // An answer to a decision reaches the Principal whole and by the decision's id,
+                // whatever the conversation above had to cut (a long question it quoted).
+                let conversation = match reply_to.as_deref().filter(|_| !user_text.trim().is_empty()) {
+                    Some(id) => {
+                        let answer =
+                            format!("The user's answer to decision {id}, in their own words:\n{}", user_text.trim());
+                        match conversation.trim() {
+                            "" => answer,
+                            above => format!("{above}\n\n{answer}"),
+                        }
+                    }
+                    None => conversation.trim().to_string(),
+                };
                 let gathered_block = if gathered.trim().is_empty() {
                     String::new()
                 } else {
@@ -815,6 +829,7 @@ pub struct PrincipalHandle {
     paths: Paths,
     standing: Arc<Mutex<fallback::Standing>>,
     review: Arc<ReviewWatch>,
+    direct: direct::DirectQueue,
 }
 
 /// The Global Duty Review's clocks (decision D145), and the signal that a run began or ended: the
@@ -838,6 +853,15 @@ impl PrincipalHandle {
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the Principal stopped"));
         }
         let wake = Wake { id, trigger, cause };
+        // A direct settlement is no activation, but it is accepted on disk all the same before
+        // the runner hears of it: a busy Principal and then a crash or a move must not lose it
+        // (the hub's recovery delivers what `principal/direct.json` still holds).
+        if let Trigger::TaskSettled(settled) = &wake.trigger
+            && wake.direct()
+            && !self.direct.accept(&wake.id, settled)?
+        {
+            return Ok(());
+        }
         if wake.trigger.occurrence().is_none()
             && !wake.direct()
             && !self
@@ -944,8 +968,11 @@ pub struct PrincipalParts {
     pub handing_over: crate::runtime::HandingOver,
 }
 
-/// Start the Principal in a task of its own.
-pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
+/// Start the Principal in a task of its own. With `recover` (the hub's own process alone), what
+/// an earlier run accepted is restored first; when that cannot be read the Principal does not
+/// start and the error is given back, so the hub fails to start rather than running on with a
+/// Principal that would never answer (its runner never spawned, every handoff refused).
+pub fn start(parts: PrincipalParts, recover: bool) -> std::io::Result<PrincipalHandle> {
     let (inbox, waking) = mpsc::unbounded_channel();
     let status: Arc<Mutex<PrincipalStatus>> = Arc::default();
     let journal = DecisionJournal::new(&parts.paths);
@@ -964,6 +991,7 @@ pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
         paths: parts.paths.clone(),
         standing: standing.clone(),
         review: review.clone(),
+        direct: direct::DirectQueue::new(&parts.paths, parts.scrubber.clone()),
     };
     let current: CurrentSlot = Arc::default();
     // The stores' tools, with what each change was for: a schedule is set for a goal and by an
@@ -994,6 +1022,7 @@ pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
     let agent = Agent::new(config, Vec::new());
     let settings_changed = crate::shared::settings_changed(&parts.paths.home);
     let mut executive = Runner {
+        direct: handle.direct.clone(),
         warm: fallback::warm(parts.acp.as_ref(), &parts.scrubber),
         standing,
         unmet_said: Default::default(),
@@ -1013,10 +1042,10 @@ pub fn start(parts: PrincipalParts, recover: bool) -> PrincipalHandle {
     // Recover before exposing the handle, so a live submission cannot race the startup scan.
     if recover && let Err(error) = executive.recover() {
         executive.storage_error(&error);
-    } else {
-        tokio::spawn(executive.run(waking));
+        return Err(std::io::Error::new(error.kind(), format!("could not recover the Principal's work: {error}")));
     }
-    handle
+    tokio::spawn(executive.run(waking));
+    Ok(handle)
 }
 
 /// What the Principal is shown of a settled task (decision D78, moved here by D84): the brief

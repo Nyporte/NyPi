@@ -74,6 +74,8 @@ pub(super) struct Activation {
     pub(super) engines: Option<std::collections::VecDeque<Engine>>,
     /// What joined it just before it was suspended, for when it comes back.
     pub(super) joined: Vec<Message>,
+    /// How many times its start could not be made durable: the retry's backoff counts on it.
+    pub(super) unstarted: u32,
 }
 
 /// An activation's model calls in sum: the model last used, the time its runs took, and the
@@ -158,6 +160,9 @@ pub(super) enum HoldReason {
     RecoveredSiblings(Vec<crate::ledger::TaskId>),
     /// A review whose model call failed waits a moment before it runs again (decision D104).
     ReviewRetry,
+    /// Its start could not be written (or its schedule's occurrence could not be taken): it runs
+    /// once the store takes writes again, rather than being lost with what it was about.
+    Unstarted,
 }
 
 /// An activation held back from the queue, since when and until when.
@@ -174,6 +179,12 @@ impl Held {
         matches!(self.why, HoldReason::Siblings | HoldReason::RecoveredSiblings(_))
             && self.activation.trigger.settled_tasks().iter().any(|other| lead.goes_with(other))
     }
+}
+
+/// Whether two activations' settlements go with each other, so one review takes both.
+fn settlements_go_together(a: &Trigger, b: &Trigger) -> bool {
+    let theirs = b.settled_tasks();
+    a.settled_tasks().iter().any(|one| theirs.iter().any(|other| one.goes_with(other)))
 }
 
 /// A sibling that showed progress this recently is still under way: the batch waits longer.
@@ -224,6 +235,7 @@ impl Activation {
             acp: None,
             engines: None,
             joined: Vec::new(),
+            unstarted: 0,
         }
     }
 
@@ -275,6 +287,8 @@ pub(super) struct Runner {
     pub(super) review_on: bool,
     /// Process-local wakeup notified immediately by `Settings::save_global` / board Save.
     pub(super) settings_changed: Arc<tokio::sync::Notify>,
+    /// Direct settlements accepted and not yet journaled as delivered.
+    pub(super) direct: super::direct::DirectQueue,
 }
 
 impl Runner {
@@ -374,9 +388,10 @@ impl Runner {
             Next::At(at) => return ReviewNext::LookAt(at),
         };
         drop(clocks);
-        // A review of a task that failed and waits to run again goes first: it is let out of its
-        // hold in a moment, and the clocks are asked again after it.
-        if self.held.iter().any(|held| matches!(held.why, HoldReason::ReviewRetry)) {
+        // A review of a task that failed, or an activation whose start could not be written,
+        // waits to run again and goes first: it is let out of its hold in a while, and the
+        // clocks are asked again after it.
+        if self.held.iter().any(|held| matches!(held.why, HoldReason::ReviewRetry | HoldReason::Unstarted)) {
             return ReviewNext::LookAt(now + LOOK_EVERY);
         }
         let id = new_activation_id();
@@ -486,30 +501,121 @@ impl Runner {
         }
         // A settlement reviewed now (the last of its siblings, or one that ended Blocked or
         // Failed) takes the Done siblings held for it along, as one review, rather than leaving
-        // them to their hold (decision D159).
-        let lead = match &activation.trigger {
-            Trigger::TaskSettled(settled) => Some(settled.clone()),
-            _ => None,
-        };
+        // them to their hold (decision D159). They are joined into one activation before it asks
+        // for room in the queue, so a batch takes one place however many tasks it holds; and a
+        // lead the full queue has no room for goes alone, its siblings staying held for theirs.
+        if matches!(activation.trigger, Trigger::TaskSettled(_)) {
+            return self.place_settlements(activation, Vec::new());
+        }
         self.insert(activation);
-        if let Some(lead) = lead {
-            let mut at = 0;
-            while at < self.held.len() {
-                if self.held[at].goes_with(&lead) {
-                    let held = self.held.remove(at);
-                    self.insert(held.activation);
-                } else {
-                    at += 1;
+    }
+
+    /// Room in the queue for `activation` without dropping it: below the limit, a waiting Global
+    /// Duty Review to give way, or the user's request, which always goes in (`insert`).
+    fn has_room(&self, activation: &Activation) -> bool {
+        self.queued.len() < self.parts.max_queued.max(1)
+            || self.queued.iter().any(|waiting| waiting.priority == Priority::P2)
+            || activation.priority == Priority::P0
+    }
+
+    /// Queue a review of settlements, `lead`, with `more` that go with it (released from their
+    /// holds together). Each joins, in order: a review waiting in the queue that goes with them
+    /// (it takes them, and no new place is needed); else `lead` itself, once the queue has room
+    /// for it; else, with no room, they are let go and told as one, as a full queue does.
+    /// Siblings still held for `lead` join it only once it is sure of its place, so none is
+    /// taken out of its hold only to be dropped.
+    fn place_settlements(&mut self, mut lead: Activation, more: Vec<Activation>) {
+        let host = self
+            .queued
+            .iter()
+            .position(|waiting| !waiting.started && settlements_go_together(&waiting.trigger, &lead.trigger));
+        let mut joined = Vec::new();
+        let mut target = match host {
+            Some(at) => {
+                let mut host = self.queued.remove(at);
+                for child in std::iter::once(lead).chain(more) {
+                    if !self.absorb(&mut host, &child) {
+                        joined.push(child);
+                    }
                 }
+                host
+            }
+            None if !self.has_room(&lead) => {
+                // Joined first, so they are let go and told as the one batch they are.
+                for child in more {
+                    if !self.absorb(&mut lead, &child) {
+                        joined.push(child);
+                    }
+                }
+                self.drop_full(&lead);
+                for child in joined {
+                    self.drop_full(&child);
+                }
+                return;
+            }
+            None => {
+                for child in more {
+                    if !self.absorb(&mut lead, &child) {
+                        joined.push(child);
+                    }
+                }
+                lead
+            }
+        };
+        // The Done siblings still held for any of its tasks come along now it has its place.
+        let mut at = 0;
+        while at < self.held.len() {
+            let goes = target.trigger.settled_tasks().iter().any(|settled| self.held[at].goes_with(settled));
+            if goes {
+                let held = self.held.remove(at);
+                if !self.absorb(&mut target, &held.activation) {
+                    joined.push(held.activation);
+                }
+            } else {
+                at += 1;
             }
         }
+        self.insert(target);
+        // One whose join could not be written is reviewed on its own, as before batches joined.
+        for child in joined {
+            self.insert(child);
+        }
+    }
+
+    /// Join `child`, a settlement's review not yet started, into `host`: the child's claim is
+    /// written first (recovery rebuilds the host's batch from it), then its tasks are the host's.
+    /// False when the claim could not be written: the child stays an activation of its own.
+    fn absorb(&self, host: &mut Activation, child: &Activation) -> bool {
+        if !self.claim_join(child, host) {
+            return false;
+        }
+        let mut tasks: Vec<Settled> = host.trigger.settled_tasks().into_iter().cloned().collect();
+        {
+            // Its ledger id too: what chat is told of the review names every task it was of, and
+            // the board finds their reports by it (decision D114).
+            let mut work = host.work.lock().unwrap();
+            for other in child.trigger.settled_tasks() {
+                work.tasks.push(other.task.clone());
+                work.task_rounds.insert(other.ledger_id().into(), other.round);
+                if !work.ledger_tasks.iter().any(|known| known == other.ledger_id()) {
+                    work.ledger_tasks.push(other.ledger_id().to_string());
+                }
+                tasks.push(other.clone());
+            }
+        }
+        host.trigger = match <[Settled; 1]>::try_from(tasks) {
+            Ok([one]) => Trigger::TaskSettled(Box::new(one)),
+            Err(tasks) => Trigger::TaskSettledBatch { tasks },
+        };
+        host.topic = host.trigger.topic();
+        true
     }
 
     /// A `direct` task that settled Done (decision D105): let go of it, and hand its answer
     /// (its `report.md` when it wrote one, else its final reply), scrubbed, to chat as a result
     /// for the user, without an activation. The decision journal keeps a line of it, so the
     /// next activation's radar and the board show it was told.
-    fn deliver_direct(&self, id: &str, settled: &Settled) {
+    pub(super) fn deliver_direct(&self, id: &str, settled: &Settled) {
         let report = match (self.parts.vault.as_deref(), settled.workspace.as_deref()) {
             (Some(vault), Some(workspace)) => vault
                 .read(&format!("{workspace}/{}", crate::evidence::REPORT_FILE))
@@ -539,19 +645,32 @@ impl Runner {
         (self.parts.stimulate)(Stimulus {
             activation: settled.brief.spawned_by_activation.clone().unwrap_or_else(|| id.to_string()),
             kind: "result".into(),
-            headline: headline.clone(),
+            headline,
             must_convey,
             ask_user: None,
             vault_ref,
             task_ids: vec![settled.ledger_id().to_string()],
             task_rounds: [(settled.ledger_id().to_owned(), settled.round)].into(),
             artifacts: Vec::new(),
-            trace_id: Some(trace_id.clone()),
+            trace_id: Some(trace_id),
             direct: Some(id.to_string()),
             choices: Vec::new(),
             category: None,
         });
         (self.parts.reviewed)(settled, true, true, settled.round);
+        // The journal's line is the receipt: only once it is written does the delivery stop
+        // waiting in `principal/direct.json`. A crash before it delivers again at the next start,
+        // and chat keeps one waiting message per delivery id, so the user is told once.
+        if let Err(error) = self.direct_receipt(id, settled) {
+            self.storage_error(&error);
+        }
+    }
+
+    /// The journal's line saying the direct delivery `id` was handed to chat, after which it no
+    /// longer waits in `principal/direct.json`. Recovery writes it alone for one chat told
+    /// before a crash cut off the line.
+    pub(super) fn direct_receipt(&self, id: &str, settled: &Settled) -> std::io::Result<()> {
+        let headline = settled.brief.name();
         let decision = Decision {
             seq: 0,
             activation_id: id.to_string(),
@@ -564,22 +683,24 @@ impl Runner {
             goals_touched: settled.brief.goal.iter().cloned().collect(),
             stimulated_chat: true,
             disposition: "delivered_direct".into(),
-            trace_id: Some(trace_id),
+            trace_id: Some(settled.brief.trace_id.clone().unwrap_or_else(|| id.to_string())),
             ..Default::default()
         };
-        let _ = self.journal.append(decision);
+        self.journal.append(decision)?;
+        self.direct.delivered(id)
     }
 
     /// Held settlements whose siblings have settled, or whose hold ran out, go into the queue.
     /// `all` lets every one go (the executive is shutting down).
     pub(super) fn release_held(&mut self, all: bool) {
         let now = tokio::time::Instant::now();
+        let mut ready_now = Vec::new();
         let mut at = 0;
         while at < self.held.len() {
             let held = &self.held[at];
             let (ready, extended) = match &held.why {
                 _ if all => (true, None),
-                HoldReason::ReviewRetry => (held.until <= now, None),
+                HoldReason::ReviewRetry | HoldReason::Unstarted => (held.until <= now, None),
                 HoldReason::RecoveredSiblings(ids) => {
                     let ledger = crate::ledger::Ledger::new(self.parts.paths.ledger());
                     let working =
@@ -609,11 +730,31 @@ impl Runner {
                 self.held[at].until = until;
             }
             if ready {
-                let held = self.held.remove(at);
-                self.insert(held.activation);
+                ready_now.push(self.held.remove(at));
             } else {
                 at += 1;
             }
+        }
+        // Settlements let go together that go together are one review (decision D87): grouped
+        // before any asks for room, so a batch takes one place in the queue, not one each.
+        let mut groups: Vec<(Activation, Vec<Activation>)> = Vec::new();
+        for held in ready_now {
+            match held.why {
+                HoldReason::Siblings | HoldReason::RecoveredSiblings(_) => {
+                    let activation = held.activation;
+                    match groups
+                        .iter_mut()
+                        .find(|(lead, _)| settlements_go_together(&lead.trigger, &activation.trigger))
+                    {
+                        Some((_, more)) => more.push(activation),
+                        None => groups.push((activation, Vec::new())),
+                    }
+                }
+                HoldReason::ReviewRetry | HoldReason::Unstarted => self.insert(held.activation),
+            }
+        }
+        for (lead, more) in groups {
+            self.place_settlements(lead, more);
         }
     }
 
@@ -646,7 +787,8 @@ impl Runner {
     /// not left in the pool unreviewed and unsaid: its tasks are let go and the user is told what
     /// they reported, as when a review fails twice (principle B6).
     fn drop_full(&self, activation: &Activation) {
-        self.finish_unrun(activation, "dropped: the queue was full");
+        // Told first, then finished: what was told is in its story before its end, and a crash
+        // between the two tells it again at worst, never not at all.
         let tasks: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
         if !tasks.is_empty() {
             self.let_go_unreviewed(
@@ -656,6 +798,34 @@ impl Runner {
                 "The Principal's queue was full, so it was let go without a review.".into(),
             );
         }
+        self.finish_unrun(activation, "dropped: the queue was full");
+    }
+
+    /// An activation whose start could not be made durable. It is held and tried again after
+    /// the delay a failed review waits (`HoldReason::Unstarted`), so a review keeps its tasks in
+    /// the pool and a request is not dropped while the store refuses writes. When the runner is
+    /// closing there is no later: a review's tasks are let go and told, anything else ends unrun.
+    fn unstarted(&mut self, mut activation: Activation, open: bool) {
+        if !open {
+            let tasks: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
+            if !tasks.is_empty() {
+                self.let_go_unreviewed(
+                    &activation,
+                    tasks,
+                    "A task finished, but the Principal stopped before it could review it",
+                    "The Principal could not record the start of its review before it stopped.".into(),
+                );
+            }
+            return self.finish_unrun(&activation, "dropped: its start could not be recorded");
+        }
+        // Each failure waits longer, by the one retry policy, so a store that keeps refusing
+        // writes is not hammered, nor its alerts repeated, in a tight loop.
+        activation.unstarted = activation.unstarted.saturating_add(1);
+        let wait = self.parts.retry.delay_ms(activation.unstarted);
+        let wait = std::time::Duration::from_millis(wait).max(REVIEW_RETRY_MIN);
+        let since = tokio::time::Instant::now();
+        self.held.push(Held { since, until: since + wait, why: HoldReason::Unstarted, activation });
+        self.publish(None);
     }
 
     pub(super) fn finish_unrun(&self, activation: &Activation, why: &str) {
@@ -706,36 +876,22 @@ impl Runner {
     }
 
     pub(super) fn coalesce(&mut self, mut first: Activation) -> Activation {
-        let Trigger::TaskSettled(lead) = &first.trigger else { return first };
-        let mut tasks = vec![(**lead).clone()];
+        if first.trigger.settled_tasks().is_empty() {
+            return first;
+        }
         let mut at = 0;
         while at < self.queued.len() {
-            match &self.queued[at].trigger {
-                Trigger::TaskSettled(other) if !self.queued[at].started && lead.goes_with(other) => {
-                    if !self.claim_join(&self.queued[at], &first) {
-                        at += 1;
-                        continue;
-                    }
-                    let joined = self.queued.remove(at);
-                    let Trigger::TaskSettled(other) = &joined.trigger else { unreachable!() };
-                    tasks.push((**other).clone());
-                    {
-                        // Its ledger id too: what chat is told of the review names every task it
-                        // was of, and the board finds their reports by it (decision D114).
-                        let mut work = first.work.lock().unwrap();
-                        work.tasks.push(other.task.clone());
-                        work.task_rounds.insert(other.ledger_id().into(), other.round);
-                        if !work.ledger_tasks.iter().any(|known| known == other.ledger_id()) {
-                            work.ledger_tasks.push(other.ledger_id().to_string());
-                        }
-                    }
+            let waiting = &self.queued[at];
+            if !waiting.started && settlements_go_together(&first.trigger, &waiting.trigger) {
+                let joined = self.queued.remove(at);
+                if !self.absorb(&mut first, &joined) {
+                    // Its claim could not be written: it waits, as it was, for a review of its own.
+                    self.queued.insert(at, joined);
+                    at += 1;
                 }
-                _ => at += 1,
+            } else {
+                at += 1;
             }
-        }
-        if tasks.len() > 1 {
-            first.trigger = Trigger::TaskSettledBatch { tasks };
-            first.topic = first.trigger.topic();
         }
         first
     }
@@ -917,6 +1073,29 @@ impl Runner {
         pack.render_with(&crate::prompt_book::PromptBook::new(&self.parts.paths))
     }
 
+    /// Write `activation`'s start or resumption. Retried after a failure, a story already ending
+    /// with that very event lost only its index line: the line is completed, rather than the
+    /// story given the event again at every retry.
+    fn start(&self, activation: &Activation, step: Transition) -> bool {
+        if activation.unstarted > 0 {
+            let story = crate::jsonl::records::<ActivationEvent>(&self.parts.paths.activation_log(&activation.id));
+            let state = match (story.as_deref().map(|story| story.last()), &step) {
+                (Ok(Some(ActivationEvent::Started { .. })), Transition::Started) => Some("started"),
+                (Ok(Some(ActivationEvent::Resumed { .. })), Transition::Resumed { .. }) => Some("resumed"),
+                (Ok(_), _) => None,
+                (Err(error), _) => {
+                    self.storage_error(error);
+                    return false;
+                }
+            };
+            if let Some(state) = state {
+                let line = self.logs.index(activation, now(), state, String::new());
+                return line.inspect_err(|error| self.storage_error(error)).is_ok();
+            }
+        }
+        self.moved(activation, step)
+    }
+
     /// A failed durable transition leaves the occurrence available to the next scheduler tick.
     fn handoff_error(&self, schedule: &str, error: std::io::Error) {
         self.parts.inspector.alert(crate::inspector::Alert::new(
@@ -932,18 +1111,11 @@ impl Runner {
         waking: &mut mpsc::UnboundedReceiver<Wake>,
         open: &mut bool,
     ) {
-        // Starting the activation consumes its durable queue entry. A suspension continues
-        // this activation in memory and must not claim the occurrence a second time.
-        if !activation.started
-            && let Some((schedule, number)) = activation.trigger.occurrence()
-        {
-            match ScheduleStore::new(self.parts.paths.schedules()).start(schedule, number) {
-                Ok(true) => {}
-                Ok(false) if activation.recovered.is_some() => {}
-                Ok(false) => return,
-                Err(error) => return self.handoff_error(schedule, error),
-            }
-        }
+        // Its start is written first, then its schedule's occurrence is consumed: a crash between
+        // the two leaves a started story and an occurrence still accepted, which recovery runs
+        // once under the same id (`Recovered::Started`). The other order could consume the
+        // occurrence and lose the start, and with it the prompt. A suspension continues this
+        // activation in memory and must not claim the occurrence a second time.
         if !activation.started {
             let step = match activation.recovered {
                 Some(Recovered::Started) => {
@@ -951,8 +1123,27 @@ impl Runner {
                 }
                 _ => Transition::Started,
             };
-            if !self.moved(&activation, step) {
-                return;
+            if !self.start(&activation, step) {
+                return self.unstarted(activation, *open);
+            }
+            if let Some((schedule, number)) = activation.trigger.occurrence() {
+                match ScheduleStore::new(self.parts.paths.schedules()).start(schedule, number) {
+                    Ok(true) => {}
+                    // Its accepted story owns the request even when the offer was consumed.
+                    Ok(false) if activation.recovered.is_some() => {}
+                    // Taken by another start, or the schedule was deleted meanwhile: its start
+                    // is closed as unspent, so no restart takes it for a run under way.
+                    Ok(false) => {
+                        let why = "dropped: its schedule's occurrence was already taken or deleted";
+                        return self.finish_unrun(&activation, why);
+                    }
+                    Err(error) => {
+                        self.handoff_error(schedule, error);
+                        // Its start is written: a retry resumes it and takes the occurrence then.
+                        activation.recovered = Some(Recovered::Started);
+                        return self.unstarted(activation, *open);
+                    }
+                }
             }
         }
         *self.current.lock().unwrap() = Some(Current {
@@ -1534,15 +1725,6 @@ impl Runner {
             trace_id: Some(activation.trace_id.clone()),
             joined_trace: None,
         };
-        let seq = match self.journal.append(decision.clone()) {
-            Ok(seq) => seq,
-            Err(error) => return self.storage_error(&error),
-        };
-        if let Trigger::Idle { why, .. } = &activation.trigger {
-            self.review_passed(&activation, why, &decision, made_progress, failed.is_some());
-        }
-        (self.parts.finished)(Decision { seq, ..decision });
-        self.moved(&activation, Transition::Finished { summary: summary.clone() });
         let settled: Vec<Settled> = activation.trigger.settled_tasks().into_iter().cloned().collect();
         // A review whose model call failed keeps what it did: a task it sent back is the next
         // round's. Every task it had not handled yet is reviewed again or told as it stands, never
@@ -1550,15 +1732,33 @@ impl Runner {
         let (sent_back, unhandled): (Vec<Settled>, Vec<Settled>) =
             settled.into_iter().partition(|settled| self.parts.pool.continued_after(&settled.task, settled.round));
         let said = stimulated || concluded;
-        let settled = match failed.as_deref() {
+        // What comes after a failed review (its retry's `Created`, or the user told what the
+        // tasks reported) is made durable before this activation is journaled and finished: a
+        // crash in between leaves this one open beside its successor, which recovery sees
+        // (a retry's higher `review_attempts`, or `StimulatedChat` in this story) and closes
+        // without running it again. The other order could finish it and lose the retry.
+        let retried = match failed.as_deref() {
             Some(error) if !unhandled.is_empty() && !stimulated => {
-                for settled in &sent_back {
-                    (self.parts.reviewed)(settled, false, said, settled.round + 1);
-                }
-                return self.review_failed(&activation, unhandled, error);
+                self.review_failed(&activation, unhandled.clone(), error);
+                true
             }
-            _ => sent_back.into_iter().chain(unhandled),
+            _ => false,
         };
+        // A journal that refuses the line costs the line, not the end: the tasks below are still
+        // let go or sent on, and its finish still written, so nothing is left in the pool.
+        let seq = self.journal.append(decision.clone()).inspect_err(|error| self.storage_error(error)).unwrap_or(0);
+        if let Trigger::Idle { why, .. } = &activation.trigger {
+            self.review_passed(&activation, why, &decision, made_progress, failed.is_some());
+        }
+        (self.parts.finished)(Decision { seq, ..decision });
+        self.moved(&activation, Transition::Finished { summary: summary.clone() });
+        if retried {
+            for settled in &sent_back {
+                (self.parts.reviewed)(settled, false, said, settled.round + 1);
+            }
+            return;
+        }
+        let settled = sent_back.into_iter().chain(unhandled);
         // A review ends with each of its tasks through or sent back. One the Principal concluded
         // explicitly (holding its result to tell together with others, say) is not passed on to
         // the user as the worker's raw report either.
@@ -1615,11 +1815,12 @@ impl Runner {
     /// is let go, and chat tells the user what it reported and that it went unreviewed, so the
     /// chain never ends in silence (principle B6).
     fn review_failed(&mut self, activation: &Activation, tasks: Vec<Settled>, error: &str) {
-        let (again, through): (Vec<Settled>, Vec<Settled>) =
+        let (again, mut through): (Vec<Settled>, Vec<Settled>) =
             tasks.into_iter().partition(|settled| settled.review_attempts == 0);
         if !again.is_empty() {
             let tasks: Vec<Settled> = again
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|settled| Settled { review_attempts: settled.review_attempts + 1, ..settled })
                 .collect();
             let trigger = match <[Settled; 1]>::try_from(tasks) {
@@ -1627,14 +1828,17 @@ impl Runner {
                 Err(tasks) => Trigger::TaskSettledBatch { tasks },
             };
             let wake = Wake { id: new_activation_id(), trigger, cause: activation.cause.clone() };
-            let again = Activation::of(wake);
+            let retry = Activation::of(wake);
             let summary = format!("again after activation {} failed", activation.id);
-            if !self.moved(&again, Transition::Created { summary }) {
-                return;
+            if self.moved(&retry, Transition::Created { summary }) {
+                let wait = std::time::Duration::from_millis(self.parts.retry.delay_ms(1)).max(REVIEW_RETRY_MIN);
+                let since = tokio::time::Instant::now();
+                self.held.push(Held { since, until: since + wait, why: HoldReason::ReviewRetry, activation: retry });
+            } else {
+                // No retry could be accepted: the user is told what they reported instead, rather
+                // than the tasks waiting in the pool for a review nobody holds.
+                through.extend(again);
             }
-            let wait = std::time::Duration::from_millis(self.parts.retry.delay_ms(1)).max(REVIEW_RETRY_MIN);
-            let since = tokio::time::Instant::now();
-            self.held.push(Held { since, until: since + wait, why: HoldReason::ReviewRetry, activation: again });
         }
         if through.is_empty() {
             return;
@@ -1649,7 +1853,7 @@ impl Runner {
 
     /// Let `tasks` go without a review, and have chat tell the user what each reported and
     /// `why` it went unreviewed, so the chain never ends in silence (principle B6).
-    fn let_go_unreviewed(&self, activation: &Activation, tasks: Vec<Settled>, headline: &str, why: String) {
+    pub(super) fn let_go_unreviewed(&self, activation: &Activation, tasks: Vec<Settled>, headline: &str, why: String) {
         let mut must_convey = Vec::new();
         for settled in &tasks {
             must_convey.push(format!("Task {} ({}) finished: {}", settled.task, settled.brief.name(), settled.status));
@@ -1661,7 +1865,7 @@ impl Runner {
         must_convey.push(why);
         // Their reports and evidence open beneath chat's message (decision D114).
         let task_ids = tasks.iter().map(|settled| settled.ledger_id().to_string()).collect();
-        (self.parts.stimulate)(Stimulus {
+        let stimulus = Stimulus {
             activation: activation.id.clone(),
             kind: "update".into(),
             headline: headline.into(),
@@ -1675,7 +1879,13 @@ impl Runner {
             direct: None,
             choices: Vec::new(),
             category: None,
-        });
+        };
+        (self.parts.stimulate)(stimulus.clone());
+        // Kept in its story once chat holds it (chat keeps it on disk as it is handed over): a
+        // hub that stops before this activation is finished sees it told, and closes it rather
+        // than running the review again. Told first, recorded second: told twice at worst.
+        let told = ActivationEvent::StimulatedChat { at: now(), stimulus };
+        let _ = self.logs.event(&activation.id, &told).inspect_err(|error| self.storage_error(error));
         for settled in tasks {
             self.parts.pool.release(&settled.task, settled.round);
             (self.parts.reviewed)(&settled, true, true, settled.round);

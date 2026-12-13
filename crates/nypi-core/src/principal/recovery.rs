@@ -69,14 +69,17 @@ fn pending_stories(paths: &Paths, index: &[ActivationLine]) -> io::Result<Vec<(S
 }
 
 /// Rebuild the original batch or the user's joined conversation from the typed child trigger.
+/// A child that was itself a batch (siblings joined before it was) brings every task it holds.
 fn include(trigger: &mut Trigger, child: &Trigger) {
     match (trigger, child) {
-        (first @ Trigger::TaskSettled(_), Trigger::TaskSettled(other)) => {
+        (
+            first @ (Trigger::TaskSettled(_) | Trigger::TaskSettledBatch { .. }),
+            Trigger::TaskSettled(_) | Trigger::TaskSettledBatch { .. },
+        ) => {
             let mut tasks: Vec<_> = first.settled_tasks().into_iter().cloned().collect();
-            tasks.push(*other.clone());
+            tasks.extend(child.settled_tasks().into_iter().cloned());
             *first = Trigger::TaskSettledBatch { tasks };
         }
-        (Trigger::TaskSettledBatch { tasks }, Trigger::TaskSettled(other)) => tasks.push(*other.clone()),
         (
             Trigger::UserSignal { conversation, attachments, .. },
             Trigger::UserSignal { conversation: more, attachments: given, .. },
@@ -93,13 +96,40 @@ fn include(trigger: &mut Trigger, child: &Trigger) {
     }
 }
 
+/// Whether `story` shows `settled`'s round already told to the user (`let_go_unreviewed`).
+fn told_in(story: &[ActivationEvent], settled: &Settled) -> bool {
+    story.iter().any(|event| match event {
+        ActivationEvent::StimulatedChat { stimulus, .. } => match stimulus.task_rounds.get(settled.ledger_id()) {
+            Some(round) => *round == settled.round,
+            None => stimulus.task_rounds.is_empty() && stimulus.task_ids.iter().any(|id| id == settled.ledger_id()),
+        },
+        _ => false,
+    })
+}
+
+/// Every activation joined into `parent`, and into those, depth first in the order they joined:
+/// a review waiting in the queue takes later settlements, and may itself be joined into another.
+fn descendants(children: &HashMap<String, Vec<String>>, parent: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::from([parent.to_owned()]);
+    let mut stack: Vec<&String> = children.get(parent).into_iter().flatten().rev().collect();
+    while let Some(child) = stack.pop() {
+        if seen.insert(child.clone()) {
+            found.push(child.clone());
+            stack.extend(children.get(child).into_iter().flatten().rev());
+        }
+    }
+    found
+}
+
 impl Runner {
     /// Called once in the hub before live wakes. A terminal story or a decision always wins.
     pub(super) fn recover(&mut self) -> io::Result<()> {
         let paths = self.parts.paths.clone();
         let index = crate::jsonl::records::<ActivationLine>(&paths.activations_index())?;
         let pending = pending_stories(&paths, &index)?;
-        if pending.is_empty() {
+        let direct = self.direct.pending()?;
+        if pending.is_empty() && direct.is_empty() {
             return Ok(());
         }
         let decisions = crate::jsonl::records::<Decision>(&paths.decisions())?;
@@ -126,14 +156,18 @@ impl Runner {
                 }
             }
         }
+        // Everything recovery reads is read before it writes or tells anything: a story, a
+        // child's story, the ledger, or chat's turns that does not read fails the start with
+        // nothing changed, and the next start finds the same work waiting.
+        let mut accepted = Vec::new();
         for (id, story) in pending {
             let Some(ActivationEvent::Created { at, trigger, trace_id, cause, .. }) = story.first() else {
                 // An index reservation without a payload has not accepted a request.
                 continue;
             };
             let mut trigger = trigger.as_ref().clone();
-            for child in children.get(&id).into_iter().flatten() {
-                let story = crate::jsonl::records::<ActivationEvent>(&paths.activation_log(child))?;
+            for child in descendants(&children, &id) {
+                let story = crate::jsonl::records::<ActivationEvent>(&paths.activation_log(&child))?;
                 if let Some(ActivationEvent::Created { trigger: other, .. }) = story.first() {
                     include(&mut trigger, other);
                 }
@@ -143,8 +177,39 @@ impl Runner {
             if let Some(trace) = trace_id {
                 activation.trace_id = trace.clone();
             }
+            accepted.push((activation, story));
+        }
+        // A direct delivery chat already told (its turn names the delivery) whose journal line a
+        // crash cut off: only its receipt is written, and the user is not told it a second time.
+        let told: HashSet<String> = if direct.iter().any(|waiting| !decisions.contains_key(&waiting.id)) {
+            crate::chat::try_turns(&paths)?
+                .iter()
+                .filter(|turn| turn.origin == "principalStimulus")
+                .filter_map(|turn| turn.stimulus.as_ref()?.direct.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        // A review that failed made its retry durable before it was finished (`Runner::finish`):
+        // the retry's settlements carry a higher `review_attempts` for the same task and round.
+        // One left open beside its retry by a crash is closed here, not reviewed a second time.
+        let mut attempts: HashMap<(String, u32), u8> = HashMap::new();
+        for (activation, _) in &accepted {
+            for settled in activation.trigger.settled_tasks() {
+                let seen = attempts.entry((settled.ledger_id().to_owned(), settled.round)).or_default();
+                *seen = (*seen).max(settled.review_attempts);
+            }
+        }
+        let covered = |settled: &Settled| {
+            attempts
+                .get(&(settled.ledger_id().to_owned(), settled.round))
+                .is_some_and(|seen| *seen > settled.review_attempts)
+        };
+        for (mut activation, story) in accepted {
+            let id = activation.id.clone();
+            let at = activation.created.clone();
             if !created.contains(&id) {
-                self.logs.index(&activation, at.clone(), "created", String::new())?;
+                self.logs.index(&activation, at, "created", String::new())?;
             }
             if let Some(parent) = parents.get(&id) {
                 self.logs.moved(&activation, Transition::JoinedInto { into: parent.clone() })?;
@@ -168,7 +233,38 @@ impl Runner {
                 self.logs.moved(&activation, Transition::Finished { summary: decision.summary.clone() })?;
                 continue;
             }
+            let settled = activation.trigger.settled_tasks();
+            if settled.iter().any(|settled| covered(settled)) {
+                // A batch can mix attempts: its first-time tasks went to the retry, while one
+                // already reviewed twice was to be told as it stands. What the retry does not
+                // hold, the story does not show told, and no later round took over is told now.
+                let uncovered = settled
+                    .into_iter()
+                    .filter(|settled| {
+                        !covered(settled)
+                            && !told_in(&story, settled)
+                            && ledger
+                                .get(&crate::ledger::TaskId(settled.ledger_id().to_owned()))
+                                .is_none_or(|record| record.round <= settled.round)
+                    })
+                    .cloned()
+                    .collect();
+                self.superseded(activation, uncovered)?;
+                continue;
+            }
             self.restore(activation, &story, &ledger)?;
+        }
+        // Direct settlements accepted before the stop: one whose delivery the journal holds was
+        // told (only its receipt in `direct.json` was left), one chat's turns show told gets its
+        // receipt, and the others are delivered now, before any live wake, under their own id.
+        for waiting in direct {
+            if decisions.contains_key(&waiting.id) {
+                self.direct.delivered(&waiting.id)?;
+            } else if told.contains(&waiting.id) {
+                self.direct_receipt(&waiting.id, &waiting.settled)?;
+            } else {
+                self.deliver_direct(&waiting.id, &waiting.settled);
+            }
         }
         // A failure or last sibling may already have been accepted before the crash. Release
         // the same held dossiers its live arrival would release, before choosing the next turn.
@@ -183,6 +279,36 @@ impl Runner {
         }
         self.held = waiting;
         self.queued.sort_by_key(|a| a.priority);
+        Ok(())
+    }
+
+    /// A review whose retry was accepted before the hub stopped: its end is written as the
+    /// retry's start, and its tasks are the retry's to review.
+    /// `uncovered` are the tasks its retry does not hold: they are let go and told first.
+    fn superseded(&mut self, activation: Activation, uncovered: Vec<Settled>) -> io::Result<()> {
+        if !uncovered.is_empty() {
+            self.let_go_unreviewed(
+                &activation,
+                uncovered,
+                "A task finished, but reviewing it failed with a model or network error",
+                "The Principal could not review it, twice, and the hub restarted before the user was told.".into(),
+            );
+        }
+        let summary = "The review failed and the hub restarted before it was closed; it is reviewed again.".to_owned();
+        let decision = Decision {
+            activation_id: activation.id.clone(),
+            at: now(),
+            topic: activation.topic.clone(),
+            priority: activation.priority.label().into(),
+            trigger_kind: activation.trigger.kind().into(),
+            trace_id: Some(activation.trace_id.clone()),
+            disposition: "error".into(),
+            summary: summary.clone(),
+            ..Default::default()
+        };
+        let seq = self.journal.append(decision.clone())?;
+        self.logs.moved(&activation, Transition::Finished { summary })?;
+        (self.parts.finished)(Decision { seq, ..decision });
         Ok(())
     }
 

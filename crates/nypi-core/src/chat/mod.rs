@@ -284,19 +284,26 @@ pub fn model_for(runtime: &Runtime) -> nypi_ai::Model {
 /// D152): chat runs on the model `chat.model` names, and on the model the work runs on while
 /// the settings name none for it, or one NyPi does not know (its first turn says so).
 pub fn start(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
-    start_planes(runtime, options, false)
+    match start_planes(runtime, options, false) {
+        Ok(started) => started,
+        // Only recovery can fail, and these planes recover nothing.
+        Err(error) => unreachable!("planes that recover nothing could not start: {error}"),
+    }
 }
 
-/// Only the process serving the home's hub restores its outstanding Principal work.
-pub fn start_in_hub(runtime: Runtime, options: ChatOptions) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
+/// Only the process serving the home's hub restores its outstanding Principal work. When what it
+/// must restore cannot be read, the planes do not start: a hub never runs on with a Principal
+/// that cannot answer.
+pub fn start_in_hub(
+    runtime: Runtime,
+    options: ChatOptions,
+) -> std::io::Result<(ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>)> {
     start_planes(runtime, options, true)
 }
 
-fn start_planes(
-    runtime: Runtime,
-    options: ChatOptions,
-    recover: bool,
-) -> (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>) {
+type Planes = (ChatHandle, mpsc::UnboundedReceiver<ModuleEvent>);
+
+fn start_planes(runtime: Runtime, options: ChatOptions, recover: bool) -> std::io::Result<Planes> {
     let reads_cache = options.reads.clone().unwrap_or_default();
     let work = runtime.agent.config.model.clone();
     let model = model_for(&runtime);
@@ -464,6 +471,9 @@ fn start_planes(
                 let (inputs, stimuli, inspector) = (inputs.clone(), stimuli.clone(), inspector.clone());
                 let live = live.clone();
                 Arc::new(move |stimulus: Stimulus| {
+                    if stimulus.direct.as_deref().is_some_and(|id| stimuli.waits_direct(id)) {
+                        return;
+                    }
                     live.to_tell(stimulus.trace_id.clone());
                     // On disk before it is handed on, so a stop right after loses nothing.
                     let (waiting, kept) = stimuli.keep(stimulus);
@@ -514,7 +524,7 @@ fn start_planes(
             handing_over,
         },
         recover,
-    );
+    )?;
     // The first reply has no tools (decision D114); the lookup has every read.
     let mut lookup_tools: Vec<Arc<dyn Tool>> = crate::observe::tools(crate::observe::Sources {
         pool: pool.clone(),
@@ -556,7 +566,10 @@ fn start_planes(
             };
             while let Some(event) = worker_events.recv().await {
                 let (review, result) = match &event {
-                    WorkerEvent::Settled { task: Some(task), outcome, .. } => (pool.settled(task, outcome), None),
+                    // Its ledger read and `report.md` on the blocking threads, not this loop's.
+                    WorkerEvent::Settled { task: Some(task), outcome, .. } => {
+                        (pool.settled_async(task, outcome).await, None)
+                    }
                     WorkerEvent::Settled { task: None, outcome: Ok(outcome), .. } => {
                         (None, Some(settled_note(&outcome.status, &outcome.answer)))
                     }
@@ -577,6 +590,21 @@ fn start_planes(
                                 crate::inspector::AlertLevel::Error,
                                 format!("Could not hand task {} to the Principal: {error}", review.task.0),
                             ));
+                            // Nobody will review it: the pool lets the round go, unreviewed (so it
+                            // teaches no specialist), rather than hold it for a review that never comes,
+                            // chat's context has its result, and whoever holds its report for
+                            // the verdict (the hub's shell) hears it ended unsaid, so the report
+                            // is shown as it is rather than waiting for ever.
+                            note(settled_note(&review.settlement.status, &review.settlement.answer));
+                            pool.release(&review.task.0, review.round);
+                            let (task, round, trace_id) =
+                                (review.task.0.clone(), review.round, review.brief.trace_id.clone());
+                            live.with_words(trace_id.clone().as_deref(), |words| {
+                                let accepted = true;
+                                let reviewed =
+                                    ModuleEvent::Reviewed { task, accepted, said: false, round, words, trace_id };
+                                let _ = forward.send(reviewed);
+                            });
                         }
                     }
                     Some(review) => {
@@ -760,7 +788,7 @@ fn start_planes(
             }
         }
     });
-    (handle, events)
+    Ok((handle, events))
 }
 
 /// What came in while a turn the user does not see yet runs: their words, and a move to another

@@ -469,8 +469,8 @@ pub(crate) struct Parts {
     pub(crate) network: Network,
     /// Whether it runs the scheduler's and the watchdog's rounds.
     pub(crate) rounds: bool,
-    /// Told the conversation once it is open.
-    pub(crate) opened: Option<oneshot::Sender<Arc<PrimaryStream>>>,
+    /// Told the conversation once it is open, or why it could not open.
+    pub(crate) opened: Option<oneshot::Sender<Result<Arc<PrimaryStream>, String>>>,
 }
 
 /// `serve_hub`, from its parts.
@@ -502,7 +502,21 @@ pub(crate) async fn serve_parts(
     let notifiers = [Notifier::of_hub(&home, &outlets), Notifier::of_hub(&home, &outlets)];
     let told = Arc::new(Notifier::of_hub(&home, &outlets));
     let local = home.place().clone();
-    let threads = PrimaryStream::new(home, &outlets);
+    // A conversation that cannot open ends the service before anything of it runs (the
+    // scheduler, the watchdog, the channels, accepting clients): a hub that took the socket and
+    // beat with a Principal that never answers would hold the home and do nothing.
+    let threads = match PrimaryStream::new(home, &outlets) {
+        Ok(threads) => threads,
+        Err(error) => {
+            let why = format!("the conversation could not open: {error}");
+            log(&format!("hub not started: {why}"));
+            outlets.clear();
+            if let Some(opened) = opened {
+                let _ = opened.send(Err(why.clone()));
+            }
+            return Ended::Failed(why);
+        }
+    };
     // The board this process hosts speaks into the conversation from now on (decision D127).
     if let Some(board) = &network.board {
         board.attach(crate::board_host::Voice::new(&threads));
@@ -528,7 +542,7 @@ pub(crate) async fn serve_parts(
     let scheduling = rounds
         .then(|| crate::scheduler::spawn(paths.clone(), inspector, Some(for_scheduler), bus, jobs.clone(), devices));
     if let Some(opened) = opened {
-        let _ = opened.send(threads.clone());
+        let _ = opened.send(Ok(threads.clone()));
     }
     let home = threads.thread();
     let port = home.port();
@@ -740,6 +754,16 @@ pub async fn run(
     registering.abort();
     let code = match ended {
         Ended::Stopped => 0,
+        // Nothing of the hub ran: what says one is here goes, and the start is an error, so
+        // the supervisor sees a failed start rather than a hub that holds the home and is dead.
+        Ended::Failed(why) => {
+            if let Some(board) = &board {
+                board.stop();
+            }
+            remove(&paths);
+            crate::channels::telegram::remove(&paths);
+            anyhow::bail!("the hub could not start: {why}");
+        }
         // The supervisor runs this machine as what the handover made it.
         Ended::Handover(handover) => match handover.outcome().await {
             Outcome::Moved { epoch } => {

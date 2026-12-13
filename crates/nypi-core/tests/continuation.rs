@@ -282,3 +282,50 @@ async fn settling_after_its_schedule_fired_or_was_cancelled() {
         assert!(again.wake.is_empty());
     }
 }
+
+/// A run on a workspace whose dossier turn (decision D87) promises to go on: with no way back
+/// set during the run, the promise is unkept and the round settles Blocked with an alert, never
+/// Running until the watchdog stalls it; a dossier turn that set a schedule waits on it.
+#[tokio::test]
+async fn a_promise_made_in_the_dossier_turn_is_held_to_its_word() {
+    use nypi_core::runtime::{Job, RunRequest};
+    for schedules in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("settings.json"), r#"{ "tasks": { "requireReport": "always" } }"#).unwrap();
+        let schedule = json!({
+            "action": "add",
+            "trigger": { "kind": "at", "at": "2099-01-01 09:00" },
+            "then": "prompt",
+            "text": "Write the report once the build is done."
+        });
+        let mut replies = vec![FauxResponse::text("Built it.\n\nDone: the build passes.")];
+        if schedules {
+            replies.push(FauxResponse::tool_call("s1", "schedule", schedule));
+        }
+        replies.push(FauxResponse::text("Continuing: I will write the report later."));
+        let faux = FauxProvider::new(replies);
+        let mut runtime = runtime(home.path(), work.path(), &faux, SessionMode::Ephemeral);
+        let request = RunRequest { workspace: Some("10-workspaces/260101-build".into()), ..Default::default() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outcome = runtime.run_job(&Job::Prompt("build it".into()), request, &tx).await.unwrap();
+        let reported = faux.requests().iter().any(|ctx| {
+            ctx.messages.iter().any(|m| matches!(m, Message::User(u) if text_of(&u.content).contains("report.md")))
+        });
+        assert!(reported, "the dossier turn was asked for");
+        let task = runtime.ledger().get(&outcome.task.unwrap()).unwrap();
+        if schedules {
+            assert_eq!(outcome.status.kind, StatusKind::Continuing);
+            assert_eq!((task.state, task.wake.len()), (TaskState::Waiting, 1), "it waits on its schedule");
+            continue;
+        }
+        assert_eq!((outcome.status.kind, outcome.status.synthesized), (StatusKind::Blocked, true));
+        assert!(outcome.status.text.contains("write the report later"), "{}", outcome.status.text);
+        assert_eq!(task.state, TaskState::BlockedOnUser, "never left Running with nothing to wake it");
+        let mut warned = false;
+        while let Ok(event) = rx.try_recv() {
+            let line = serde_json::to_string(&event).unwrap();
+            warned |= line.contains("\"alert\"") && line.contains("neither went on nor scheduled");
+        }
+        assert!(warned, "the front end gets an alert");
+    }
+}

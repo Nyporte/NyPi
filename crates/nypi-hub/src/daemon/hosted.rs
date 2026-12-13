@@ -30,7 +30,19 @@ impl Hosted {
         network.admin = admin;
         let parts = Parts { channels: false, telegram: None, nodes: None, network, rounds, opened: Some(opened) };
         let serving = tokio::spawn(serve_parts(runtime, listener, shutdown.clone(), parts));
-        let primary = open.await.map_err(|_| anyhow::anyhow!("the hub stopped as it started"))?;
+        let primary = match open.await {
+            Ok(Ok(primary)) => primary,
+            // The service ended before its conversation was up: nothing of it runs, and what
+            // says a hub is here goes with it, so the next start finds the home free.
+            failed => {
+                let _ = serving.await;
+                remove(&paths);
+                return Err(match failed {
+                    Ok(Err(why)) => anyhow::anyhow!("the hub could not start: {why}"),
+                    _ => anyhow::anyhow!("the hub stopped as it started"),
+                });
+            }
+        };
         Ok(Hosted { paths, primary, shutdown, serving: Some(serving) })
     }
 

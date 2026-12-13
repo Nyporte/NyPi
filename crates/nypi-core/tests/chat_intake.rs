@@ -1781,3 +1781,91 @@ async fn a_reset_has_a_stimulus_phrased_again_in_the_new_session() {
     assert!(before.contains("find it") && !before.contains("The shop"), "{before}");
     assert!(after.contains("The shop has it.") && !after.contains("find it"), "{after}");
 }
+
+/// A short answer to a long question for the Chairman reaches the Principal whole and by the
+/// decision's id: the question is quoted to chat only as an excerpt, and neither the quote nor a
+/// long question in what chat keeps pushes the user's words out of what the Principal is handed.
+#[tokio::test]
+async fn a_short_answer_to_a_long_question_reaches_the_principal_whole() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let paths = Paths { home: home.path().into() };
+    std::fs::create_dir_all(paths.chat_turns().parent().unwrap()).unwrap();
+    let asked = format!("Which of these folders should hold the archive? {}", "Folder details. ".repeat(400));
+    assert!(asked.chars().count() > 4000);
+    let question = json!({"turnId": "c-long", "origin": "principalStimulus", "replyText": asked,
+        "stimulus": {"kind": "question", "askUser": "Which folder?"}});
+    std::fs::write(paths.chat_turns(), format!("{question}\n")).unwrap();
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("I'll pass that on.\n[[PRINCIPAL]]")));
+    let principal = FauxProvider::answering(|ctx| {
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Done.")
+        } else {
+            FauxResponse::tool_call("accept", "conclude_activation", json!({"reason":"Recorded."}))
+        })
+    });
+    let worker = FauxProvider::new(vec![]);
+    let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker), &model, &principal);
+    let answer = "Use the second folder, the one on the backup disk.";
+    chat.say_to(answer, None, Vec::new(), Some("c-long".into()));
+    replied(&mut events).await;
+    let started = Instant::now();
+    while principal.requests().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the Principal was never asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let opening = first_said(&principal.requests()[0]);
+    assert!(opening.contains(answer), "the user's words whole: {opening}");
+    assert!(opening.contains("decision c-long"), "by the decision's id: {opening}");
+    // Chat's model was shown an excerpt of the question, not all of it.
+    let shown = last_said(&model.requests()[0]);
+    assert!(shown.contains(answer) && shown.contains("[Reply to decision c-long: Which of these folders"), "{shown}");
+    assert!(shown.chars().count() < asked.chars().count(), "the question is quoted as an excerpt");
+}
+
+/// A lookup (Stage 2) that hands the request up when the Principal cannot take it fails as the
+/// first reply does: chat says so (`ChatFailed`, not delegated), what the lookup found stays in
+/// chat's history without the marker (only accepted handoffs teach later turns), and a lookup
+/// that said nothing but its marker leaves a line saying the message did not go up.
+#[tokio::test]
+async fn a_lookup_whose_handoff_fails_keeps_no_marker_and_says_so() {
+    for found in ["Found the calendar entry.\n[[PRINCIPAL]]", "[[PRINCIPAL]]"] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        settings(home.path(), json!({ "sandbox": "off" }));
+        let paths = Paths { home: home.path().into() };
+        let model = FauxProvider::answering(move |ctx| {
+            Some(FauxResponse::text(if in_lookup(ctx) { found } else { "Let me check.\n[[LOOKUP]]" }))
+        });
+        let (principal, worker) = (FauxProvider::new(vec![]), FauxProvider::new(vec![]));
+        let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker), &model, &principal);
+        // No activation can be accepted: its index is a folder.
+        std::fs::create_dir_all(paths.activations_index()).unwrap();
+        chat.say("What is on my calendar?");
+        let (delegated, error) = loop {
+            match next(&mut events).await {
+                ModuleEvent::ChatFailed { delegated, error, .. } => break (delegated, error),
+                ModuleEvent::Replied { signalled: true, .. } => panic!("claimed a handoff the Principal never took"),
+                _ => {}
+            }
+        };
+        assert!(!delegated && error.contains("handoff failed"), "{error}");
+        let started = Instant::now();
+        while chat.is_busy() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::task::yield_now().await;
+        }
+        let kept: String = std::fs::read_dir(home.path().join("chat"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json") && !path.ends_with("stimuli.json"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(!kept.contains("[[PRINCIPAL]]"), "{kept}");
+        if found.starts_with("Found") {
+            assert!(kept.contains("Found the calendar entry."), "{kept}");
+        } else {
+            assert!(kept.contains("(The Principal could not take the message.)"), "{kept}");
+        }
+        assert!(principal.requests().is_empty());
+    }
+}

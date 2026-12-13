@@ -1415,7 +1415,7 @@ fn hub_restart_reconciles_spawned_tasks_queued_requests_and_held_reviews() {
             })
         });
         let runtime = runtime_working(home.path(), work.path(), &worker);
-        let (chat, _events) = chat::start_in_hub(runtime, options(&phrasing_chat(), &principal));
+        let (chat, _events) = chat::start_in_hub(runtime, options(&phrasing_chat(), &principal)).unwrap();
         let handle = chat.principal();
         let parent = handle.wake(signal("Start both tasks", None).with_trace("turn-parent")).unwrap();
         until("one held batch settlement", || handle.status().queued.iter().any(|a| a.kind == "taskSettled")).await;
@@ -1449,7 +1449,7 @@ fn hub_restart_reconciles_spawned_tasks_queued_requests_and_held_reviews() {
     });
     boot().block_on(async {
         let (chat, _) =
-            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &second));
+            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &second)).unwrap();
         let handle = chat.principal();
         until("the recovered queued request finished", || {
             handle.journal().load().iter().any(|d| d.activation_id == queued)
@@ -1482,7 +1482,8 @@ fn hub_restart_reconciles_spawned_tasks_queued_requests_and_held_reviews() {
     // A further restart consumes none of the finished work.
     boot().block_on(async {
         let model = FauxProvider::new(vec![]);
-        let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+        let (chat, _) =
+            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
         tokio::task::yield_now().await;
         assert!(chat.principal().status().queued.is_empty());
         assert!(model.requests().is_empty());
@@ -1496,14 +1497,16 @@ fn hub_restart_resumes_a_guarded_start_without_effects_under_its_original_id() {
     let boot = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let id = boot().block_on(async {
         let model = FauxProvider::answering(|_| Some(held(&Arc::default(), "Never delivered.")));
-        let (chat, _) = chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model));
+        let (chat, _) =
+            chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
         let id = chat.principal().wake(signal("Check the calendar", None)).unwrap();
         until("the first model request", || !model.requests().is_empty()).await;
         id
     });
     boot().block_on(async {
         let model = FauxProvider::answering(|_| Some(FauxResponse::text("Checked.")));
-        let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+        let (chat, _) =
+            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
         until("the interrupted request completed", || {
             chat.principal().journal().load().iter().any(|d| d.activation_id == id)
         })
@@ -1550,7 +1553,8 @@ async fn orphaned_stories_recover_joined_words_without_repeating_an_uncertain_di
     )
     .unwrap();
     let model = FauxProvider::answering(|_| Some(FauxResponse::text("Handled.")));
-    let (chat, _) = chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+    let (chat, _) =
+        chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
     let handle = chat.principal();
     until("the parent decided", || handle.journal().load().iter().any(|d| d.activation_id == "a-parent")).await;
     let request = first_said(&model.requests()[0]);
@@ -1602,4 +1606,568 @@ async fn chat_reports_a_failed_durable_handoff() {
         assert!(chat::read_turns(&paths).last().unwrap().signals_fired.is_empty());
         assert!(model.requests().is_empty());
     }
+}
+
+/// The hub's own start fails loudly when the Principal's accepted work cannot be restored: an
+/// activation's story that does not read is an error from `start_in_hub`, never a conversation
+/// whose Principal silently never runs. Planes that recover nothing (`chat::start`) still open.
+#[tokio::test]
+async fn planes_whose_principal_cannot_recover_do_not_open() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    std::fs::create_dir_all(paths.activation_logs().join("a-bad.jsonl")).unwrap();
+    let model = FauxProvider::new(vec![]);
+    let opened = chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model));
+    let Err(error) = opened else { panic!("the planes opened on a Principal that cannot recover") };
+    assert!(error.to_string().contains("could not recover the Principal's work"), "{error}");
+    // Outside the hub nothing is recovered, so nothing stops these planes opening.
+    let (chat, _) = chat::start(runtime(home.path(), work.path()), options(&phrasing_chat(), &model));
+    assert!(chat.principal().wake(signal("Still here?", None)).is_ok());
+}
+
+/// A `direct` task's Done accepted before a crash (or a move) is delivered at the next start,
+/// once, whether the Principal was busy and never reached it, or chat was already holding it to
+/// tell, or it was told and only its receipt was left (in `direct.json`, or as chat's turn with
+/// no journal line): one journal line and one message each, and a further restart delivers
+/// nothing again.
+#[tokio::test]
+async fn a_direct_settlement_left_by_a_crash_is_delivered_once_at_the_next_start() {
+    use nypi_core::principal::{Decision, Settled, Stimulus};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let settled = |task: &str, answer: &str| Settled {
+        task: task.into(),
+        ledger_task: None,
+        round: 0,
+        workspace: None,
+        brief: nypi_core::task_pool::TaskBrief {
+            instruction: format!("Look up {task}."),
+            review_policy: nypi_core::task_pool::ReviewPolicy::Direct,
+            ..Default::default()
+        },
+        status_kind: nypi_core::status::StatusKind::Done,
+        status: "Done: looked".into(),
+        answer: answer.into(),
+        evidence: String::new(),
+        review_attempts: 0,
+    };
+    // Three accepted before the stop. `a-told` was told and journaled: only its receipt is left.
+    // `a-kept` reached chat's queue, not the journal. `a-left` the busy Principal never reached.
+    DecisionJournal::new(&paths)
+        .append(Decision {
+            activation_id: "a-told".into(),
+            trigger_kind: "taskDelivered".into(),
+            disposition: "delivered_direct".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let pending = json!([
+        { "id": "a-told", "settled": settled("t-told", "Told already.") },
+        { "id": "a-kept", "settled": settled("t-kept", "Kept in chat's queue.") },
+        { "id": "a-left", "settled": settled("t-left", "Sunny tomorrow.") },
+        { "id": "a-said", "settled": settled("t-said", "Said before the crash.") },
+    ]);
+    std::fs::create_dir_all(home.path().join("principal")).unwrap();
+    std::fs::write(home.path().join("principal/direct.json"), pending.to_string()).unwrap();
+    let kept = Stimulus {
+        activation: "a-kept".into(),
+        kind: "result".into(),
+        headline: "Look up t-kept.".into(),
+        must_convey: vec!["Kept in chat's queue.".into()],
+        direct: Some("a-kept".into()),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(home.path().join("chat")).unwrap();
+    std::fs::write(home.path().join("chat/stimuli.json"), json!([{ "id": "w-kept", "stimulus": kept }]).to_string())
+        .unwrap();
+    // `a-said` was told by chat (its turn is logged, it left chat's queue), and the hub stopped
+    // before the journal's line: only the receipt is written now, never a second message.
+    let said = Stimulus { activation: "a-said".into(), direct: Some("a-said".into()), ..kept.clone() };
+    let turn = json!({ "turnId": "c-said", "origin": "principalStimulus", "stimulus": said, "replyText": "Said." });
+    std::fs::write(home.path().join("chat/turns.jsonl"), format!("{turn}\n")).unwrap();
+
+    let told = |paths: &Paths| {
+        chat::read_turns(paths)
+            .into_iter()
+            .filter(|turn| turn.origin == "principalStimulus")
+            .filter_map(|turn| turn.stimulus.and_then(|stimulus| stimulus.direct))
+            .collect::<Vec<_>>()
+    };
+    let delivered =
+        |paths: &Paths, id: &str| DecisionJournal::new(paths).load().iter().filter(|d| d.activation_id == id).count();
+    let model = FauxProvider::new(vec![]);
+    {
+        let (_chat, _events) =
+            chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
+        until("both left deliveries told", || told(&paths).len() >= 3).await;
+        until("the receipts gone", || {
+            std::fs::read_to_string(home.path().join("principal/direct.json")).is_ok_and(|text| text == "[]")
+        })
+        .await;
+    }
+    let mut once = told(&paths);
+    once.sort();
+    assert_eq!(once, ["a-kept", "a-left", "a-said"], "each told once, the ones already told not again");
+    assert_eq!((delivered(&paths, "a-told"), delivered(&paths, "a-kept"), delivered(&paths, "a-left")), (1, 1, 1));
+    assert_eq!(delivered(&paths, "a-said"), 1, "the receipt chat's turn proved owed");
+    {
+        let (_chat, _events) =
+            chat::start_in_hub(runtime(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(told(&paths).len(), 3, "a further restart tells nothing again");
+    assert_eq!((delivered(&paths, "a-kept"), delivered(&paths, "a-left"), delivered(&paths, "a-said")), (1, 1, 1));
+    assert!(model.requests().is_empty(), "no activation of the Principal's for any of them");
+}
+
+/// A settled task the Principal cannot take (its handoff fails) is not stranded: the pool lets
+/// it go, and whoever holds its report for the verdict hears the review ended, unsaid, so the
+/// report is shown as it is.
+#[tokio::test]
+async fn a_settlement_the_principal_cannot_take_is_let_go_and_shown() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let stories = paths.activation_logs();
+    // The worker's turn is when the task runs: from then, no new activation's story can be
+    // written (the folder of stories is a file), so no activation can be accepted.
+    let worker = FauxProvider::answering(move |_| {
+        let _ = std::fs::remove_dir_all(&stories);
+        let _ = std::fs::write(&stories, "not a folder");
+        Some(FauxResponse::text("Done: counted three files."))
+    });
+    let principal_model = principal_starting(
+        json!({ "instruction": "Count the files.", "workspace": false, "review_policy": "immediate" }),
+    );
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, mut events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
+    chat.principal().wake(signal("How many files?", None)).unwrap();
+    let reviewed = loop {
+        if let ModuleEvent::Reviewed { accepted, said, round, .. } = next(&mut events).await {
+            break (accepted, said, round);
+        }
+    };
+    assert_eq!(reviewed, (true, false, 0), "ended unsaid, so the report is shown as it is");
+    until("the pool let it go", || chat.pool().views().is_empty()).await;
+    assert!(!principal_model.requests().iter().any(|ctx| first_said(ctx).starts_with("[A task settled")));
+}
+
+/// A scheduled prompt's occurrence is consumed only once its activation's start is written: a
+/// start the store refuses leaves the occurrence accepted and the activation held, and it runs,
+/// once, when the store takes writes again.
+#[tokio::test]
+async fn a_scheduled_prompt_whose_start_cannot_be_written_keeps_its_occurrence() {
+    use nypi_core::schedule::{Action, Firing, Handoff, ScheduleStore, Trigger as When};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let gate = Arc::new(Notify::new());
+    let model = {
+        let gate = gate.clone();
+        FauxProvider::answering(move |ctx| {
+            Some(if after_a_tool(ctx) {
+                FauxResponse::text("Handled.")
+            } else if first_said(ctx).contains("Hold the line") {
+                held(&gate, "Held.")
+            } else {
+                FauxResponse::tool_call(
+                    "c",
+                    "conclude_activation",
+                    json!({ "disposition": "completed", "reason": "watered" }),
+                )
+            })
+        })
+    };
+    let (chat, _events) = chat::start(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model));
+    let handle = chat.principal();
+    handle.wake(signal("Hold the line", None)).unwrap();
+    until("the first activation runs", || !model.requests().is_empty()).await;
+
+    let store = ScheduleStore::new(paths.schedules());
+    let schedule = store
+        .add(When::Every { minutes: 60 }, Action::Prompt { text: "Water the plants".into() }, "test", work.path(), true)
+        .unwrap();
+    let firing = Firing { schedule: store.get(&schedule).unwrap(), observed: None, at: chrono::Utc::now() };
+    let number = store.record_fired(&firing).unwrap().unwrap();
+    let trigger = Trigger::SchedulePrompt {
+        schedule: schedule.clone(),
+        occurrence: Some(number),
+        text: "Water the plants".into(),
+        goal: None,
+        focus: None,
+    };
+    let id = nypi_core::principal::new_activation_id();
+    handle.wake_caused(id.clone(), trigger, None).unwrap();
+    until("the prompt queued", || handle.status().queued.iter().any(|a| a.id == id)).await;
+    let handoff = || store.get(&schedule).unwrap().outstanding.get(&number).copied();
+    assert_eq!(handoff(), Some(Handoff::Accepted));
+
+    // From here the index refuses writes: the prompt's start cannot be recorded.
+    let index = paths.activations_index();
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir_all(&index).unwrap();
+    gate.notify_one();
+    let tried =
+        || read_activation(&paths, &id).unwrap().iter().any(|event| matches!(event, ActivationEvent::Started { .. }));
+    until("its start was tried", tried).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let watered = || {
+        let asked = model.requests();
+        asked.iter().filter(|ctx| !after_a_tool(ctx) && first_said(ctx).contains("Water the plants")).count()
+    };
+    assert_eq!(watered(), 0, "nothing of it ran");
+    assert_eq!(handoff(), Some(Handoff::Accepted), "its occurrence is still the hub's to start");
+    assert!(handle.status().queued.iter().any(|a| a.id == id), "it is held, not lost");
+
+    std::fs::remove_dir(&index).unwrap();
+    until("it ran once the store took writes", || {
+        DecisionJournal::new(&paths).load().iter().any(|d| d.activation_id == id)
+    })
+    .await;
+    assert_eq!(watered(), 1);
+    assert_eq!(handoff(), None, "consumed once its start was written");
+}
+
+/// A review that failed makes its retry durable before it is closed. A hub that stopped between
+/// the two finds both open: the failed one is closed as superseded and only the retry reviews,
+/// so the task is reviewed once, not twice.
+#[tokio::test]
+async fn a_failed_review_left_open_beside_its_retry_is_closed_not_run_again() {
+    use nypi_core::principal::Settled;
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    review_settings(home.path());
+    let paths = Paths { home: home.path().to_path_buf() };
+    let settled = |attempts: u8| Settled {
+        task: "t-0a0b0c0d0e0f".into(),
+        ledger_task: None,
+        round: 0,
+        workspace: None,
+        brief: nypi_core::task_pool::TaskBrief { instruction: "Count the files.".into(), ..Default::default() },
+        status_kind: nypi_core::status::StatusKind::Done,
+        status: "Done: three files".into(),
+        answer: "Three files.".into(),
+        evidence: String::new(),
+        review_attempts: attempts,
+    };
+    let story = |id: &str, attempts: u8, started: bool| {
+        let created = ActivationEvent::Created {
+            at: chrono::Utc::now().to_rfc3339(),
+            priority: Priority::P1,
+            topic: "Count the files.".into(),
+            trigger: Box::new(Trigger::TaskSettled(Box::new(settled(attempts)))),
+            trace_id: Some(id.into()),
+            cause: None,
+        };
+        let mut lines = vec![serde_json::to_string(&created).unwrap()];
+        if started {
+            let start = ActivationEvent::Started { at: chrono::Utc::now().to_rfc3339(), guarded: true };
+            lines.push(serde_json::to_string(&start).unwrap());
+        }
+        std::fs::create_dir_all(paths.activation_logs()).unwrap();
+        std::fs::write(paths.activation_log(id), lines.join("\n") + "\n").unwrap();
+    };
+    story("a-failed", 0, true);
+    story("a-retry", 1, false);
+    let model = FauxProvider::answering(|ctx| {
+        Some(if after_a_tool(ctx) { FauxResponse::text("Handled.") } else { tell_the_user() })
+    });
+    let (chat, _events) =
+        chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
+    until("the retry reviewed", || DecisionJournal::new(&paths).load().iter().any(|d| d.activation_id == "a-retry"))
+        .await;
+    let decisions = DecisionJournal::new(&paths).load();
+    let failed = decisions.iter().find(|d| d.activation_id == "a-failed").expect("the failed review closed");
+    assert_eq!(failed.disposition, "error", "{failed:?}");
+    assert!(matches!(read_activation(&paths, "a-failed").unwrap().last(), Some(ActivationEvent::Finished { .. })));
+    let asked = model.requests();
+    let reviews =
+        asked.iter().filter(|ctx| !after_a_tool(ctx) && first_said(ctx).starts_with("[A task settled")).count();
+    assert_eq!(reviews, 1, "reviewed once, by the retry");
+    drop(chat);
+}
+
+/// A failed batch review can mix attempts: a task reviewed for the first time goes to a retry,
+/// while one whose review had failed before is to be told as it stands. A hub that stopped after
+/// the retry was made durable and before that task was told closes the failed review and tells
+/// the user of the second task then; one already told (its `StimulatedChat` in the story) is not
+/// told again, and the first task is reviewed once, by the retry.
+#[tokio::test]
+async fn a_mixed_batch_left_open_beside_its_retry_tells_what_the_retry_does_not_hold() {
+    use nypi_core::principal::{Settled, Stimulus};
+    const FIRST: &str = "t-0a0b0c0d0e01";
+    const SECOND: &str = "t-0a0b0c0d0e02";
+    let settled = |task: &str, attempts: u8| Settled {
+        task: task.into(),
+        ledger_task: None,
+        round: 0,
+        workspace: None,
+        brief: nypi_core::task_pool::TaskBrief {
+            instruction: format!("Count the files of {task}."),
+            ..Default::default()
+        },
+        status_kind: nypi_core::status::StatusKind::Done,
+        status: "Done: three files".into(),
+        answer: "Three files.".into(),
+        evidence: String::new(),
+        review_attempts: attempts,
+    };
+    let told_of_second = |paths: &Paths| {
+        read_activation(paths, "a-failed")
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(event, ActivationEvent::StimulatedChat { stimulus, .. }
+                    if stimulus.task_ids.iter().any(|id| id == SECOND))
+            })
+            .count()
+    };
+    for already_told in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        review_settings(home.path());
+        let paths = Paths { home: home.path().to_path_buf() };
+        let created = |id: &str, trigger: Trigger| ActivationEvent::Created {
+            at: chrono::Utc::now().to_rfc3339(),
+            priority: Priority::P1,
+            topic: "Count the files.".into(),
+            trigger: Box::new(trigger),
+            trace_id: Some(id.into()),
+            cause: None,
+        };
+        let write = |id: &str, events: Vec<ActivationEvent>| {
+            let lines: Vec<String> = events.iter().map(|event| serde_json::to_string(event).unwrap()).collect();
+            std::fs::create_dir_all(paths.activation_logs()).unwrap();
+            std::fs::write(paths.activation_log(id), lines.join("\n") + "\n").unwrap();
+        };
+        // The batch of a first-time task and one already reviewed once; its retry holds only the first.
+        let batch = Trigger::TaskSettledBatch { tasks: vec![settled(FIRST, 0), settled(SECOND, 1)] };
+        let mut failed = vec![
+            created("a-failed", batch),
+            ActivationEvent::Started { at: chrono::Utc::now().to_rfc3339(), guarded: true },
+        ];
+        if already_told {
+            let stimulus = Stimulus {
+                activation: "a-failed".into(),
+                kind: "update".into(),
+                headline: "A task finished, but reviewing it failed".into(),
+                must_convey: vec!["Three files.".into()],
+                task_ids: vec![SECOND.into()],
+                task_rounds: [(SECOND.to_owned(), 0)].into(),
+                trace_id: Some("a-failed".into()),
+                ..Default::default()
+            };
+            failed.push(ActivationEvent::StimulatedChat { at: chrono::Utc::now().to_rfc3339(), stimulus });
+        }
+        write("a-failed", failed);
+        write("a-retry", vec![created("a-retry", Trigger::TaskSettled(Box::new(settled(FIRST, 1))))]);
+        let model = FauxProvider::answering(|ctx| {
+            Some(if after_a_tool(ctx) { FauxResponse::text("Handled.") } else { tell_the_user() })
+        });
+        let (chat, _events) =
+            chat::start_in_hub(runtime_as_set(home.path(), work.path()), options(&phrasing_chat(), &model)).unwrap();
+        until("the retry reviewed", || {
+            DecisionJournal::new(&paths).load().iter().any(|d| d.activation_id == "a-retry")
+        })
+        .await;
+        let decisions = DecisionJournal::new(&paths).load();
+        let closed = decisions.iter().find(|d| d.activation_id == "a-failed").expect("the failed review closed");
+        assert_eq!(closed.disposition, "error", "{closed:?}");
+        let story = read_activation(&paths, "a-failed").unwrap();
+        assert!(matches!(story.last(), Some(ActivationEvent::Finished { .. })), "{story:?}");
+        assert_eq!(told_of_second(&paths), 1, "the second task told once (already told: {already_told})");
+        // The first task is the retry's alone: never told beside it, and reviewed once.
+        assert!(!story.iter().any(|event| matches!(event, ActivationEvent::StimulatedChat { stimulus, .. }
+            if stimulus.task_ids.iter().any(|id| id == FIRST))));
+        let reviews = model
+            .requests()
+            .iter()
+            .filter(|ctx| !after_a_tool(ctx) && first_said(ctx).starts_with("[A task settled"))
+            .count();
+        assert_eq!(reviews, 1, "reviewed once, by the retry");
+        drop(chat);
+    }
+}
+
+/// Settings for the batch tests: reviews on, a small queue of the Principal's.
+fn small_queue_settings(home: &std::path::Path, queued: usize) {
+    let settings = json!({
+        "sandbox": "off",
+        "chat": { "review": "always" },
+        "retry": { "baseDelayMs": 300 },
+        "principal": { "maxActivationsQueued": queued },
+        "tasks": { "maxConcurrent": 32 },
+    });
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// The activations let go because the queue was full, by the index's lines.
+fn dropped_full(paths: &Paths) -> usize {
+    activation_lines(paths)
+        .iter()
+        .filter(|line| line.state == "finished" && line.summary.contains("queue was full"))
+        .count()
+}
+
+/// What the Principal was asked to open, its first call of each activation only.
+fn openings(model: &FauxProvider) -> Vec<String> {
+    model.requests().iter().filter(|ctx| !after_a_tool(ctx)).map(first_said).collect()
+}
+
+/// Thirty-two tasks started together settle as one review (decision D87), however small the
+/// Principal's queue and whatever already waits in it: their settlements are joined into one
+/// activation before it asks for a place, so none is dropped for want of room.
+#[tokio::test]
+async fn thirty_two_siblings_settle_as_one_review_in_a_small_queue() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    small_queue_settings(home.path(), 2);
+    let paths = Paths { home: home.path().to_path_buf() };
+    let gate = Arc::new(Notify::new());
+    let worker = FauxProvider::answering(|_| Some(FauxResponse::text("Done: counted.")));
+    let principal_model = {
+        let gate = gate.clone();
+        FauxProvider::answering(move |ctx| {
+            let opened = first_said(ctx);
+            Some(if opened.contains("Start them all") {
+                if after_a_tool(ctx) {
+                    held(&gate, "Started.")
+                } else {
+                    let start = |n: usize| FauxStep::ToolCall {
+                        id: format!("s{n}"),
+                        name: "start_task".into(),
+                        arguments: json!({ "topic": format!("Count part {n}"), "review_policy": "batch_unless_failed" }),
+                    };
+                    FauxResponse { steps: (0..32).map(start).collect(), stop_reason: StopReason::ToolUse, error: None }
+                }
+            } else if after_a_tool(ctx) {
+                FauxResponse::text("Handled.")
+            } else if opened.contains("tasks settled") || opened.starts_with("[A task settled") {
+                tell_the_user()
+            } else {
+                FauxResponse::tool_call(
+                    "c",
+                    "conclude_activation",
+                    json!({ "disposition": "completed", "reason": "read" }),
+                )
+            })
+        })
+    };
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
+    let handle = chat.principal();
+    handle.wake(signal("Start them all", None)).unwrap();
+    until("the first activation runs", || !principal_model.requests().is_empty()).await;
+    // One waits in the queue already: room for one more.
+    handle
+        .wake(Trigger::Inbound { source: "fixture".into(), note: "incoming".into(), text: "Material".into() })
+        .unwrap();
+    until("all thirty-two settled and waiting", || {
+        let views = chat.pool().views();
+        views.len() == 32 && views.iter().all(|view| view.settled.is_some())
+    })
+    .await;
+    until("their review queued", || handle.status().queued.iter().any(|a| a.kind == "taskSettledBatch")).await;
+    gate.notify_one();
+    until("the batch reviewed", || {
+        DecisionJournal::new(&paths).load().iter().any(|d| d.trigger_kind == "taskSettledBatch")
+    })
+    .await;
+    let decisions = DecisionJournal::new(&paths).load();
+    assert_eq!(dropped_full(&paths), 0, "nothing dropped");
+    let batch = decisions.iter().find(|d| d.trigger_kind == "taskSettledBatch").unwrap();
+    assert_eq!(batch.tasks_touched.len(), 32, "{batch:?}");
+    let reviews: Vec<_> = openings(&principal_model).into_iter().filter(|o| o.contains("settled")).collect();
+    assert_eq!(reviews.len(), 1, "one review of all of them: {reviews:?}");
+    assert!(reviews[0].starts_with("[32 tasks settled"), "{}", reviews[0]);
+}
+
+/// A settlement reviewed at once (one that failed) that finds the queue full is let go and told
+/// alone: the Done sibling held for it stays held rather than being taken out of its hold only to
+/// be dropped too, and is reviewed with the last sibling once there is room.
+#[tokio::test]
+async fn a_lead_the_full_queue_drops_leaves_its_held_siblings_held() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    small_queue_settings(home.path(), 2);
+    let paths = Paths { home: home.path().to_path_buf() };
+    let (gate, b_gate, c_gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let worker = {
+        let (b_gate, c_gate) = (b_gate.clone(), c_gate.clone());
+        FauxProvider::answering(move |ctx| {
+            let said = format!("{:?}", ctx.messages);
+            Some(if said.contains("Part B") {
+                FauxResponse {
+                    steps: vec![FauxStep::Hold(b_gate.clone()), FauxStep::Text("Failed: part B broke.".into())],
+                    stop_reason: StopReason::Stop,
+                    error: None,
+                }
+            } else if said.contains("Part C") {
+                held(&c_gate, "Done: part C.")
+            } else {
+                FauxResponse::text("Done: part A.")
+            })
+        })
+    };
+    let principal_model = {
+        let gate = gate.clone();
+        FauxProvider::answering(move |ctx| {
+            let opened = first_said(ctx);
+            Some(if opened.contains("Start the three parts") {
+                if after_a_tool(ctx) {
+                    held(&gate, "Started.")
+                } else {
+                    let start = |part: &str| FauxStep::ToolCall {
+                        id: format!("s-{part}"),
+                        name: "start_task".into(),
+                        arguments: json!({ "instruction": format!("Part {part}."), "review_policy": "batch_unless_failed" }),
+                    };
+                    FauxResponse {
+                        steps: vec![start("A"), start("B"), start("C")],
+                        stop_reason: StopReason::ToolUse,
+                        error: None,
+                    }
+                }
+            } else if after_a_tool(ctx) {
+                FauxResponse::text("Handled.")
+            } else if opened.contains("tasks settled") || opened.starts_with("[A task settled") {
+                tell_the_user()
+            } else {
+                FauxResponse::tool_call(
+                    "c",
+                    "conclude_activation",
+                    json!({ "disposition": "completed", "reason": "read" }),
+                )
+            })
+        })
+    };
+    let runtime = runtime_working(home.path(), work.path(), &worker);
+    let (chat, _events) = chat::start(runtime, options(&phrasing_chat(), &principal_model));
+    let handle = chat.principal();
+    handle.wake(signal("Start the three parts", None)).unwrap();
+    until("the first activation runs", || !principal_model.requests().is_empty()).await;
+    for _ in 0..2 {
+        let inbound = Trigger::Inbound { source: "fixture".into(), note: "incoming".into(), text: "Material".into() };
+        handle.wake(inbound).unwrap();
+    }
+    // Part A is Done while B and C work: held for them.
+    until("part A held", || handle.status().queued.iter().any(|a| a.kind == "taskSettled")).await;
+    let held_a = handle.status().queued.into_iter().find(|a| a.kind == "taskSettled").unwrap().id;
+    // Part B fails: reviewed at once, but the queue is full.
+    b_gate.notify_one();
+    until("part B dropped", || dropped_full(&paths) > 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(handle.status().queued.iter().any(|a| a.id == held_a), "part A is still held for part C");
+    assert_eq!(dropped_full(&paths), 1, "only the lead was dropped");
+
+    gate.notify_one();
+    until("the inbound material handled", || {
+        DecisionJournal::new(&paths).load().iter().filter(|d| d.trigger_kind == "inbound").count() == 2
+    })
+    .await;
+    c_gate.notify_one();
+    until("parts A and C reviewed together", || {
+        DecisionJournal::new(&paths).load().iter().any(|d| d.trigger_kind == "taskSettledBatch")
+    })
+    .await;
+    let decisions = DecisionJournal::new(&paths).load();
+    let batch = decisions.iter().find(|d| d.trigger_kind == "taskSettledBatch").unwrap();
+    assert_eq!(batch.tasks_touched.len(), 2, "{batch:?}");
+    assert_eq!(dropped_full(&paths), 1);
 }

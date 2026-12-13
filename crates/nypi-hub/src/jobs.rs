@@ -278,7 +278,10 @@ impl Jobs {
     /// session left unfinished) to end, as the thread's typed records say (decision D128), and
     /// close it.
     async fn job(&self, runtime: Runtime, role: Role) {
-        let thread = Arc::new(Thread::start(runtime, role, &self.0.outlets));
+        let thread = match Thread::start(runtime, role, &self.0.outlets) {
+            Ok(thread) => Arc::new(thread),
+            Err(error) => return crate::daemon::log(&format!("a job could not start: {error}")),
+        };
         {
             let mut live = self.0.live.lock().unwrap();
             live.retain(|held| held.strong_count() > 0);

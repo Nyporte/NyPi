@@ -123,6 +123,30 @@ mod tests {
         assert_eq!(older.topic(), "Global Duty Review (asked for)");
     }
 
+    /// An answer to a decision with nothing of the conversation above it opens the conversation
+    /// block with the answer itself, not with blank lines.
+    #[test]
+    fn an_answer_with_no_conversation_above_opens_the_block() {
+        let home = tempfile::tempdir().unwrap();
+        let prompts = crate::prompt_book::PromptBook::at(home.path());
+        let answer = |conversation: &str| {
+            let mut trigger = Trigger::user_signal("Yes, go.", "normal", conversation.into(), String::new(), None);
+            if let Trigger::UserSignal { reply_to, .. } = &mut trigger {
+                *reply_to = Some("c-1".into());
+            }
+            trigger.message(&prompts, 3, &[])
+        };
+        let said = answer("  ");
+        assert!(
+            said.contains(
+                "<conversation>\nThe user's answer to decision c-1, in their own words:\nYes, go.\n</conversation>"
+            ),
+            "{said}"
+        );
+        let said = answer("Chat: Shall I go?");
+        assert!(said.contains("<conversation>\nChat: Shall I go?\n\nThe user's answer to decision c-1"), "{said}");
+    }
+
     #[test]
     fn a_schedule_and_material_are_events() {
         let home = tempfile::tempdir().unwrap();

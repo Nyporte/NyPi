@@ -373,8 +373,8 @@ pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::i
             decisions.times.range(since..).flat_map(|(_, ids)| ids).map(|pos| &decisions.rows[*pos].activation_id),
         );
     } else {
-        changed.extend(acts.lines[kept.positions.0..].iter().map(|line| &line.id));
-        changed.extend(decisions.rows[kept.positions.1..].iter().map(|line| &line.activation_id));
+        changed.extend(acts.lines.from(kept.positions.0).map(|line| &line.id));
+        changed.extend(decisions.rows.from(kept.positions.1).map(|line| &line.activation_id));
     }
     changed.extend(&acts.open);
     for id in changed {

@@ -42,7 +42,9 @@ impl Thread {
     /// The records of a job, which nobody can attach to later, wait for `release`, so whoever
     /// started it sees them from the first.
     /// `outlets` are the channels of the hub it is part of, which its notices are offered first.
-    pub(crate) fn start(mut runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
+    /// A conversation's planes open here, before the thread is handed out: an error when the
+    /// Principal's accepted work cannot be restored (a job, the worker alone, always starts).
+    pub(crate) fn start(mut runtime: Runtime, role: Role, outlets: &Outlets) -> std::io::Result<Thread> {
         let (job, channel) = match role {
             Role::Conversation => (false, "hub"),
             Role::Job { origin } => (true, origin),
@@ -93,19 +95,19 @@ impl Thread {
         // The sender is kept in the thread, so the runtime never sees its input close when an
         // interface leaves.
         let serving = match conversation {
-            true => tokio::spawn({
-                let pool = pool.clone();
-                async move {
-                    let options = nypi_core::chat::ChatOptions::default();
-                    crate::shell::three_planes::serve(runtime, inbox, out, channel, interrupted, options, pool).await
-                }
-            }),
+            true => {
+                let options = nypi_core::chat::ChatOptions::default();
+                let opened =
+                    crate::shell::three_planes::open(runtime, out, channel, interrupted, options, pool.clone())
+                        .inspect_err(|_| pumping.abort())?;
+                tokio::spawn(crate::shell::three_planes::run(opened, inbox))
+            }
             false => tokio::spawn(async move {
                 let first: Vec<Job> = interrupted.into_iter().map(|task| Job::Resume(task.id)).collect();
                 crate::shell::worker_only::serve(runtime, inbox, out, channel, first).await
             }),
         };
-        Thread {
+        Ok(Thread {
             hub,
             commands: Mutex::new(Some(commands)),
             used: Mutex::new(Instant::now()),
@@ -114,7 +116,7 @@ impl Thread {
             release: Mutex::new(Some(release)),
             resuming,
             pool,
-        }
+        })
     }
 
     /// Every record of the thread from now on.

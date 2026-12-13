@@ -35,15 +35,16 @@ pub(crate) struct PrimaryStream {
 
 impl PrimaryStream {
     /// Open the conversation on `runtime`, which holds it for as long as the hub runs; its
-    /// notices go to the hub's channels, `outlets`, first.
-    pub(crate) fn new(runtime: Runtime, outlets: &Outlets) -> Arc<Self> {
+    /// notices go to the hub's channels, `outlets`, first. An error when its planes cannot
+    /// open (`Thread::start`): the hub does not start without its conversation.
+    pub(crate) fn new(runtime: Runtime, outlets: &Outlets) -> std::io::Result<Arc<Self>> {
         // The conversation's bus is the hub's: jobs join it, and what belongs to no thread (a
         // timer firing) is recorded by the conversation's Inspector.
         let bus = runtime.pulses().root();
         bus.tap(runtime.inspector());
         let (paths, home) = (runtime.paths.clone(), nypi_core::protected::real_path(&runtime.cwd));
-        let thread = Arc::new(Thread::start(runtime, Role::Conversation, outlets));
-        Arc::new(PrimaryStream { thread, bus, nodes: Mutex::new(None), paths, home })
+        let thread = Arc::new(Thread::start(runtime, Role::Conversation, outlets)?);
+        Ok(Arc::new(PrimaryStream { thread, bus, nodes: Mutex::new(None), paths, home }))
     }
 
     /// The register of nodes, when the hub has one.

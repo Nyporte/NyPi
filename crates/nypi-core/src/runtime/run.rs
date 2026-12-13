@@ -420,6 +420,18 @@ impl Runtime {
                 }
             }
             new_messages.extend(written);
+            // The dossier turn is the run's last: a promise made there is not nudged again, so
+            // it stands only with a way back set during the run (decision D59). Without one the
+            // round would settle Continuing with nothing to wake it, left Running in the ledger
+            // until the watchdog stalls it, so it becomes the same unkept promise as above.
+            if let Some(promise) = status.clone().filter(|s| s.kind == status::StatusKind::Continuing)
+                && self.settings.max_continuations > 0
+                && self.continuations().is_empty()
+            {
+                let unkept = status::unkept_promise(&promise, nudges);
+                self.raise(sink, Alert::new(AlertLevel::Warning, format!("{unkept}")));
+                status = Some(unkept);
+            }
         }
         // As in Pi, an aborted run is not followed by compaction: the user asked for a stop.
         if last_assistant(&new_messages).is_none_or(|a| a.stop_reason != StopReason::Aborted) {

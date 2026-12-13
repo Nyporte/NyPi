@@ -58,7 +58,7 @@ pub(crate) fn runtime_at(
 /// each message's sender is.
 /// The hub's conversation on `runtime`, running no channel.
 pub(crate) fn primary(runtime: Runtime) -> Arc<PrimaryStream> {
-    PrimaryStream::new(runtime, &Outlets::default())
+    PrimaryStream::new(runtime, &Outlets::default()).expect("the conversation opens")
 }
 
 /// A channel port whose input can be observed before any runtime is allowed to handle it.
@@ -1453,4 +1453,36 @@ fn the_hub_beats_at_once_on_a_wake() {
     assert!(beat_due(Some(start), false, at(15)), "every fifteen seconds awake");
     assert!(beat_due(Some(start), true, at(5)), "a wake beats at once");
     assert!(BEAT_LOOK < BEAT_EVERY && BEAT_EVERY.as_secs() as i64 * 4 < STALE_SECONDS);
+}
+
+/// A hub whose Principal cannot restore the work it accepted does not start: the daemon's service
+/// ends before it takes a client or runs a round, a terminal's hub start is an error, and the
+/// home is left free for the next start, rather than a hub that holds the socket with a
+/// Principal that never answers.
+#[tokio::test]
+async fn a_hub_whose_principal_cannot_recover_does_not_start() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faux = FauxProvider::new(vec![]);
+    let paths = Paths { home: home.path().to_path_buf() };
+    // An accepted activation's story that cannot be read.
+    std::fs::create_dir_all(paths.activation_logs().join("a-bad.jsonl")).unwrap();
+
+    let socket = home.path().join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = serve_hub(
+        runtime(home.path(), work.path(), &faux),
+        listener,
+        CancellationToken::new(),
+        None,
+        None,
+        Network::direct_only(None),
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(10), serving).await.expect("the service ended at once");
+    let Ended::Failed(why) = ended else { panic!("a hub that cannot recover its Principal started") };
+    assert!(why.contains("Principal"), "{why}");
+
+    let hosted = Hosted::start(runtime(home.path(), work.path(), &faux), false, Admin::default()).await;
+    let Err(error) = hosted else { panic!("a terminal held a hub whose Principal cannot recover") };
+    assert!(error.to_string().contains("could not start"), "{error}");
+    assert!(!paths.hub_socket().exists(), "the home is left free for the next start");
 }

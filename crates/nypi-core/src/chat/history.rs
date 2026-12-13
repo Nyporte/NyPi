@@ -30,6 +30,42 @@ const NOTE_LINE: &str = "[internal note: not the user speaking]\n";
 /// taken for a note from the next start on, as they always were before.
 const OLDER_NOTE_OPENINGS: [&str; 3] = ["[task result", "[A task settled", "[The Principal asks you"];
 
+/// How much of the question a reply to a decision quotes: enough to say which question it
+/// answers, never so much that the quote pushes the answer out of what is handed on.
+const DECISION_EXCERPT_CHARS: usize = 600;
+
+/// What opens a user's message that answers a decision (decision D162), followed by the
+/// decision's id, `: `, the quoted question, and `]` with a line break before their own words.
+const DECISION_REPLY: &str = "[Reply to decision ";
+
+/// The user's `answer` to decision `id`, as chat's model reads it: the question `asked`, quoted
+/// in one line of at most `DECISION_EXCERPT_CHARS`, then the answer whole. Written here and read
+/// back (`decision_reply_parts`) here alone.
+pub(super) fn decision_reply(id: &str, asked: &str, answer: &str) -> String {
+    let asked = crate::principal::one_line(asked, DECISION_EXCERPT_CHARS);
+    format!("{DECISION_REPLY}{id}: {asked}]\n{answer}")
+}
+
+/// A reply to a decision, as (its quoted header, the user's own words), when `text` is one.
+/// The header is the first line: one of an older version may have quoted the whole question
+/// over many lines, so the words after the header are the user's, possibly behind the rest of
+/// that question, and are cut keeping their end (`conversation_slice`).
+fn decision_reply_parts(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with(DECISION_REPLY) {
+        return None;
+    }
+    text.split_once("]\n")
+}
+
+/// `text` cut to its last `chars` characters, when longer: what a message ends with is kept.
+fn clip_keeping_end(text: &str, chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= chars {
+        return text.to_string();
+    }
+    format!("[cut] …{}", text.chars().skip(count - chars).collect::<String>())
+}
+
 /// A note of the harness's for chat's history, saying `text`.
 pub(super) fn harness_note(text: &str) -> Message {
     Message::user_text(format!("{NOTE_LINE}{text}"))
@@ -49,8 +85,19 @@ pub(super) fn conversation_slice(messages: &[Message]) -> Option<String> {
                     _ => None,
                 })?;
                 let text = said.trim();
-                (!said.starts_with(NOTE_LINE) && !text.is_empty())
-                    .then(|| format!("User: {}", clip(text, CONVERSATION_MESSAGE_CHARS)))
+                if said.starts_with(NOTE_LINE) || text.is_empty() {
+                    return None;
+                }
+                // A reply to a decision keeps the user's words, however long the question it
+                // quotes: the quote is cut to an excerpt, their words only past the usual length.
+                Some(match decision_reply_parts(text) {
+                    Some((header, answer)) => format!(
+                        "User: {}]\n{}",
+                        clip(header, DECISION_EXCERPT_CHARS + DECISION_REPLY.len() + 64),
+                        clip_keeping_end(answer.trim(), CONVERSATION_MESSAGE_CHARS)
+                    ),
+                    None => format!("User: {}", clip(text, CONVERSATION_MESSAGE_CHARS)),
+                })
             }
             Message::Assistant(reply) => {
                 let raw = reply.text();
@@ -567,5 +614,23 @@ mod tests {
         // The conversation handed to the Principal or a lookup strips the marker back off.
         let slice = conversation_slice(&messages).unwrap();
         assert!(slice.contains("You: On it.") && !slice.contains("[[PRINCIPAL]]"), "{slice}");
+    }
+
+    /// A reply to a decision keeps the user's words and the decision's id in what is handed on,
+    /// whether its header is this version's one-line excerpt or an older one that quoted a long
+    /// question over many lines.
+    #[test]
+    fn a_reply_to_a_long_decision_keeps_the_users_words() {
+        let asked = format!("Which folder?\n{}", "- a folder detail ]\n".repeat(400));
+        let answer = "The second one.";
+        let ours = decision_reply("c-1", &asked, answer);
+        assert!(ours.lines().next().unwrap().chars().count() < 700, "the quote is an excerpt");
+        let older = format!("[Reply to decision c-1: {asked}]\n{answer}");
+        for text in [ours, older] {
+            let slice = conversation_slice(&[Message::user_text(text)]).unwrap();
+            assert!(slice.starts_with("User: [Reply to decision c-1: Which folder?"), "{slice}");
+            assert!(slice.ends_with(answer), "{slice}");
+            assert!(slice.chars().count() < 4800, "{}", slice.chars().count());
+        }
     }
 }

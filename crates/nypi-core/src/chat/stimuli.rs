@@ -59,6 +59,12 @@ impl Stimuli {
         (waiting, kept)
     }
 
+    /// Whether a direct delivery (decision D105) under `id` already waits to be told: the hub's
+    /// recovery delivers again one whose journal line a crash cut off, and it is told once.
+    pub(super) fn waits_direct(&self, id: &str) -> bool {
+        self.left().is_ok_and(|left| left.iter().any(|waiting| waiting.stimulus.direct.as_deref() == Some(id)))
+    }
+
     /// The user was told it, or it needs no telling any more.
     pub(super) fn told(&self, id: &str) -> std::io::Result<()> {
         self.change(|all| all.retain(|entry| entry.get("id").and_then(serde_json::Value::as_str) != Some(id)))

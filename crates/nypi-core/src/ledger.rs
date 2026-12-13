@@ -987,6 +987,15 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             // The process is gone. Its dispatches are still owed evidence even if this
             // replacement also dies before it can persist their interruption results.
             record.interrupted_calls.extend(record.open_tools.drain(..).map(|tool| tool.call_id));
+            // A process took the round over: it runs again, whether it was planned or stalled,
+            // and the watchdog's dispatch and any wait are spent. A settled task stays settled
+            // (decision D221): `resume_in_scope` appends this only under `append_when`, but an
+            // older ledger is folded line by line and must never be revived by it.
+            if !record.state.is_terminal() {
+                record.state = TaskState::Running;
+            }
+            record.dispatched_at = None;
+            record.wake.clear();
         }
         LedgerEvent::State { at, state, note, .. } => {
             record.heartbeat_at = at;
@@ -1549,5 +1558,48 @@ mod tests {
 
         std::fs::write(&path, "").unwrap();
         assert!(ledger.snapshot().is_empty(), "a log cut short is read again from its start");
+    }
+
+    /// A process that takes a planned or stalled round over makes it run again: its standing
+    /// reads Running in that process, and the watchdog's dispatch and any wait are spent. A
+    /// settled task is never revived by an older ledger's `Resumed` line.
+    #[test]
+    fn a_resumed_task_runs_again_and_its_dispatch_and_wait_are_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().join("tasks/ledger.jsonl"));
+        let dead = i32::MAX as u32 - 1;
+        let resume = |task: &TaskId| {
+            ledger
+                .append(&LedgerEvent::Resumed { task: task.clone(), at: now(), pid: std::process::id(), pulse: None })
+                .unwrap();
+        };
+        let state =
+            |task: &TaskId, state| LedgerEvent::State { task: task.clone(), at: now(), state, note: String::new() };
+        let stalled = created(&ledger, dead);
+        let planned = created(&ledger, dead);
+        ledger.append(&state(&stalled, TaskState::Stalled)).unwrap();
+        for task in [&stalled, &planned] {
+            ledger.append(&LedgerEvent::Dispatched { task: task.clone(), at: now() }).unwrap();
+        }
+        // A wait left on the record by an older line is spent with the takeover too.
+        let mut tasks = ledger.load();
+        tasks.get_mut(&stalled).unwrap().wake = vec!["s-1".into()];
+        let mut folded = tasks.clone();
+        apply(&mut folded, LedgerEvent::Resumed { task: stalled.clone(), at: now(), pid: 1, pulse: None });
+        assert!(folded[&stalled].wake.is_empty());
+        assert_eq!(ledger.get(&planned).unwrap().state, TaskState::Planned);
+        for task in [&stalled, &planned] {
+            assert!(ledger.get(task).unwrap().dispatched_at.is_some());
+            resume(task);
+            let record = ledger.get(task).unwrap();
+            assert_eq!(record.state, TaskState::Running, "{task}");
+            assert_eq!(record.standing(process_alive), Standing::Running, "{task}");
+            assert_eq!((record.dispatched_at.as_deref(), record.wake.len()), (None, 0), "{task}");
+            assert!(!record.is_interrupted());
+        }
+        let done = created(&ledger, dead);
+        ledger.append(&state(&done, TaskState::Cancelled)).unwrap();
+        resume(&done);
+        assert_eq!(ledger.get(&done).unwrap().state, TaskState::Cancelled, "a settled task stays settled");
     }
 }

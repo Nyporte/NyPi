@@ -35,6 +35,9 @@ pub enum Ended {
     Stopped,
     /// It was handed over, or stepped down; `outcome` says how it turned out.
     Handover(Arc<Handover>),
+    /// It never started: its conversation could not open (the Principal's accepted work does
+    /// not read). Nothing ran, nothing was resumed, and the reason is the error's.
+    Failed(String),
 }
 
 /// What the hub is doing about being handed over (decision D132). A move and a step-down both

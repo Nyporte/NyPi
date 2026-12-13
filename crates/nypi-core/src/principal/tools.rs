@@ -461,9 +461,13 @@ impl Tool for TaskTool {
         ToolDefinition { name: name.into(), description: description.into(), parameters }
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         let current = self.current.lock().unwrap().clone().unwrap_or_default();
         let source = PulseSource::module(PRINCIPAL_MODULE);
+        // A full pool never wedges the Principal's one loop: a start or a send-back waits for a
+        // slot only so long, and not at all once the call is cancelled (a P0 request suspends
+        // the activation through this token).
+        let admission = crate::task_pool::Admission::principal(ctx.cancel.clone());
         let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let task_id = text("task_id");
         let touched = |task: &str| {
@@ -570,7 +574,7 @@ impl Tool for TaskTool {
                         },
                     };
                     let name = brief.name();
-                    match self.pool.start(brief, source, current.cause.clone()).await {
+                    match self.pool.start_within(brief, source, current.cause.clone(), &admission).await {
                         Ok(begun) => {
                             touched(&begun.task.0);
                             {
@@ -664,7 +668,14 @@ impl Tool for TaskTool {
                 (Some(task), Some(critique)) => {
                     match self
                         .pool
-                        .continue_task(&task, &critique, self.max_rounds, source, current.cause.clone())
+                        .continue_task_within(
+                            &task,
+                            &critique,
+                            self.max_rounds,
+                            source,
+                            current.cause.clone(),
+                            &admission,
+                        )
                         .await
                     {
                         Ok((round, _)) => {

@@ -48,9 +48,12 @@ use crate::records::{
 const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serve a conversation until its command stream closes. `interrupted` are the tasks its last
-/// process left; the newest is resumed before anything else.
-pub async fn serve(
-    mut runtime: Runtime,
+/// process left; the newest is resumed before anything else. When the planes cannot open (the
+/// Principal's accepted work does not read), the conversation says so and ends at once. The
+/// hub opens its conversation with `open` and `run` instead, so that its start fails then.
+#[cfg(test)]
+pub(crate) async fn serve(
+    runtime: Runtime,
     commands: mpsc::UnboundedReceiver<impl Into<super::Input>>,
     out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
@@ -58,9 +61,37 @@ pub async fn serve(
     options: ChatOptions,
     pool: LivePool,
 ) -> Vec<String> {
+    let alerts = out.clone();
+    match open(runtime, out, channel, interrupted, options, pool) {
+        Ok(opened) => run(opened, commands).await,
+        Err(error) => {
+            let alert = Alert::new(AlertLevel::Error, format!("The conversation could not open: {error}"));
+            let _ = alerts.send(Outgoing::new(alert_record(&alert)));
+            Vec::new()
+        }
+    }
+}
+
+/// A conversation whose planes are up, not yet taking commands.
+pub(crate) struct Opened {
+    shell: Shell,
+    planes: ThreePlanes,
+}
+
+/// Open a conversation's planes (decision D84) on `runtime`, in the hub's own process: what the
+/// Principal accepted before is restored as they open. An error when that cannot be read: a hub
+/// must not run on with a Principal that never answers, so its start fails instead.
+pub(crate) fn open(
+    mut runtime: Runtime,
+    out: mpsc::UnboundedSender<Outgoing>,
+    channel: &str,
+    interrupted: Vec<TaskRecord>,
+    options: ChatOptions,
+    pool: LivePool,
+) -> std::io::Result<Opened> {
     let shell = Shell::open(&mut runtime, channel, out);
     let paths = runtime.paths.clone();
-    let (chat, events) = chat::start_in_hub(runtime, options);
+    let (chat, events) = chat::start_in_hub(runtime, options)?;
     let _ = pool.set(chat.pool().clone());
     if let Some(note) = nypi_core::worker::resume_interrupted(chat.worker(), &interrupted) {
         shell.records.emit(alert_record(&Alert::new(AlertLevel::Notice, note)));
@@ -68,7 +99,12 @@ pub async fn serve(
     let mut reflections = tokio::time::interval(REFLECTIONS_EVERY);
     reflections.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let planes = ThreePlanes { chat, events, paths, held: Held::default(), bash: Arc::default(), reflections };
-    super::serve(shell, planes, commands).await
+    Ok(Opened { shell, planes })
+}
+
+/// Take commands on an opened conversation until its command stream closes.
+pub(crate) async fn run(opened: Opened, commands: mpsc::UnboundedReceiver<impl Into<super::Input>>) -> Vec<String> {
+    super::serve(opened.shell, opened.planes, commands).await
 }
 
 /// Where a conversation's task pool is handed out once its planes are up (decision D221): the
