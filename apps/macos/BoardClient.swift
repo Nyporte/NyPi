@@ -1,6 +1,6 @@
 // NyPi.app's link to the local board (decision D103): the board's CSRF value (`/api/hello`), the
 // actions a notification's buttons send (`POST /api/action`), and the live stream
-// (`/api/live?chat=1&passive=1`, server-sent events) that tells the app what waits on the user.
+// (`LiveStream.path`, server-sent events) that tells the app what waits on the user.
 // This file only moves bytes: what they say, both ways, is read and written in BoardWire.swift
 // (decisions D123, D158), and the words the app shows for it are in Words.swift. The app
 // authenticates as the board's own page does after its link was opened: with the `nypi_board`
@@ -8,7 +8,9 @@
 //
 // The app's stream is passive: it follows the board from the menu bar, where nobody reads, so it
 // must not count as a viewer. A counted viewer tells the hub the user is watching, and the hub
-// then holds back what it would send to Telegram, a webhook, or the outbox.
+// then holds back what it would send to Telegram, a webhook, or the outbox. It asks for no
+// flights (`flights=0`): the planes' running steps are the page's to draw, and the menu bar would
+// only read and drop them, many a second while Lucia works.
 import Foundation
 
 final class BoardClient {
@@ -108,8 +110,12 @@ final class BoardClient {
 /// viewer). `event` gets each event's name and its JSON on the main queue; `ended` is called once
 /// when the stream stops by itself, for the caller to start another (not after `stop()`).
 final class LiveStream: NSObject, URLSessionDataDelegate {
+    /// What the menu bar follows: the home screen and the conversation, passively, without flights.
+    static let path = "/api/live?chat=1&passive=1&flights=0"
+
     private var session: URLSession?
-    private var buffer = Data()
+    /// Read and fed on the session's serial delegate queue only.
+    private var events = ServerSentEvents()
     private let event: (String, [String: Any]) -> Void
     private let ended: () -> Void
     /// Guards `finished`: `stop()` runs on the main queue, the session's callbacks on its own.
@@ -131,7 +137,7 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
         queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
         self.session = session
-        guard var request = client.request("/api/live?chat=1&passive=1") else {
+        guard var request = client.request(LiveStream.path) else {
             // The session holds its delegate (this stream) until it is invalidated.
             session.invalidateAndCancel()
             self.session = nil
@@ -166,30 +172,16 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        buffer.append(data)
-        // Events end with a blank line.
-        while let range = buffer.range(of: Data("\n\n".utf8)) {
-            let block = String(decoding: buffer[buffer.startIndex..<range.lowerBound], as: UTF8.self)
-            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
-            var name = "message"
-            var lines: [String] = []
-            for line in block.split(separator: "\n", omittingEmptySubsequences: false) {
-                if line.hasPrefix(":") { continue }
-                if line.hasPrefix("event:") {
-                    name = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                } else if line.hasPrefix("data:") {
-                    var value = line.dropFirst(5)
-                    if value.hasPrefix(" ") { value = value.dropFirst() }
-                    lines.append(String(value))
-                }
-            }
-            guard !lines.isEmpty, let object = liveEventObject(lines.joined(separator: "\n")) else { continue }
+        for sent in events.feed(data) {
+            guard let object = liveEventObject(sent.data) else { continue }
             let deliver = event
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.stopped else { return }
-                deliver(name, object)
+                deliver(sent.name, object)
             }
         }
+        // An event past the bound is never whole here: the stream ends, and the app opens another.
+        if events.overflowed { dataTask.cancel() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -204,6 +196,175 @@ final class LiveStream: NSObject, URLSessionDataDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.stopped else { return }
             ended()
+        }
+    }
+}
+
+/// The live stream's framing (server-sent events), fed its bytes in whatever pieces they arrive.
+/// Lines end with LF, CRLF, or CR, and a blank line ends an event; `:` starts a comment (the
+/// board's keep-alive); `data:` lines join with LF; an event with no data is no event. A CR ends
+/// its line at once, even as the last byte so far: an LF that comes next is the rest of a CRLF.
+///
+/// The bytes wait in one buffer read from `head` on: taking a line moves `head`, never the bytes
+/// after it, and the search for a line's end goes on from `scan`, so a long line coming in many
+/// pieces is looked through once. The buffer is emptied when all of it is read and shifted only
+/// once the read part is both 4 KiB and half of it, which keeps the work per byte constant.
+/// Lines are split at CR and LF only, which never occur inside a multi-byte UTF-8 character, so a
+/// character split between pieces is decoded whole. What one event may hold is bounded, line by
+/// line as its lines are found, so an event past the bound is never put together, whatever the
+/// pieces it came in.
+struct ServerSentEvents {
+    struct Event: Equatable {
+        let name: String
+        let data: String
+    }
+
+    /// The largest event the app reads (the whole conversation, as the stream opens, is the largest).
+    static let defaultLimit = 32 << 20
+
+    private let limit: Int
+    private var buffer = Data()
+    private var head = 0
+    private var scan = 0
+    private var name = ""
+    private var data: [String] = []
+    private var held = 0
+    private var started = false
+    /// The last line ended with a CR at the end of what had come: an LF that starts the next piece
+    /// belongs to it.
+    private var skipLF = false
+    /// An event went past the bound: nothing more is read.
+    private(set) var overflowed = false
+
+    init(limit: Int = ServerSentEvents.defaultLimit) {
+        self.limit = limit
+    }
+
+    /// The bytes kept now, read or not.
+    var buffered: Int { buffer.count }
+
+    /// Take the next piece of the stream; the events it completed, in order.
+    mutating func feed(_ chunk: Data) -> [Event] {
+        guard !overflowed else { return [] }
+        buffer.append(chunk)
+        var events: [Event] = []
+        while let found = nextLine() {
+            // A line that would take its event past the bound is never read.
+            if held + found.line.count > limit {
+                overflow()
+                return events
+            }
+            if let event = take(found.line) { events.append(event) }
+            head = found.next
+            scan = found.next
+        }
+        compact()
+        if buffer.count - head + held > limit { overflow() }
+        return events
+    }
+
+    /// Past the bound: everything kept goes, and nothing more is read.
+    private mutating func overflow() {
+        overflowed = true
+        buffer = Data()
+        head = 0
+        scan = 0
+        name = ""
+        data = []
+        held = 0
+    }
+
+    private enum Found {
+        /// `crLast`: the line ended with a CR that is the last byte so far.
+        case line(Range<Int>, next: Int, crLast: Bool)
+        /// No whole line yet: the search goes on from here when more comes.
+        case wait(from: Int)
+    }
+
+    /// The next whole line (its bytes, without its end) and where the line after it starts.
+    private mutating func nextLine() -> (line: Range<Int>, next: Int)? {
+        if skipLF, head < buffer.count {
+            skipLF = false
+            if buffer[buffer.startIndex + head] == 0x0A {
+                head += 1
+                scan = max(scan, head)
+            }
+        }
+        let from = scan, head = self.head
+        let found: Found = buffer.withUnsafeBytes { bytes in
+            var index = from
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x0A:
+                    return .line(head..<index, next: index + 1, crLast: false)
+                case 0x0D:
+                    let after = index + 1
+                    if after < bytes.count && bytes[after] == 0x0A {
+                        return .line(head..<index, next: after + 1, crLast: false)
+                    }
+                    return .line(head..<index, next: after, crLast: after == bytes.count)
+                default:
+                    index += 1
+                }
+            }
+            return .wait(from: index)
+        }
+        switch found {
+        case .line(let line, let next, let crLast):
+            if crLast { skipLF = true }
+            return (line: line, next: next)
+        case .wait(let from):
+            scan = from
+            return nil
+        }
+    }
+
+    private mutating func take(_ line: Range<Int>) -> Event? {
+        var bytes = buffer[(buffer.startIndex + line.lowerBound)..<(buffer.startIndex + line.upperBound)]
+        if !started {
+            started = true
+            if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = bytes.dropFirst(3) }
+        }
+        guard let first = bytes.first else { return dispatch() }
+        if first == UInt8(ascii: ":") { return nil }
+        let colon = bytes.firstIndex(of: UInt8(ascii: ":"))
+        let field = String(decoding: bytes[..<(colon ?? bytes.endIndex)], as: UTF8.self)
+        var value = colon.map { bytes[bytes.index(after: $0)...] } ?? bytes[bytes.endIndex...]
+        if value.first == UInt8(ascii: " ") { value = value.dropFirst() }
+        switch field {
+        case "event":
+            name = String(decoding: value, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        case "data":
+            data.append(String(decoding: value, as: UTF8.self))
+            held += value.count + 1
+        default:
+            // `id` and `retry`: the app reconnects on its own terms and resumes nothing.
+            break
+        }
+        return nil
+    }
+
+    /// A blank line: the event so far, if it has data; a new one begins either way.
+    private mutating func dispatch() -> Event? {
+        defer {
+            name = ""
+            data = []
+            held = 0
+        }
+        guard !data.isEmpty else { return nil }
+        return Event(name: name.isEmpty ? "message" : name, data: data.joined(separator: "\n"))
+    }
+
+    private mutating func compact() {
+        if head == buffer.count {
+            // A large buffer is let go rather than kept for the next small piece.
+            buffer.removeAll(keepingCapacity: buffer.count <= 64 << 10)
+            head = 0
+            scan = 0
+        } else if head >= 4096 && head * 2 >= buffer.count {
+            buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + head))
+            scan -= head
+            head = 0
         }
     }
 }

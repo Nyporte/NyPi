@@ -10,6 +10,25 @@ enum Words {
     static let lucia = "Lucia"
     static let notificationsDisabled = "系统通知未开启"
     static let enableNotifications = "开启系统通知…"
+
+    // MARK: Banners turned off (said once in the menu bar)
+
+    static let bannersOffHint = "系统通知未开启，NyPi 的提醒不会弹出。"
+    static let openNotificationSettings = "打开通知设置…"
+    static let dismissHint = "知道了"
+
+    /// The menu-bar item's accessibility label: what waits, and banners that are off while the
+    /// menu bar still says so.
+    static func statusLabel(attention: Bool, bannersHint: Bool) -> String {
+        switch (attention, bannersHint) {
+        case (true, true): return "\(attentionLabel) · \(notificationsDisabled)"
+        case (true, false): return attentionLabel
+        case (false, true): return "NyPi：\(notificationsDisabled)"
+        case (false, false): return "NyPi"
+        }
+    }
+
+    static func statusTip(bannersHint: Bool) -> String { bannersHint ? "NyPi · \(notificationsDisabled)" : "NyPi" }
     // MARK: What this Mac is (the menu bar's summary)
 
     static let notSetUp = "尚未设置"
@@ -134,6 +153,8 @@ enum Words {
     static let admitExecOnly = "仅执行任务"
     static let admitBrowser = "允许访问"
     static let refuse = "拒绝"
+    /// A decision Lucia asks for: opens the window at her question.
+    static let decide = "去拍板"
 
     static func approveTitle(_ tool: String) -> String { tool.isEmpty ? "允许调用工具？" : "允许 \(tool)？" }
 

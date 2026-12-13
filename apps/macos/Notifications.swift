@@ -6,7 +6,10 @@
 // answer (Words.swift); clicking a banner opens the window at the item.
 // The menu's count is the inbox's own (decision D146): every item of it, as the page's badge
 // counts them. A decision Lucia asked for in the conversation is counted there and has no banner
-// of its own, since the reply that asked it is one of her proactive replies and has one.
+// of its own, since the reply that asked it is one of her proactive replies and has one: that
+// reply's banner carries 去拍板, which opens the window at the turn, as a click on it does.
+// When macOS shows no banners from the app, the menu bar says so once (`Banners`), until the
+// user dismisses it or turns them on.
 import AppKit
 import UserNotifications
 
@@ -15,6 +18,8 @@ enum Category {
     static let join = "NYPI_JOIN_REQUEST"
     /// A browser asks to join: it is let in or refused, as the page's card offers.
     static let joinBrowser = "NYPI_JOIN_BROWSER"
+    /// Lucia asks the user to decide (`ChatTurnEntry.decision`): 去拍板 opens the turn.
+    static let decision = "NYPI_DECISION"
 }
 
 enum ActionID {
@@ -23,6 +28,15 @@ enum ActionID {
     static let admitPersonal = "ADMIT_PERSONAL"
     static let admitExec = "ADMIT_EXEC"
     static let refuse = "REFUSE"
+    static let decide = "DECIDE"
+}
+
+/// Whether macOS shows the app's banners, and whether the menu bar still owes the user its one
+/// word about it.
+enum Banners: Equatable {
+    case shown
+    /// Off in System Settings; `hint` until the user dismissed the menu bar's word about it.
+    case off(hint: Bool)
 }
 
 /// What the live stream said waits on the user: the items of the home screen's inbox, of every
@@ -61,16 +75,47 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// A bounded receipt list survives sleep, hub restarts and relaunches. Absence means first launch.
     private var receipts: TurnReceipts
     private(set) var bannersDisabled = false
+    /// Asks macOS whether it shows the app's banners; the answer (true: it does not) may come on
+    /// any queue.
+    typealias Permission = (@escaping (Bool) -> Void) -> Void
+    private let permission: Permission
+    /// Called on the main queue when `banners` changes.
+    var bannersChanged: () -> Void = {}
+    /// Called on the main queue when `nextSweep` may have moved without a call from the app (a
+    /// banner's submission settled).
+    var sweepMoved: () -> Void = {}
+    private static let hintDismissed = "bannersHintDismissed"
 
+    var banners: Banners {
+        bannersDisabled ? .off(hint: !defaults.bool(forKey: Notifier.hintDismissed)) : .shown
+    }
+
+    /// Ask again whether macOS shows the app's banners (as the app comes to the front, the Mac
+    /// wakes, or the menu opens: System Settings may have changed it meanwhile).
     func refreshPermission() {
-        center?.getNotificationSettings { [weak self] settings in
-            let disabled = settings.authorizationStatus == .denied || settings.alertSetting == .disabled
-                || (settings.authorizationStatus == .authorized && settings.alertStyle == .none)
-            DispatchQueue.main.async { self?.bannersDisabled = disabled }
+        permission { [weak self] disabled in
+            DispatchQueue.main.async { self?.settle(bannersDisabled: disabled) }
         }
     }
 
-    init(defaults: UserDefaults = .standard, submit: Submit? = nil) {
+    private func settle(bannersDisabled disabled: Bool) {
+        let before = banners
+        bannersDisabled = disabled
+        // Turned on again: if they are turned off some later day, that is news once more.
+        if !disabled, defaults.object(forKey: Notifier.hintDismissed) != nil {
+            defaults.removeObject(forKey: Notifier.hintDismissed)
+        }
+        if banners != before { bannersChanged() }
+    }
+
+    /// The user read the menu bar's word that banners are off: it is not said again while they stay off.
+    func dismissBannersHint() {
+        guard banners == .off(hint: true) else { return }
+        defaults.set(true, forKey: Notifier.hintDismissed)
+        bannersChanged()
+    }
+
+    init(defaults: UserDefaults = .standard, submit: Submit? = nil, permission: Permission? = nil) {
         // A bare executable can read the stream and exercise handoffs without a notification center.
         let center = Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
         self.center = center
@@ -78,6 +123,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         self.submit = submit ?? { request, done in
             guard let center else { done(false); return }
             center.add(request) { error in DispatchQueue.main.async { done(error == nil) } }
+        }
+        self.permission = permission ?? { answer in
+            center?.getNotificationSettings { settings in
+                answer(settings.authorizationStatus == .denied || settings.alertSetting == .disabled
+                    || (settings.authorizationStatus == .authorized && settings.alertStyle == .none))
+            }
         }
         notified = Set(defaults.stringArray(forKey: "notifiedInbox") ?? [])
         receipts = TurnReceipts(saved: defaults.dictionary(forKey: "recentNotificationTurns"))
@@ -87,6 +138,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func start() {
         guard let center else { return }
         center.delegate = self
+        center.setNotificationCategories(Notifier.categories())
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in self?.refreshPermission() }
+    }
+
+    /// The banners' buttons, by category.
+    static func categories() -> Set<UNNotificationCategory> {
         let approval = UNNotificationCategory(
             identifier: Category.approval,
             actions: [
@@ -109,8 +166,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 UNNotificationAction(identifier: ActionID.refuse, title: Words.refuse, options: [.destructive]),
             ],
             intentIdentifiers: [], options: [])
-        center.setNotificationCategories([approval, join, joinBrowser])
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in self?.refreshPermission() }
+        // Deciding needs the page (its choices, or the user's own words), so the button brings
+        // the app forward instead of answering from the banner.
+        let decision = UNNotificationCategory(
+            identifier: Category.decision,
+            actions: [UNNotificationAction(identifier: ActionID.decide, title: Words.decide, options: [.foreground])],
+            intentIdentifiers: [], options: [])
+        return [approval, join, joinBrowser, decision]
     }
 
     /// A new stream starts its own grace period for vanished inbox items.
@@ -137,6 +199,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let before = notified
         notified.subtract(gone)
         saveNotified(ifChangedFrom: before)
+    }
+
+    /// When `sweep` next has something to forget, for the app's one timer; nil while nothing
+    /// is missing. An item whose submission is under way is left to that submission's answer.
+    var nextSweep: Date? {
+        missingSince.filter { !submittingInbox.contains($0.key) }.values.min()?.addingTimeInterval(Notifier.goneAfter)
     }
 
     /// Keep `notified` across launches, written only when it changed: `now` runs on every home
@@ -206,7 +274,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         if receipts != before { defaults.set(receipts.saved, forKey: "recentNotificationTurns") }
         guard !userIsLooking() else { return }
         for turn in fresh {
-            post(key: "turn:\(turn.id)", title: Words.lucia, body: turn.reply, info: ["path": "/?turn=\(queryPart(turn.id))"])
+            post(key: "turn:\(turn.id)", title: Words.lucia, body: turn.reply, info: ["path": "/?turn=\(queryPart(turn.id))"],
+                 category: turn.decision ? Category.decision : nil)
         }
     }
 
@@ -228,6 +297,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 self.saveNotified(ifChangedFrom: before)
             }
             self.sweep()
+            self.sweepMoved()
         }
     }
 
@@ -289,10 +359,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
+        let identifier = response.actionIdentifier
+        DispatchQueue.main.async { self.respond(identifier, info: info, done: completionHandler) }
+    }
+
+    /// What a banner's click or button does, on the main queue: an answer is sent to the board;
+    /// a click, or 去拍板, opens the window at the banner's item. `done` once it is over.
+    func respond(_ identifier: String, info: [AnyHashable: Any], done: @escaping () -> Void) {
         let id = info["id"] as? String ?? ""
         let code = info["code"] as? String ?? ""
         let action: BoardAction?
-        switch response.actionIdentifier {
+        switch identifier {
         case ActionID.approve: action = .approve(id: id)
         case ActionID.deny: action = .deny(id: id)
         case ActionID.admitPersonal: action = .admit(code: code, execOnly: false)
@@ -300,24 +377,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         case ActionID.refuse: action = .refuse(code: code)
         default: action = nil
         }
-        DispatchQueue.main.async {
-            guard let action else {
-                if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-                    self.open(info["path"] as? String ?? "/")
-                }
-                completionHandler()
-                return
+        guard let action else {
+            if identifier == UNNotificationDefaultActionIdentifier || identifier == ActionID.decide {
+                open(info["path"] as? String ?? "/")
             }
-            self.answering += 1
-            self.send(action) { ok, message in
-                self.answering -= 1
-                // Said only when it did not work: the banner going is the answer otherwise.
-                if !ok {
-                    self.post(key: "answer:\(UUID().uuidString)", title: Words.answerFailed,
-                              body: message, info: ["path": info["path"] as? String ?? "/", "handed": true])
-                }
-                completionHandler()
+            return done()
+        }
+        answering += 1
+        send(action) { ok, message in
+            self.answering -= 1
+            // Said only when it did not work: the banner going is the answer otherwise.
+            if !ok {
+                self.post(key: "answer:\(UUID().uuidString)", title: Words.answerFailed,
+                          body: message, info: ["path": info["path"] as? String ?? "/", "handed": true])
             }
+            done()
         }
     }
 }

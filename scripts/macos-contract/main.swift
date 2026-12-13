@@ -3,6 +3,7 @@
 // types and the page are held to (decision D123). Built and run by scripts/check-macos-contract.sh;
 // it lives outside apps/macos so the app's own build never compiles it.
 import Foundation
+import UserNotifications
 
 var failures: [String] = []
 func check(_ ok: Bool, _ what: @autoclosure () -> String) {
@@ -259,6 +260,123 @@ func checkInboxSubmissions() {
           "relaunch and foreground snapshots preserve accepted and visible keys")
 }
 checkInboxSubmissions()
+
+/// Lucia asks the user to decide exactly where the board's inbox says so (`open_decisions`): a
+/// proactive turn whose stimulus offers choices or asks a question.
+func checkDecisions() {
+    let turns = examples("ChatTurn")
+    for turn in turns {
+        guard let entry = ChatTurnEntry(turn) else { continue }
+        let stimulus = turn["stimulus"] as? [String: Any]
+        let choices = stimulus?["choices"] as? [Any] ?? []
+        let asked = (stimulus?["askUser"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = turn["origin"] as? String == "principalStimulus" && (!choices.isEmpty || !asked.isEmpty)
+        check(entry.decision == expected, "ChatTurn \(turn["turnId"] ?? "?"): the app reads decision \(entry.decision)")
+    }
+    check(turns.contains { ChatTurnEntry($0)?.decision == true }, "no ChatTurn of the fixture asks for a decision")
+    func turn(_ origin: String, _ stimulus: [String: Any]?) -> ChatTurnEntry? {
+        var turn: [String: Any] = ["turnId": "c-9", "origin": origin, "skipped": false, "replyText": "Ready"]
+        turn["stimulus"] = stimulus
+        return ChatTurnEntry(turn)
+    }
+    check(turn("principalStimulus", ["askUser": "Merge it now?", "choices": []])?.decision == true, "a question alone is a decision")
+    check(turn("principalStimulus", ["choices": [["label": "Merge"]]])?.decision == true, "choices alone are a decision")
+    check(turn("principalStimulus", ["askUser": "  \n", "choices": []])?.decision == false, "a blank question is no decision")
+    check(turn("principalStimulus", nil)?.decision == false, "a report is no decision")
+    check(turn("userSay", ["choices": [["label": "Merge"]]])?.decision == false, "only Lucia's own turns ask")
+}
+checkDecisions()
+
+/// A decision's banner carries 去拍板, which opens the window at the turn as a click does; other
+/// banners keep their buttons; nothing is answered from a decision's banner.
+func checkDecisionBanners() {
+    let categories = Notifier.categories()
+    check(Set(categories.map(\.identifier)) == [Category.approval, Category.join, Category.joinBrowser, Category.decision],
+          "the banners' categories: \(categories.map(\.identifier))")
+    let decide = categories.first { $0.identifier == Category.decision }?.actions ?? []
+    check(decide.count == 1 && decide.first?.identifier == ActionID.decide && decide.first?.title == Words.decide
+          && decide.first?.options.contains(.foreground) == true, "the decision banner's one button is 去拍板, which brings the app forward")
+
+    let suite = "nypi-test-" + UUID().uuidString
+    guard let prefs = UserDefaults(suiteName: suite) else { return failures.append("no defaults suite") }
+    defer { prefs.removePersistentDomain(forName: suite) }
+    var posted: [String: String] = [:]
+    let notifier = Notifier(defaults: prefs, submit: { request, done in
+        posted[request.identifier] = request.content.categoryIdentifier
+        done(true)
+    })
+    func proactive(_ id: String, _ stimulus: [String: Any]?) -> [String: Any] {
+        var turn: [String: Any] = ["turnId": id, "at": "2026-01-01T10:00:0\(id.count)Z", "origin": "principalStimulus",
+                                   "skipped": false, "replyText": "Ready"]
+        turn["stimulus"] = stimulus
+        return turn
+    }
+    notifier.chat(["turns": []])
+    notifier.changed(["turns": [proactive("c-9", ["askUser": "Merge it now?", "choices": []]), proactive("c-10", nil)]])
+    check(posted == ["turn:c-9": Category.decision, "turn:c-10": ""], "decision banners carry 去拍板 and only they do: \(posted)")
+    notifier.changed(["turns": [proactive("c-9", ["askUser": "Merge it now?", "choices": []])]])
+    check(posted.count == 2, "a decision's turn is not posted twice")
+
+    var opened: [String] = []
+    var sent = 0
+    notifier.open = { opened.append($0) }
+    notifier.send = { _, done in sent += 1; done(true, "") }
+    var finished = 0
+    notifier.respond(ActionID.decide, info: ["path": "/?turn=c-9"]) { finished += 1 }
+    notifier.respond(UNNotificationDefaultActionIdentifier, info: ["path": "/?turn=c-10"]) { finished += 1 }
+    notifier.respond(UNNotificationDismissActionIdentifier, info: ["path": "/?turn=c-11"]) { finished += 1 }
+    check(opened == ["/?turn=c-9", "/?turn=c-10"] && sent == 0 && finished == 3,
+          "去拍板 and a click open the turn, sending nothing: \(opened)")
+    notifier.respond(ActionID.approve, info: ["id": "ap-1", "path": "/?approval=ap-1"]) { finished += 1 }
+    check(sent == 1 && finished == 4 && opened.count == 2, "an approval's button answers from the banner")
+}
+checkDecisionBanners()
+
+/// Whether banners are off is told on the main queue when it changes, and the menu bar's word
+/// about it is said once: dismissed, it stays quiet while they stay off, and comes back only after
+/// they were on again.
+func checkBannersOff() {
+    let suite = "nypi-test-" + UUID().uuidString
+    guard let prefs = UserDefaults(suiteName: suite) else { return failures.append("no defaults suite") }
+    defer { prefs.removePersistentDomain(forName: suite) }
+    var off = true
+    let notifier = Notifier(defaults: prefs, submit: { _, done in done(false) }, permission: { answer in
+        let value = off
+        DispatchQueue.global().async { answer(value) }
+    })
+    var told: [Banners] = []
+    notifier.bannersChanged = {
+        check(Thread.isMainThread, "banners are told on the main queue")
+        told.append(notifier.banners)
+    }
+    func refresh() {
+        let before = told.count
+        notifier.refreshPermission()
+        let deadline = Date().addingTimeInterval(2)
+        while told.count == before && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+    check(notifier.banners == .shown && !notifier.bannersDisabled, "banners are taken as shown until macOS says")
+    refresh()
+    check(notifier.bannersDisabled && told == [.off(hint: true)], "banners turned off are told at once: \(told)")
+    refresh()
+    check(told == [.off(hint: true)], "the same answer again tells nothing")
+    notifier.dismissBannersHint()
+    check(told == [.off(hint: true), .off(hint: false)], "the hint, dismissed, is told gone")
+    notifier.dismissBannersHint()
+    let relaunched = Notifier(defaults: prefs, submit: { _, done in done(false) }, permission: { $0(true) })
+    var relaunchedTold = 0
+    relaunched.bannersChanged = { relaunchedTold += 1 }
+    relaunched.refreshPermission()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(relaunched.banners == .off(hint: false) && relaunchedTold == 1, "a dismissed hint stays dismissed across launches")
+    off = false
+    refresh()
+    check(told.last == .shown && told.count == 3, "banners turned on again are told: \(told)")
+    off = true
+    refresh()
+    check(told.last == .off(hint: true), "turned off again after being on, the hint is said once more")
+}
+checkBannersOff()
 
 if failures.isEmpty {
     print("NyPi.app reads and writes the board's wire types as the golden fixture has them.")

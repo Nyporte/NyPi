@@ -16,6 +16,14 @@
 // pictures of the window blank and flash the canvas each time the window is uncovered. The native
 // views are a card on that canvas.
 //
+// A window closed for `releaseAfter` (two minutes) lets its web view go: loading stops, the
+// delegates are cut, and the view leaves the window, which ends WebKit's page process, its memory,
+// and the page's own live stream while the app lives in the menu bar. Opening the window again, or
+// a banner's or the menu's path, makes the view again from the same configuration, under the native
+// card and the drag strip, at the zoom it had, and loads the page it showed. A path asked for
+// (`pendingPath`) is kept until a page at it has loaded, through a cold start of the view, a board
+// that starts listening late, and a 401's sign-in again, so it is never lost to an earlier page.
+//
 // Out of sight is also what makes the page stop counting as somebody reading the board: its live
 // stream turns passive shortly after `document.visibilityState` becomes `hidden`, so the hub
 // sends its notices elsewhere. WebKit reports `hidden` on its own, within a frame, when the window
@@ -78,10 +86,39 @@ final class DragStrip: NSView {
 }
 
 final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    /// Runs `work` once after a delay; the closure it returns calls it off. A test fires it by hand.
+    typealias Later = (_ after: TimeInterval, _ work: @escaping () -> Void) -> () -> Void
+
+    /// A main-run-loop timer, in the common modes so that an open menu does not hold it back.
+    static let timer: Later = { after, work in
+        let timer = Timer(timeInterval: after, repeats: false) { _ in work() }
+        RunLoop.main.add(timer, forMode: .common)
+        return { timer.invalidate() }
+    }
+
     let window: NSWindow
-    private(set) var web: WKWebView
+    /// The page's view: made when the board is shown, let go while the window stays closed.
+    private(set) var web: WKWebView?
+    /// What every web view of the window is made from (WebKit copies it for each).
+    private let configuration: WKWebViewConfiguration
+    private let content = NSView()
     private let native = NSView()
     private let strip = DragStrip()
+    private let releaseAfter: TimeInterval
+    private let later: Later
+    /// Calls off the release under way, while the window is closed.
+    private var cancelRelease: (() -> Void)?
+    /// The page's zoom, kept for the view made next.
+    private var zoomLevel: CGFloat = 1
+    /// The board, not a native view of the app's, is what the window is for now (its own wait
+    /// for a board that is late included).
+    private var onBoard = false
+    /// A path asked for that no page has finished loading yet.
+    private(set) var pendingPath: String?
+    /// Put the cursor in the message box once the page in flight has loaded.
+    private var focusWanted = false
+    /// Called when the window will try its board again (`boardRetryAt`), for the app to look then.
+    var retryScheduled: () -> Void = {}
     private weak var actions: WindowActions?
     /// Called when the window closes (the app then leaves the Dock).
     var closed: () -> Void = {}
@@ -89,12 +126,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// The address whose page has loaded, so its cookie is set: from then on this window goes there
     /// without the token (D133).
     private var signedIn: BoardAddress?
-    // The app's run-directory tick also drives retries, including a restart on the same port.
+    // The app looks again when a retry is due (`retryScheduled`), a restart on the same port included.
     private var retryAfter: Date?
     private var retryDelay: TimeInterval = 0.5
     private var boardPath = "/"
     private var navigationInFlight: WKNavigation?
     var boardRetryDue: Bool { retryAfter.map { Date() >= $0 } ?? false }
+    var boardRetryAt: Date? { retryAfter }
     private var lastRetry = Date.distantPast
     private var log: NSTextView?
     /// The card's column, where buttons are added after a command.
@@ -107,13 +145,16 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// How wide the native card's text runs.
     private let measure: CGFloat = 440
 
-    init(actions: WindowActions, dataStore: WKWebsiteDataStore = .default()) {
+    /// `releaseAfter`: how long the window stays closed before its web view goes; `later` waits.
+    init(actions: WindowActions, dataStore: WKWebsiteDataStore = .default(),
+         releaseAfter: TimeInterval = 120, later: @escaping Later = MainWindow.timer) {
         self.actions = actions
-        let configuration = WKWebViewConfiguration()
+        self.releaseAfter = releaseAfter
+        self.later = later
+        configuration = WKWebViewConfiguration()
         // The page tells it runs in the app by this (decision D102: it adds `body.in-app`).
         configuration.applicationNameForUserAgent = "NyPiApp/\(appVersion)"
         configuration.websiteDataStore = dataStore
-        web = WKWebView(frame: .zero, configuration: configuration)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
@@ -133,22 +174,10 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("NyPiMainWindow")
         window.delegate = self
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        web.allowsBackForwardNavigationGestures = true
-        web.underPageBackgroundColor = Palette.canvas
-        let content = NSView()
         window.contentView = content
-        for view in [web, native] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
-            NSLayoutConstraint.activate([
-                view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                view.topAnchor.constraint(equalTo: content.topAnchor),
-                view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            ])
-        }
+        native.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(native)
+        fill(native)
         // Above the page: the window always moves by its top strip, leaving the right corner clear
         // for the narrow mobile bar's settings link when the window is resized below 900pt.
         strip.translatesAutoresizingMaskIntoConstraints = false
@@ -160,28 +189,144 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             strip.topAnchor.constraint(equalTo: content.topAnchor),
             strip.heightAnchor.constraint(equalToConstant: titlebar),
         ])
-        web.isHidden = true
         native.isHidden = true
         if window.frame.origin == .zero { window.center() }
+    }
+
+    deinit { cancelRelease?() }
+
+    private func fill(_ view: NSView) {
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            view.topAnchor.constraint(equalTo: content.topAnchor),
+            view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
+    }
+
+    /// The web view, made now if there is none. It goes under the native card and the drag strip,
+    /// so the title bar still moves the window, and starts hidden, signed out, at the kept zoom.
+    @discardableResult
+    private func makeWeb() -> WKWebView {
+        if let web { return web }
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.allowsBackForwardNavigationGestures = true
+        web.underPageBackgroundColor = Palette.canvas
+        web.pageZoom = zoomLevel
+        web.isHidden = true
+        web.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(web, positioned: .below, relativeTo: native)
+        fill(web)
+        self.web = web
+        // A new view has no page yet, and WebKit may have ended the networking process that held
+        // the board's session cookie with the last one: it signs in through the token link again.
+        signedIn = nil
+        pageLoaded = false
+        navigationInFlight = nil
+        // Made while the window is closed (a command that ended after it closed): it goes again.
+        if !window.isVisible { scheduleRelease() }
+        return web
     }
 
     var isVisible: Bool { window.isVisible && !window.isMiniaturized }
 
     func windowWillClose(_ notification: Notification) {
+        if let url = web?.url { rememberBoardPath(url) }
+        // The message box is wanted for a window being used; one opened again is asked again.
+        focusWanted = false
         closed()
+        scheduleRelease()
         DispatchQueue.main.async { [weak self] in self?.updatePage() }
     }
 
     func windowDidMiniaturize(_ notification: Notification) { updatePage() }
-    func windowDidDeminiaturize(_ notification: Notification) { updatePage() }
-    func windowDidBecomeKey(_ notification: Notification) { updatePage() }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        revive()
+        updatePage()
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        revive()
+        updatePage()
+    }
+
+    private func scheduleRelease() {
+        cancelRelease?()
+        cancelRelease = later(releaseAfter) { [weak self] in
+            self?.cancelRelease = nil
+            self?.release()
+        }
+    }
+
+    /// Call off a release under way: the window is open again.
+    private func keep() {
+        cancelRelease?()
+        cancelRelease = nil
+    }
+
+    /// Let the web view go, unless the window opened again while the release waited (a reopen
+    /// calls it off, but a timer already due may still run). The page's place is kept.
+    private func release() {
+        guard !isVisible, let web else { return }
+        if let url = web.url { rememberBoardPath(url) }
+        // Stopped and cut off first: WebKit calls no delegate of a view this window let go.
+        web.stopLoading()
+        web.navigationDelegate = nil
+        web.uiDelegate = nil
+        web.removeFromSuperview()
+        self.web = nil
+        navigationInFlight = nil
+        pageLoaded = false
+        retryAfter = nil
+        focusWanted = false
+    }
+
+    /// Where the board serves now (nil: none, or the window is not for a board now), told while
+    /// the window holds no page. A board gone lets the window's board go, so that opening the
+    /// window makes no page for it; one that moved is where the page made next goes. The path
+    /// asked for stays. With a page, `show(board:)` and the native views say what changed.
+    func follow(board: BoardAddress?) {
+        guard web == nil, onBoard else { return }
+        guard let board else {
+            // The address goes too: a hub that comes back on the same port with the same token
+            // (`run/board.token` outlives a restart) is then a new board to the app, which shows it.
+            onBoard = false
+            address = nil
+            retryAfter = nil
+            return
+        }
+        if address != board {
+            address = board
+            retryDelay = 0.5
+            retryAfter = nil
+        }
+    }
+
+    /// The window is open again: no release, and a page that was let go is loaded again.
+    private func revive() {
+        keep()
+        guard onBoard, web == nil, let address else { return }
+        show(board: address)
+    }
+
+    /// Bring the window forward at `path` (every way the app opens it comes here). A page let go
+    /// is made again once, at the path: the path is set before the window comes forward, since
+    /// becoming key revives the page too.
+    func open(path: String? = nil) {
+        keep()
+        let kept = web != nil
+        if let path { pendingPath = path }
+        window.makeKeyAndOrderFront(nil)
+        if kept, let path { navigate(path) } else { revive() }
+    }
 
     /// Show the page only when it is what the window shows, it has loaded, and the window is open
     /// and not in the Dock (covered is still open: see the top of this file); native views show
     /// when the page is not what the window shows.
     private func updatePage() {
         let open = window.isVisible && !window.isMiniaturized
-        web.isHidden = !(showingPage && pageLoaded && open)
+        web?.isHidden = !(showingPage && pageLoaded && open)
         native.isHidden = showingPage
     }
 
@@ -193,11 +338,17 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigation === navigationInFlight, let url = webView.url, isBoard(url) else { return }
         rememberBoardPath(url)
+        // The load that finished is the one that went to the path asked for.
+        pendingPath = nil
         signedIn = address
         retryAfter = nil
         retryDelay = 0.5
         pageLoaded = true
         showPage()
+        if focusWanted {
+            focusWanted = false
+            focus(webView)
+        }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -211,9 +362,10 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         if failure.domain == NSURLErrorDomain,
            [NSURLErrorCannotConnectToHost, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost,
             NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost].contains(failure.code) {
-            showLoading(Words.startingNyPi)
+            loading(Words.startingNyPi)
             retryAfter = Date().addingTimeInterval(retryDelay)
             retryDelay = min(4, retryDelay * 2)
+            retryScheduled()
         } else {
             pageLoaded = true
             showPage()
@@ -245,25 +397,36 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// through the token link; later ones by the cookie it set. A cookie the board no longer takes
     /// is answered with a 401, which goes through the link once more.
     func show(board: BoardAddress, path: String? = nil) {
+        if let path { pendingPath = path }
         let changed = address != board
         let retry = retryAfter != nil
+        let made = web == nil
+        let web = makeWeb()
         let returning = !showingPage && navigationInFlight == nil
-        if let path { boardPath = path }
+        onBoard = true
         address = board
         if changed { retryDelay = 0.5 }
         retryAfter = nil
-        if changed || retry || returning || path != nil || web.url == nil {
-            if !pageLoaded && !retry { showLoading(Words.startingNyPi) }
-            if let link = target(board, boardPath) {
-                // The endpoint is local. Bound WebKit's own wait as well as the retry delay.
-                navigationInFlight = web.load(URLRequest(url: link, timeoutInterval: 4))
-            }
+        if changed || retry || returning || made || path != nil || web.url == nil {
+            if !pageLoaded && !retry { loading(Words.startingNyPi) }
+            load(board)
         }
     }
 
+    /// Go to `path` once the board shows; at once when it already does.
     func navigate(_ path: String) {
-        guard let address else { return }
+        pendingPath = path
+        guard onBoard, let address else { return }
         show(board: address, path: path)
+    }
+
+    /// Where the next load goes: the path asked for, else the page the window last showed.
+    private var route: String { pendingPath ?? boardPath }
+
+    private func load(_ board: BoardAddress) {
+        guard let web, let link = target(board, route) else { return }
+        // The endpoint is local. Bound WebKit's own wait as well as the retry delay.
+        navigationInFlight = web.load(URLRequest(url: link, timeoutInterval: 4))
     }
 
     /// Where `path` is loaded from: the token link until the board's cookie is set.
@@ -282,23 +445,45 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func reload() {
-        if let url = web.url { rememberBoardPath(url) }
-        if web.url == nil || retryAfter != nil {
-            if let address { show(board: address) }
-        } else {
-            navigationInFlight = web.reload()
+        // A page let go is loaded when the window opens, not behind its back.
+        if web == nil && !isVisible { return }
+        // No page to reload (none yet, or one that failed), or a path still asked for: the board
+        // is loaded at the route instead.
+        guard let web, let url = web.url, retryAfter == nil, pendingPath == nil else {
+            if onBoard, let address { show(board: address, path: pendingPath) }
+            return
         }
+        rememberBoardPath(url)
+        navigationInFlight = web.reload()
     }
 
     func zoom(by factor: CGFloat?) {
-        guard let factor else { web.pageZoom = 1; return }
-        web.pageZoom = min(3, max(0.5, web.pageZoom * factor))
+        zoomLevel = factor.map { min(3, max(0.5, zoomLevel * $0)) } ?? 1
+        web?.pageZoom = zoomLevel
     }
 
-    /// Put the cursor in the page's message box, for the menu's 新消息.
+    /// Put the cursor in the page's message box, for the menu's 新消息; once the page in flight
+    /// has loaded, when one is. The page draws its box after it loads, so the script waits for it
+    /// a few seconds.
     func focusComposer() {
+        guard let web, pageLoaded, pendingPath == nil, !web.isLoading else {
+            focusWanted = true
+            return
+        }
+        focus(web)
+    }
+
+    private func focus(_ web: WKWebView) {
         window.makeFirstResponder(web)
-        web.evaluateJavaScript("(document.querySelector('textarea') || document.querySelector('input[type=text]'))?.focus()")
+        web.evaluateJavaScript("""
+            (() => {
+              const box = () => document.querySelector('textarea') || document.querySelector('input[type=text]');
+              if (box()) return box().focus();
+              const watch = new MutationObserver(() => { if (box()) { watch.disconnect(); box().focus(); } });
+              watch.observe(document.documentElement, { childList: true, subtree: true });
+              setTimeout(() => watch.disconnect(), 5000);
+            })()
+            """)
     }
 
     private func isBoard(_ url: URL) -> Bool {
@@ -342,11 +527,20 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             lastRetry = Date()
             decisionHandler(.cancel)
             rememberBoardPath(url)
-            // Without a board serving now, the app's next look at `run/` shows the page again.
-            guard let fresh = actions?.reloadState() else { return }
+            guard let fresh = actions?.reloadState() else {
+                // No board serves now: the refused load is over, and the window waits at the path
+                // still asked for, signing in again when it tries once more or the app's next look
+                // at `run/` shows a board.
+                signedIn = nil
+                loading(Words.startingNyPi)
+                retryAfter = Date().addingTimeInterval(retryDelay)
+                retryDelay = min(4, retryDelay * 2)
+                retryScheduled()
+                return
+            }
             address = fresh
             signedIn = nil
-            if let link = fresh.link(boardPath) { navigationInFlight = webView.load(URLRequest(url: link, timeoutInterval: 4)) }
+            if let link = fresh.link(route) { navigationInFlight = webView.load(URLRequest(url: link, timeoutInterval: 4)) }
             return
         }
         decisionHandler(.allow)
@@ -416,7 +610,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     /// Show `views` in a card in the middle of the window, top to bottom, aligned at the left.
-    private func present(_ views: [NSView]) {
+    /// `board`: the card is the board's own wait (a retry); otherwise the app shows a view of its
+    /// own and the board is no longer what the window is for.
+    private func present(_ views: [NSView], board: Bool = false) {
+        if !board {
+            onBoard = false
+            focusWanted = false
+        }
         showingPage = false
         pageLoaded = false
         navigationInFlight = nil
@@ -492,14 +692,19 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         return view
     }
 
+    /// The app waits for a board that does not serve yet.
     func showLoading(_ message: String, detail: String = "") {
+        loading(message, detail: detail, board: false)
+    }
+
+    private func loading(_ message: String, detail: String = "", board: Bool = true) {
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.startAnimation(nil)
         var views: [NSView] = [icon(), row([spinner, label(message, size: 15, weight: .semibold)])]
         if !detail.isEmpty { views.append(label(detail, secondary: true)) }
-        present(views)
+        present(views, board: board)
     }
 
     func showSetup() {

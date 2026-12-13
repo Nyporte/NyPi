@@ -1,7 +1,12 @@
 // NyPi.app's menu-bar item (decision D103): always there, window open or not. Its icon is the
 // mark as a template image, with the spark-coloured dot when something waits on the user, and
 // its menu says what this Mac is, how many devices are linked, and what waits, beside the app's
-// commands.
+// commands. When macOS shows no banners from the app, the tooltip, the accessibility label, and a
+// short block at the top of the menu say so once, with a way to System Settings and 知道了; after
+// that only the quiet settings link stays in the menu, and it all goes when banners are back.
+//
+// The app tells the item what it shows at every look, most often the same as before: the button is
+// painted again only when what it shows changed, since each change makes the menu bar redraw.
 import AppKit
 
 /// What the menu acts on; the app's delegate does it.
@@ -13,16 +18,28 @@ protocol StatusActions: AnyObject {
     func closeWindow()
     func quitMenuBar()
     func stopServices()
+    func dismissBannersHint()
+    /// The menu opens: a moment to ask macOS again whether it shows the app's banners.
+    func menuOpened()
     var hotKeyOn: Bool { get }
     var windowVisible: Bool { get }
 }
 
+/// What the menu-bar button shows.
+struct StatusLook: Equatable {
+    var attention = false
+    var bannersHint = false
+    var label: String { Words.statusLabel(attention: attention, bannersHint: bannersHint) }
+    var tip: String { Words.statusTip(bannersHint: bannersHint) }
+}
+
 final class StatusItem: NSObject, NSMenuDelegate {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private weak var actions: StatusActions?
     private var summary: [String] = ["NyPi"]
-    private var bannersDisabled = false
-    private var attention = false
+    private var banners = Banners.shown
+    /// What the button shows now; nil before it was first painted.
+    private(set) var shown: StatusLook?
 
     /// The attention dot, as fractions of the icon's square (y down): it lights up the central
     /// spark of the mark; scripts/make-icon.swift leaves that centre transparent in
@@ -36,16 +53,26 @@ final class StatusItem: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         item.menu = menu
-        item.button?.toolTip = "NyPi"
-        update(summary: summary, attention: false)
+        update(summary: summary, attention: false, banners: .shown)
     }
 
-    func update(summary: [String], attention: Bool, bannersDisabled: Bool = false) {
-        self.bannersDisabled = bannersDisabled
+    /// Take what the item shows; the button is painted only when its look changed. Returns
+    /// whether anything changed (the menu's words are read as it opens).
+    @discardableResult
+    func update(summary: [String], attention: Bool, banners: Banners) -> Bool {
+        let look = StatusLook(attention: attention, bannersHint: banners == .off(hint: true))
+        let changed = look != shown || summary != self.summary || banners != self.banners
         self.summary = summary
-        self.attention = attention
-        item.button?.image = attention ? StatusItem.attentionImage : StatusItem.plainImage
-        item.button?.setAccessibilityLabel(attention ? Words.attentionLabel : "NyPi")
+        self.banners = banners
+        guard look != shown else { return changed }
+        if look.attention != shown?.attention {
+            item.button?.image = look.attention ? StatusItem.attentionImage : StatusItem.plainImage
+        }
+        // Each told only when it changed: attention alone changes the label, not the tip.
+        if look.label != shown?.label { item.button?.setAccessibilityLabel(look.label) }
+        if look.tip != shown?.tip { item.button?.toolTip = look.tip }
+        shown = look
+        return changed
     }
 
     private static var plainImage: NSImage = {
@@ -78,6 +105,8 @@ final class StatusItem: NSObject, NSMenuDelegate {
 
     // MARK: NSMenuDelegate
 
+    func menuWillOpen(_ menu: NSMenu) { actions?.menuOpened() }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         for line in summary {
@@ -86,10 +115,17 @@ final class StatusItem: NSObject, NSMenuDelegate {
             menu.addItem(entry)
         }
         menu.addItem(.separator())
-        if bannersDisabled {
-            let status = NSMenuItem(title: Words.notificationsDisabled, action: nil, keyEquivalent: "")
+        switch banners {
+        case .shown:
+            break
+        case .off(hint: true):
+            let status = NSMenuItem(title: Words.bannersOffHint, action: nil, keyEquivalent: "")
             status.isEnabled = false
             menu.addItem(status)
+            add(menu, Words.openNotificationSettings, #selector(notificationSettings), "")
+            add(menu, Words.dismissHint, #selector(dismissBannersHint), "")
+            menu.addItem(.separator())
+        case .off(hint: false):
             add(menu, Words.enableNotifications, #selector(notificationSettings), "")
             menu.addItem(.separator())
         }
@@ -120,6 +156,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
         }
     }
 
+    @objc private func dismissBannersHint() { actions?.dismissBannersHint() }
     @objc private func open() { actions?.openWindow() }
     @objc private func newMessage() { actions?.newMessage() }
     @objc private func toggleHotKey() { actions?.toggleHotKey() }

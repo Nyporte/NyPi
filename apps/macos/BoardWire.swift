@@ -152,6 +152,9 @@ struct ChatTurnEntry {
     let proactive: Bool
     /// A stimulus the conversation had already covered: nothing was shown.
     let skipped: Bool
+    /// Lucia asks the user to decide: her stimulus offers choices or asks a question, the test the
+    /// board makes for the inbox's decisions (`open_decisions` in nypi-board's records.rs).
+    let decision: Bool
 
     init?(_ turn: [String: Any]) {
         guard let id = turn["turnId"] as? String, let reply = turn["replyText"] as? String,
@@ -161,6 +164,10 @@ struct ChatTurnEntry {
         self.reply = reply
         proactive = origin == "principalStimulus"
         self.skipped = skipped
+        let stimulus = turn["stimulus"] as? [String: Any]
+        let choices = stimulus?["choices"] as? [Any] ?? []
+        let asked = (stimulus?["askUser"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        decision = proactive && (!choices.isEmpty || !asked.isEmpty)
     }
 }
 
