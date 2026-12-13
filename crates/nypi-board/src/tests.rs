@@ -800,7 +800,7 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
         assert_eq!(status, 200);
         assert!(header_of(&head, "set-cookie").is_none(), "{head}");
         assert_eq!(header_of(&head, "cache-control").as_deref(), Some("no-store"));
-        assert!(body.contains("action=\"/pair?next=/\"") && body.contains("Request access"), "{body}");
+        assert!(body.contains("action=\"/pair?next=/\"") && body.contains("申请访问"), "{body}");
         let (status, head, body) = public_request(&board, "HEAD / HTTP/1.1").await;
         assert_eq!(status, 200);
         assert!(header_of(&head, "set-cookie").is_none() && body.is_empty(), "{head}{body}");
@@ -850,6 +850,80 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     let (status, head, _) = public_request(&board, &with("GET /chat?activation=a-1 HTTP/1.1")).await;
     assert_eq!((status, header_of(&head, "location").as_deref()), (303, Some("/chat?activation=a-1")));
     assert_eq!(public_request(&board, &with("GET /api/now HTTP/1.1")).await.0, 200);
+}
+
+/// DESIGN-5: every page a browser gets before it is admitted, and the page that says the board's
+/// own is not built, speak the board's language (`<html lang=zh-CN>`, a viewport for a phone)
+/// and hold nothing the Content-Security-Policy refuses: no `<style>` and no `<script>`, only
+/// inline `style` attributes. Routes, statuses, the form, and the CSP itself are as they were.
+#[tokio::test]
+async fn the_entrys_pages_speak_chinese_and_need_no_style_or_script() {
+    use nypi_mesh::pairing::{self, JoinAnswer};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    let page_like = |status: u16, head: &str, body: &str, words: &str| {
+        assert!(body.starts_with("<!doctype html><html lang=zh-CN>"), "{status}: {body}");
+        assert!(body.contains("name=viewport") && body.contains("<title>NyPi 看板</title>"), "{body}");
+        assert!(body.contains(words), "{status}: {body}");
+        let lower = body.to_ascii_lowercase();
+        assert!(!lower.contains("<style") && !lower.contains("<script"), "{body}");
+        let csp = header_of(head, "content-security-policy").expect("the page has the CSP");
+        assert!(
+            csp.contains("style-src 'self'; style-src-attr 'unsafe-inline'") && !csp.contains("unsafe-eval"),
+            "{csp}"
+        );
+        assert_eq!(header_of(head, "content-type").as_deref(), Some("text/html; charset=utf-8"));
+    };
+    // The gate page: one form, to the same route, with where the browser was going.
+    let (status, head, body) = public_request(&board, "GET /chat HTTP/1.1").await;
+    assert_eq!(status, 200);
+    page_like(status, &head, &body, "申请访问");
+    assert!(body.contains("<form method=post action=\"/pair?next=/chat\">"), "{body}");
+    // Asked from another site's page.
+    let (status, head, body) =
+        public_request(&board, "POST /pair?next=%2F HTTP/1.1\r\nSec-Fetch-Site: cross-site").await;
+    assert_eq!(status, 403);
+    page_like(status, &head, &body, "请求不是来自本页面");
+    // Asked: the waiting page shows the code and goes on by itself.
+    let (status, head, _) = public_request(&board, "POST /pair?next=%2F HTTP/1.1").await;
+    assert_eq!(status, 303);
+    let cookie = header_of(&head, "set-cookie").unwrap().split(';').next().unwrap().to_string();
+    let with = |line: &str| format!("{line}\r\nCookie: {cookie}");
+    let (status, head, body) = public_request(&board, &with("GET / HTTP/1.1")).await;
+    assert_eq!(status, 401);
+    page_like(status, &head, &body, "允许这个浏览器访问");
+    assert!(body.contains("<meta http-equiv=refresh content=3>") && body.contains("验证码"), "{body}");
+    // Refused: a page that says so, and the session's cookie taken back.
+    let code = pairing::pending(&paths)[0].code.clone();
+    pairing::answer(&paths, &code, JoinAnswer::Refuse).unwrap();
+    let (status, head, body) = public_request(&board, &with("GET / HTTP/1.1")).await;
+    assert_eq!(status, 403);
+    page_like(status, &head, &body, "未获准访问");
+    assert!(header_of(&head, "set-cookie").is_some_and(|set| set.contains("max-age=0")), "{head}");
+
+    // With no page built, the board's own page says so in the same words.
+    let bare = Board::new(paths.clone(), Host::bare(), TOKEN.into(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(start(bare, listener, None, stop.clone()));
+    let response = reqwest::Client::new()
+        .get(format!("{address}/"))
+        .header("cookie", format!("nypi_board={TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let head = format!(
+        "content-security-policy: {}\ncontent-type: {}",
+        response.headers()["content-security-policy"].to_str().unwrap(),
+        response.headers()["content-type"].to_str().unwrap()
+    );
+    let body = response.text().await.unwrap();
+    page_like(200, &head, &body, "看板页面尚未构建");
+    assert!(body.contains("<code>scripts/build-board.sh</code>"), "{body}");
+    stop.cancel();
 }
 
 /// D205: choosing paid native execution for Worker does not also choose it for a legacy
@@ -1594,7 +1668,7 @@ async fn pairing_is_asked_only_from_the_gate_page_itself() {
         let (status, head, body) = public_request(&board, &format!("{press}\r\n{refused}")).await;
         assert_eq!(status, 403, "{refused}");
         assert!(header_of(&head, "set-cookie").is_none(), "{refused}");
-        assert!(body.contains("Not from this page"), "{body}");
+        assert!(body.contains("请求不是来自本页面"), "{body}");
     }
     assert!(pairing::pending(&paths).is_empty(), "nothing was asked");
     assert!(!paths.join_requests().exists(), "and the day's count is untouched");
@@ -2305,8 +2379,14 @@ async fn a_failed_dismissal_keeps_its_card_and_the_previous_receipts() {
     let dismiss =
         || client.act(hello["csrf"].as_str().unwrap(), json!({ "action": "acknowledge", "key": "decision:c-new" }));
     let keys = |now: &Now| now.inbox.iter().map(InboxItem::key).collect::<Vec<_>>();
+    // P2-11: refused as what it is, with why, and the history as it was.
+    let refused_as_unsaved = |answer: &Value| {
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["outcome"]["code"], "dismissalFailed", "{answer}");
+        assert!(answer["detail"].as_str().is_some_and(|detail| !detail.is_empty()), "{answer}");
+    };
     let failed = dismiss().await;
-    assert_eq!(failed["ok"], false, "{failed}");
+    refused_as_unsaved(&failed);
     assert_eq!(std::fs::read(&file).unwrap(), b"interrupted write");
     let now: Now = client.json("/api/now").await;
     assert_eq!(keys(&now), ["alert:acknowledgements-read"]);
@@ -2318,7 +2398,13 @@ async fn a_failed_dismissal_keeps_its_card_and_the_previous_receipts() {
     let saved = file.with_extension("saved");
     std::fs::rename(&file, &saved).unwrap();
     std::fs::create_dir(&file).unwrap();
-    assert_eq!(dismiss().await["ok"], false, "a failed write must leave the action available");
+    let unwritable = dismiss().await;
+    refused_as_unsaved(&unwritable);
+    assert!(std::fs::metadata(&file).unwrap().is_dir(), "nothing was written in its place");
+    assert_eq!(std::fs::read(&saved).unwrap(), history, "the earlier receipt is intact");
+    client
+        .now_until("the card still waiting", |now| keys(now).iter().any(|key| key == "alert:acknowledgements-read"))
+        .await;
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&saved, &file).unwrap();
     assert_eq!(dismiss().await["ok"], true);
@@ -2833,4 +2919,440 @@ async fn brain_memory_reports_storage_errors_even_after_a_successful_read() {
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(saved, path).unwrap();
     assert_eq!(counts().await, (1, 1));
+}
+
+/// Chat's turn `id` ended.
+fn chat_ended(id: &str) -> Report {
+    use nypi_core::flight::{FlightKey, Plane};
+    Report::Flight(FlightReport::Ended { key: FlightKey { plane: Plane::Chat, id: id.into() }, cancelled: false })
+}
+
+/// A question of Lucia's in chat's log, waiting for the user.
+fn question(id: &str) -> Value {
+    json!({ "turnId": id, "at": chrono::Utc::now().to_rfc3339(), "origin": "principalStimulus",
+        "replyText": "Which folder?", "stimulus": { "kind": "question", "askUser": "Which folder?" } })
+}
+
+/// The user's reply to `target` as chat's log keeps it, `pending` while it did not settle.
+fn reply(id: &str, target: &str, pending: bool) -> Value {
+    json!({ "turnId": id, "at": chrono::Utc::now().to_rfc3339(), "origin": "userSay", "userText": "The old one",
+        "replyText": "Noted.", "input": { "replyTo": target, "pending": pending } })
+}
+
+/// P2-12 (decisions D173, D174): a reply that went to Chat holds its question, so a second reply
+/// sent before Chat settled the first is refused as closed; it lets go once Chat records a turn
+/// addressed to it (answered, or pending, which leaves the question open for a retry), and once a
+/// turn for the user that began after it ended with nothing recorded (cut off before its record).
+/// A turn already in flight when the reply went is not taken for its own.
+#[test]
+fn a_reply_on_its_way_holds_its_question_until_chat_settles_it() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    let admitted = |target: &str| board.reply_admitted(target).unwrap();
+    append_line(&paths.chat_turns(), &question("c-q"));
+    board.claim_reply(admitted("c-q").expect("an open question"));
+    assert!(admitted("c-q").is_none(), "a second reply while the first is on its way");
+    // Interrupted, a lookup promised, or a handoff that failed: pending, and open for a retry.
+    append_line(&paths.chat_turns(), &reply("c-r1", "c-q", true));
+    board.claim_reply(admitted("c-q").expect("D174: answerable again"));
+    assert!(admitted("c-q").is_none(), "the retry is on its way");
+    append_line(&paths.chat_turns(), &reply("c-r2", "c-q", false));
+    assert!(admitted("c-q").is_none(), "answered: closed by the conversation itself");
+
+    append_line(&paths.chat_turns(), &question("c-cut"));
+    board.hub.apply(chat_began("before"));
+    board.claim_reply(admitted("c-cut").expect("open"));
+    board.hub.apply(chat_ended("before"));
+    assert!(admitted("c-cut").is_none(), "the turn in flight before the reply went is not its own");
+    board.hub.apply(chat_began("taken"));
+    assert!(admitted("c-cut").is_none(), "Chat is on it");
+    board.hub.apply(chat_ended("taken"));
+    let later = Instant::now() + REPLY_GRACE;
+    assert!(board.reply_admitted_at("c-cut", later).unwrap().is_some(), "ended with no record: open again");
+    board.claim_reply(admitted("c-cut").expect("open"));
+    board.acknowledge("decision:c-cut".into()).unwrap();
+    assert!(!board.replies.lock().unwrap().contains_key("c-cut"), "a dismissed question's claim goes with it");
+    assert!(admitted("c-cut").is_none(), "dismissed stays closed");
+}
+
+/// An ordinary message of the user's, as chat's log keeps it.
+fn said(id: &str) -> Value {
+    json!({ "turnId": id, "at": chrono::Utc::now().to_rfc3339(), "origin": "userSay", "userText": "Also this",
+        "replyText": "Sure.", "input": {} })
+}
+
+/// P2-12: Chat ends a turn's flight before it appends the turn to `chat/turns.jsonl`. In between,
+/// the reply it took is still held; the record, `pending` after an interrupted turn (decision
+/// D174), lets it go at once; and a turn that never writes one lets it go once `REPLY_GRACE`
+/// passed since it ended. No test waits: the instant is moved on.
+#[test]
+fn a_reply_is_held_between_its_turns_end_and_its_record() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    let admitted = |target: &str| board.reply_admitted(target).unwrap();
+    append_line(&paths.chat_turns(), &question("c-q"));
+    board.claim_reply(admitted("c-q").expect("an open question"));
+    board.hub.apply(chat_began("taken"));
+    board.hub.apply(chat_ended("taken"));
+    assert!(admitted("c-q").is_none(), "ended, its record not written yet: still on its way");
+    append_line(&paths.chat_turns(), &reply("turn-taken", "c-q", true));
+    board.claim_reply(admitted("c-q").expect("D174: recorded pending, open for a retry at once"));
+
+    board.hub.apply(chat_began("retry"));
+    board.hub.apply(chat_ended("retry"));
+    let just_after = Instant::now() + REPLY_GRACE / 2;
+    assert!(board.reply_admitted_at("c-q", just_after).unwrap().is_none(), "within the grace");
+    let after = Instant::now() + REPLY_GRACE;
+    assert!(board.reply_admitted_at("c-q", after).unwrap().is_some(), "no record ever came: cut off");
+}
+
+/// P2-12: messages queued ahead of a reply (an ordinary message, a reply to another question)
+/// run first; each ends and records its own turn while the reply still waits in Chat's queue, and
+/// none of them lets the reply's claim go. The reply's own turn, cut off before its record, does.
+#[test]
+fn turns_queued_ahead_of_a_reply_do_not_let_its_claim_go() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let board = Board::new(paths.clone(), test_host(), TOKEN.into(), None);
+    let admitted = |target: &str| board.reply_admitted(target).unwrap();
+    let later = || Instant::now() + REPLY_GRACE * 2;
+    append_line(&paths.chat_turns(), &question("c-q1"));
+    append_line(&paths.chat_turns(), &question("c-q2"));
+    // An ordinary message in flight, then a reply to c-q1 and one to c-q2 queued behind it.
+    board.hub.apply(chat_began("message"));
+    board.claim_reply(admitted("c-q1").expect("open"));
+    board.claim_reply(admitted("c-q2").expect("open"));
+    board.hub.apply(chat_ended("message"));
+    append_line(&paths.chat_turns(), &said("turn-message"));
+    assert!(board.reply_admitted_at("c-q2", later()).unwrap().is_none(), "the message was not the reply");
+
+    // Another ordinary message queued after the claims, and recorded.
+    board.hub.apply(chat_began("again"));
+    board.hub.apply(chat_ended("again"));
+    append_line(&paths.chat_turns(), &said("turn-again"));
+    assert!(board.reply_admitted_at("c-q2", later()).unwrap().is_none(), "nor a message after it");
+
+    board.hub.apply(chat_began("q1"));
+    board.hub.apply(chat_ended("q1"));
+    assert!(admitted("c-q2").is_none(), "c-q1's turn just ended, its record on its way");
+    append_line(&paths.chat_turns(), &reply("turn-q1", "c-q1", false));
+    assert!(board.reply_admitted_at("c-q1", later()).unwrap().is_none(), "c-q1 answered");
+    assert!(board.reply_admitted_at("c-q2", later()).unwrap().is_none(), "c-q2 still waits in Chat's queue");
+
+    board.hub.apply(chat_began("q2"));
+    board.hub.apply(chat_ended("q2"));
+    assert!(admitted("c-q2").is_none(), "just ended");
+    assert!(board.reply_admitted_at("c-q2", later()).unwrap().is_some(), "c-q2's turn ended with no record");
+}
+
+/// PERF-4b: a change the hub holds in memory alone (no file the home screen is read from moves)
+/// leaves the home screen published not current from the moment it is said until a read that
+/// began after it is published: a stream that opens while that read is under way waits for one
+/// of its own. A change said while a read is under way leaves it not current for the next reader.
+#[test]
+fn a_home_screen_read_under_way_is_current_only_once_published() {
+    let hub = Hub::default();
+    assert!(!hub.now_is_current(), "nothing published yet");
+    let read = hub.now_reading();
+    hub.now_published(read);
+    assert!(hub.now_is_current());
+
+    hub.apply(Report::Left { run: 7 });
+    assert!(!hub.now_is_current(), "an in-memory change said");
+    let read = hub.now_reading();
+    assert!(!hub.now_is_current(), "read, not yet published");
+    hub.now_published(read);
+    assert!(hub.now_is_current(), "published");
+
+    let read = hub.now_reading();
+    hub.apply(Report::Left { run: 8 });
+    hub.now_published(read);
+    assert!(!hub.now_is_current(), "a change said while it was read is not in it");
+    let read = hub.now_reading();
+    hub.now_published(read);
+    assert!(hub.now_is_current());
+}
+
+/// PERF-4b: `refresh_now` marks the home screen current only after it published it.
+#[tokio::test]
+async fn a_refresh_marks_the_home_screen_current_once_it_is_published() {
+    let home = tempfile::tempdir().unwrap();
+    let board = Board::new(Paths { home: home.path().into() }, test_host(), TOKEN.into(), None);
+    board.hub.apply(Report::Left { run: 3 });
+    assert!(!board.hub.now_is_current());
+    refresh_now(&board).await;
+    assert!(board.hub.now_is_current());
+}
+
+/// P2-12: replies racing to one question (two tabs, a double press) reach the hub's conversation
+/// once; the other is told the question is closed. A reply to a question answered already is
+/// refused the same way, and nothing of it reaches the conversation.
+#[tokio::test]
+async fn replies_racing_to_one_question_reach_the_conversation_once() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    nypi_vault::atomic::write_private(&home.path().join("run/board.token"), TOKEN.as_bytes()).unwrap();
+    append_line(&paths.chat_turns(), &question("c-done"));
+    append_line(&paths.chat_turns(), &reply("c-answered", "c-done", false));
+    append_line(&paths.chat_turns(), &question("c-q"));
+    let hosted = host(&paths, test_host(), true, 0).unwrap();
+    let network =
+        nypi_hub::daemon::Network { board: Some(hosted.clone()), ..nypi_hub::daemon::Network::direct_only(None) };
+    let client =
+        Client { address: format!("http://127.0.0.1:{}", hosted.port().unwrap()), http: reqwest::Client::new() };
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("Got it.")));
+    let stop = CancellationToken::new();
+    let hub = tokio::spawn(nypi_hub::daemon::serve_hub(
+        runtime(home.path(), work.path(), &model),
+        UnixListener::bind(paths.hub_socket()).unwrap(),
+        stop.clone(),
+        None,
+        None,
+        network,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hosted.board.voice().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap();
+    let say = |text: &str, target: &str| json!({ "action": "say", "text": text, "replyTo": target });
+
+    let late = client.act(csrf, say("Use the new folder", "c-done")).await;
+    assert_eq!((late["ok"].clone(), late["outcome"]["code"].clone()), (json!(false), json!("decisionClosed")));
+
+    let (one, two) = tokio::join!(client.act(csrf, say("Folder A", "c-q")), client.act(csrf, say("Folder B", "c-q")));
+    let accepted: Vec<&Value> = [&one, &two].into_iter().filter(|answer| answer["ok"] == true).collect();
+    assert_eq!(accepted.len(), 1, "{one} {two}");
+    let refused = if one["ok"] == true { &two } else { &one };
+    assert_eq!(refused["outcome"]["code"], "decisionClosed", "{refused}");
+    let (kept, dropped) = if one["ok"] == true { ("Folder A", "Folder B") } else { ("Folder B", "Folder A") };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let turns = nypi_core::chat::turns(&paths);
+            if turns
+                .iter()
+                .any(|t| t.user_text.as_deref() == Some(kept) && t.input.as_ref().is_some_and(|i| !i.pending))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let turns = nypi_core::chat::turns(&paths);
+    assert!(!turns.iter().any(|t| t.user_text.as_deref() == Some(dropped)), "never delivered twice");
+    assert!(!turns.iter().any(|t| t.user_text.as_deref() == Some("Use the new folder")));
+    assert_eq!(model.requests().len(), 1, "one reply, one turn of chat's");
+    let after = client.act(csrf, say("Folder C", "c-q")).await;
+    assert_eq!(after["outcome"]["code"], "decisionClosed", "answered now: {after}");
+    stop.cancel();
+    hub.await.unwrap();
+}
+
+/// PERF-4b: a stream that opens while another follows the home screen, with nothing said or
+/// written since it was read, is sent the one published, as the frame every stream shares; one
+/// that opens after a change was said, or after a file it is read from changed with no word
+/// (another process), reads it again first.
+#[tokio::test]
+async fn a_stream_opening_beside_another_is_sent_the_home_screen_published() {
+    use std::sync::atomic::Ordering;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let (board, client) = hosted_board(home.path(), Duration::from_secs(3600)).await;
+    let open = |query: &'static str| {
+        let client = &client;
+        async move { Events { stream: client.get(query).send().await.unwrap().bytes_stream(), buffer: String::new() } }
+    };
+    let home_screen = |read: &[(String, Value)]| read.iter().any(|(name, _)| name == "now");
+    let mut first = open("/api/live").await;
+    first.until(Duration::from_secs(5), home_screen).await.expect("the home screen");
+    let reads = board.now_reads.load(Ordering::SeqCst);
+    let mut second = open("/api/live?passive=1").await;
+    second.until(Duration::from_secs(5), home_screen).await.expect("the home screen");
+    assert_eq!(board.now_reads.load(Ordering::SeqCst), reads, "the one published, not read again");
+    assert_eq!(board.hub.flight_followers(), 0, "a stream of the home screen alone follows no flight");
+    let published = board.now.borrow().clone();
+    assert!(Arc::ptr_eq(&board.now_frame(&published), &board.now_frame(&published)), "one frame for all");
+
+    // A change said: the next stream reads it first.
+    board.hub.nudge();
+    let mut third = open("/api/live?passive=1").await;
+    third.until(Duration::from_secs(5), home_screen).await.unwrap();
+    assert!(board.now_reads.load(Ordering::SeqCst) > reads);
+    for _ in 0..250 {
+        if board.hub.now_is_current() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Written by another process with no word to the board: the stamps tell it.
+    let reads = board.now_reads.load(Ordering::SeqCst);
+    let at = chrono::Utc::now().to_rfc3339();
+    append_line(
+        &paths.ledger(),
+        &json!({"event":"created","task":"t-elsewhere","at":at,"goal":"From a terminal",
+        "prompt":"x","owner":"lucia","origin":"cli","sessionId":"s","cwd":"/","pid":0}),
+    );
+    let mut fourth = open("/api/live?passive=1").await;
+    let read = fourth.until(Duration::from_secs(5), home_screen).await.unwrap();
+    assert!(board.now_reads.load(Ordering::SeqCst) > reads);
+    let now = &read.iter().find(|(name, _)| name == "now").unwrap().1["now"];
+    assert!(now["graph"].as_array().unwrap().iter().any(|task| task["id"] == "t-elsewhere"), "{now}");
+}
+
+/// A run that does nothing when the user acts on it.
+struct Inert;
+
+impl nypi_core::board_link::RunControl for Inert {
+    fn answer(&self, _: &str, _: bool, _: Option<String>) -> bool {
+        false
+    }
+    fn stop(&self) {}
+    fn interrupt_tool(&self) {}
+    fn steer(&self, _: String) {}
+}
+
+/// PERF-4b: the home screen's shared frame is kept with the secrets it was scrubbed with. A
+/// secret added to the store after it was sent is taken out of it for the next stream, though the
+/// home screen itself did not change and is not read again.
+#[tokio::test]
+async fn a_secret_added_after_the_home_screen_was_sent_is_taken_out_for_the_next_stream() {
+    use std::sync::atomic::Ordering;
+    const LATER: &str = "tok-added-later-5d1c";
+    let home = tempfile::tempdir().unwrap();
+    let (board, client) = hosted_board(home.path(), Duration::from_secs(3600)).await;
+    let control: Arc<dyn nypi_core::board_link::RunControl> = Arc::new(Inert);
+    report(home.path(), Report::Joined { run: 1, card: Default::default(), control: Arc::downgrade(&control) });
+    report(
+        home.path(),
+        Report::Approval {
+            run: 1,
+            event: nypi_core::inspector::ApprovalEvent::Waiting {
+                id: "a-1".into(),
+                tool: "bash".into(),
+                summary: format!("deploy with {LATER}"),
+                reason: "deploys".into(),
+            },
+        },
+    );
+    let open = || async {
+        Events { stream: client.get("/api/live?passive=1").send().await.unwrap().bytes_stream(), buffer: String::new() }
+    };
+    let waiting = |read: &[(String, Value)]| {
+        read.iter().any(|(name, data)| name == "now" && data["now"]["inbox"].to_string().contains("a-1"))
+    };
+    let mut first = open().await;
+    let read = first.until(Duration::from_secs(5), waiting).await.expect("the approval on the home screen");
+    assert!(read.iter().rev().find(|(name, _)| name == "now").unwrap().1.to_string().contains(LATER), "no secret yet");
+    let reads = board.now_reads.load(Ordering::SeqCst);
+
+    let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
+    store.set(&nypi_vault::secrets::Handle::parse("cred://deploy/later").unwrap(), LATER).unwrap();
+    let mut second = open().await;
+    let read = second.until(Duration::from_secs(5), waiting).await.expect("the same home screen");
+    let sent = read.iter().find(|(name, _)| name == "now").unwrap().1.to_string();
+    assert!(!sent.contains(LATER) && sent.contains("[REDACTED:cred://deploy/later]"), "{sent}");
+    assert_eq!(board.now_reads.load(Ordering::SeqCst), reads, "the home screen was not read again for it");
+}
+
+/// PERF-4b: `flights=0` takes every flight out of a stream (the ones in the air as it opens, and
+/// every piece after), and only those: the home screen and the conversation come as they do
+/// without it. Such a stream does not follow the flight channel at all.
+#[tokio::test]
+async fn a_stream_that_says_flights_0_gets_everything_but_the_flights() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let (board, client) = hosted_board(home.path(), Duration::from_secs(3600)).await;
+    report(home.path(), chat_began("f-0"));
+    let open = |query: &'static str| {
+        let client = &client;
+        async move { Events { stream: client.get(query).send().await.unwrap().bytes_stream(), buffer: String::new() } }
+    };
+    let opened = |read: &[(String, Value)]| {
+        read.iter().any(|(name, _)| name == "now") && read.iter().any(|(name, _)| name == "chat")
+    };
+    let flight = |name: &str| matches!(name, "plane" | "planeDelta" | "planeTool" | "planeEnd");
+    let mut quiet = open("/api/live?chat=1&flights=0&passive=1").await;
+    let mut all = open("/api/live?chat=1&passive=1").await;
+    let read = quiet.until(Duration::from_secs(5), opened).await.expect("the home screen and the conversation");
+    assert!(!read.iter().any(|(name, _)| flight(name)), "no flight in the air as it opens: {read:?}");
+    let read = all.until(Duration::from_secs(5), |read| opened(read) && read.iter().any(|(n, _)| n == "plane")).await;
+    assert!(read.is_some(), "without it, the flight in the air comes as it opens");
+    assert_eq!(board.hub.flight_followers(), 1, "only the stream that shows flights follows them");
+
+    report(home.path(), chat_wrote("f-0", false, "Hello"));
+    report(home.path(), chat_ended("f-0"));
+    append_line(
+        &paths.chat_turns(),
+        &json!({ "turnId": "c-after", "at": chrono::Utc::now().to_rfc3339(),
+        "origin": "userSay", "userText": "Hi", "replyText": "Hello" }),
+    );
+    nypi_core::board_link::committed(&paths.chat_turns(), CommittedLog::ChatTurn, vec!["c-after".into()]);
+    let turn = |read: &[(String, Value)]| {
+        read.iter().any(|(name, data)| name == "chatTurns" && data.to_string().contains("c-after"))
+    };
+    let read = all.until(Duration::from_secs(5), |read| turn(read) && read.iter().any(|(n, _)| n == "planeEnd")).await;
+    assert!(read.is_some_and(|read| read.iter().any(|(n, _)| n == "planeDelta")), "the default is as it was");
+    let read = quiet.until(Duration::from_secs(5), turn).await.expect("the conversation's turn");
+    assert!(!read.iter().any(|(name, _)| flight(name)), "{read:?}");
+}
+
+/// PERF-5: a burst of pieces far past what the flight channel holds (here 6,000 at once, as many
+/// runs writing quickly) leaves the control channel untouched: its readers miss nothing, the
+/// trace feed reads no week of traces again, a record's hint comes through at once, and a stream
+/// that fell behind on the pieces is told the flight whole again, never the conversation whole.
+#[tokio::test]
+async fn a_flood_of_pieces_never_puts_the_control_channel_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let (board, client) = board_looking_every(home.path(), Duration::from_secs(3600)).await;
+    let page = client.get("/api/live?chat=1&traces=1&passive=1").send().await.unwrap();
+    let mut page = Events { stream: page.bytes_stream(), buffer: String::new() };
+    let opened = |read: &[(String, Value)]| {
+        read.iter().any(|(name, _)| name == "now") && read.iter().any(|(name, _)| name == "chat")
+    };
+    page.until(Duration::from_secs(5), opened).await.expect("the page opened");
+    feed_read(&board).await;
+    let whole = board.feed.whole_reads();
+    let mut control = board.hub.subscribe();
+    let mut never_reads = board.hub.subscribe_flights();
+    const PIECES: u64 = 6_000;
+    // Taken in one after another with no await between: no reader runs until the burst is over.
+    board.hub.apply(chat_began("flood"));
+    for _ in 0..PIECES {
+        board.hub.apply(chat_wrote("flood", false, "word "));
+    }
+    board.hub.apply(Report::Committed { log: CommittedLog::ChatTurn, ids: vec!["c-flood".into()] });
+    assert!(board.hub.pieces() > PIECES);
+    assert!(
+        matches!(never_reads.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))),
+        "the burst went past what the flight channel holds"
+    );
+    let mut heard = Vec::new();
+    loop {
+        match control.try_recv() {
+            Ok(change) => heard.push(change),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(error) => panic!("the control channel fell behind: {error:?}"),
+        }
+    }
+    assert!(heard.len() < 10, "{heard:?}");
+    assert!(matches!(heard.last(), Some(Change::Committed { ids, .. }) if ids == &["c-flood".to_string()]));
+
+    let read = page
+        .until(Duration::from_secs(5), |read| {
+            read.iter()
+                .any(|(name, data)| name == "plane" && data["live"]["id"] == "flood" && data["live"]["seq"] == PIECES)
+        })
+        .await
+        .expect("behind on the pieces, the page is told the flight whole as it stands");
+    assert!(!read.iter().any(|(name, _)| name == "chat"), "the conversation is not sent whole again");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(board.feed.whole_reads(), whole, "no week of traces read again");
 }

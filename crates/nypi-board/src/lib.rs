@@ -16,6 +16,7 @@ mod failure;
 mod feed;
 #[cfg(test)]
 mod fixture;
+mod frame;
 mod hub;
 mod planes;
 mod public;
@@ -99,10 +100,27 @@ pub struct Board {
     /// Required on every action, so only the board's own page can act.
     csrf: String,
     hub: Hub,
-    /// Serialize read-modify-write dismissals. The history itself lives in its file.
+    /// Serialize read-modify-write dismissals, and the admission of addressed replies against
+    /// them (`web::say`). The history itself lives in its file. Lock order: `dismissals`, then
+    /// `replies`; nothing takes `dismissals` while holding `replies`.
     dismissals: Mutex<()>,
+    /// Replies to a decision that went to Chat and that Chat has not settled yet, by target
+    /// (`ReplyClaim`): a second reply to the same question while one is on its way is refused,
+    /// as one to an answered question is. Changed only under `dismissals`.
+    replies: Mutex<std::collections::HashMap<String, ReplyClaim>>,
     now: watch::Sender<Arc<Now>>,
     now_refresh: tokio::sync::Mutex<()>,
+    /// The home screen published last, as the frame every stream sends of it (`Board::now_frame`):
+    /// made once per home screen and scrubber, not once per stream. Kept by the `Now` it is of,
+    /// whose `Arc` it holds, so it is never taken for a later home screen at the same address.
+    now_frame: Mutex<Option<(Arc<Now>, Arc<frame::Shared>)>>,
+    /// The stamps of what the home screen published last was read from (`now_inputs`), taken
+    /// just before it was read: what another process wrote since, with no word to this board,
+    /// shows as a stamp that differs (`Board::now_unchanged`).
+    now_seen: Mutex<Vec<Stamp>>,
+    /// Times the home screen was read, for the tests that count them.
+    #[cfg(test)]
+    now_reads: std::sync::atomic::AtomicU64,
     /// Bound discovery processes across open settings pages.
     probe_slots: tokio::sync::Semaphore,
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
@@ -117,6 +135,10 @@ pub struct Board {
     voice: Mutex<Option<Voice>>,
     /// Whether the board runs inside the hub.
     hosted: bool,
+    /// Why `principal/status.json` last failed to read, once said on the hub's log: said again
+    /// only when the reason changes or after it read again, so a broken file does not write a line
+    /// at every refresh of the home screen.
+    status_unread: Mutex<Option<String>>,
     /// The traces that changed, for the live streams that follow them (decision D122).
     feed: feed::TraceFeed,
     /// How often streams and the feed look at the logs without a hint.
@@ -165,9 +187,15 @@ impl Board {
             token,
             csrf: uuid::Uuid::new_v4().simple().to_string(),
             hosted: desk.is_some(),
+            status_unread: Mutex::new(None),
             hub: Hub::new(scrubber.clone(), desk),
             dismissals: Mutex::new(()),
+            replies: Mutex::default(),
             now_refresh: Default::default(),
+            now_frame: Mutex::new(None),
+            now_seen: Mutex::default(),
+            #[cfg(test)]
+            now_reads: Default::default(),
             now: watch::Sender::new(Arc::new(Now::default())),
             scrubber,
             settings: Mutex::default(),
@@ -201,6 +229,33 @@ impl Board {
         self.scrubber.current()
     }
 
+    /// The home screen read now, with the stamps of what it was read from, taken first.
+    fn read_now(&self) -> (Now, Vec<Stamp>) {
+        let seen = stamps(&now_inputs(&self.paths));
+        (self.compute_now(), seen)
+    }
+
+    /// Whether what the home screen is read from is as it was when the one published was read.
+    /// A dozen looks at files, where a read of the home screen reads the logs. Looks at files:
+    /// called off the async threads.
+    fn now_unchanged(&self) -> bool {
+        let now = stamps(&now_inputs(&self.paths));
+        *self.now_seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) == now
+    }
+
+    /// The frame of home screen `now` every live stream sends: one made per home screen, shared.
+    fn now_frame(&self, now: &Arc<Now>) -> Arc<frame::Shared> {
+        let mut kept = self.now_frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((of, shared)) = kept.as_ref()
+            && Arc::ptr_eq(of, now)
+        {
+            return shared.clone();
+        }
+        let shared = frame::Shared::new(nypi_board_proto::LiveEvent::Now { now: (**now).clone() });
+        *kept = Some((now.clone(), shared.clone()));
+        shared
+    }
+
     /// The hub's way into its conversation, once it has one (decision D127).
     fn voice(&self) -> Option<Voice> {
         self.voice.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
@@ -226,6 +281,8 @@ impl Board {
     /// The home screen as it is now. It is made again at every hint and every look while a stream
     /// follows it, so it reads only what a client draws (decision D147).
     fn compute_now(&self) -> Now {
+        #[cfg(test)]
+        self.now_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let ledger = Ledger::new(self.paths.ledger());
         let now = chrono::Utc::now();
         // The day's alerts as the board's `ReadCache` keeps them: each was taken from the audit
@@ -259,6 +316,9 @@ impl Board {
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
         let (settings, unread) = self.settings_kept();
+        // The Principal's card shows it idle when its status does not read; the inbox says why.
+        let (mut planes, status_error) = planes::planes(&self.reads, &self.paths, &settings, now);
+        let status_error = self.status_read(status_error.as_ref());
         let unread = unread
             .map(|error| settings_alert(&self.paths, &error))
             .filter(|alert| dismissal_error.is_none() && !acknowledged.contains(&alert.key()));
@@ -302,14 +362,19 @@ impl Board {
                         expires: request.expires,
                     }
                 });
-                joins.chain(unread).chain(audit_error).chain(dismissal_error).chain(inbox.drain(..)).collect()
+                joins
+                    .chain(unread)
+                    .chain(audit_error)
+                    .chain(status_error)
+                    .chain(dismissal_error)
+                    .chain(inbox.drain(..))
+                    .collect()
             },
             processes,
             // The whole hub at a look (decision D80): the tree of tasks and the devices, read
             // from where the hub keeps them.
             campaigns: planes::campaigns(&self.paths, &graph, &ledger),
             planes: {
-                let mut planes = planes::planes(&self.reads, &self.paths, &settings, now);
                 // Which flight runs and at what step, not what it wrote (decision D120): the
                 // words go out as the flight's own events, and a snapshot that carried them
                 // changed at every word, so it was sent again (whole) every 200 ms.
@@ -322,18 +387,75 @@ impl Board {
         }
     }
 
-    /// Check the conversation and board receipts used by the inbox at the time of submission.
-    fn decision_open(&self, target: &str) -> std::io::Result<bool> {
-        if acknowledged_keys(&self.reads, &self.paths)?.contains(&format!("decision:{target}")) {
-            return Ok(false);
+    /// What the home screen says of the Principal's status read (decision D201): nothing when it
+    /// read, else an alert of the inbox, with the error's kind alone (its text may name a path,
+    /// and nothing of the file's content is shown). The card beside it shows the Principal idle,
+    /// which is all the board can say then, and the hub's log is told once per reason.
+    fn status_read(&self, error: Option<&std::io::Error>) -> Option<nypi_board_proto::InboxItem> {
+        let mut said = self.status_unread.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(error) = error else {
+            *said = None;
+            return None;
+        };
+        let message = ReadError::io("The Principal's status", error).to_string();
+        if said.as_deref() != Some(message.as_str()) {
+            eprintln!("warning: board: {message}; the Principal is shown idle until it reads again");
+            *said = Some(message.clone());
         }
-        nypi_core::chat::turn_log(&self.paths).read(|log| log.decision_open(target))
+        Some(nypi_board_proto::InboxItem::Alert {
+            record: "principal-status-read".into(),
+            level: "error".into(),
+            message,
+            since: String::new(),
+        })
+    }
+
+    /// Whether a reply to decision `target` may go to Chat now: the question is open (neither
+    /// answered in the conversation nor dismissed on the board, as the inbox reads them at the
+    /// time of submission) and no reply to it is on its way. Called with
+    /// `dismissals` held, with `claim_reply` after a reply is sent under the same hold, so two
+    /// replies racing (two tabs, a double press) admit one.
+    ///
+    /// A claim never outlives what it waits for (decision D174), as `ReplyClaim::settled` says.
+    ///
+    /// Admitted, it is the claim to hold once the reply went (`claim_reply`), with where the
+    /// conversation stood before it was sent: a turn Chat records at once is after it.
+    fn reply_admitted(&self, target: &str) -> std::io::Result<Option<ReplyClaim>> {
+        self.reply_admitted_at(target, Instant::now())
+    }
+
+    /// `reply_admitted` at instant `at`, which the tests move on rather than wait.
+    fn reply_admitted_at(&self, target: &str, at: Instant) -> std::io::Result<Option<ReplyClaim>> {
+        if acknowledged_keys(&self.reads, &self.paths)?.contains(&format!("decision:{target}")) {
+            return Ok(None);
+        }
+        // One read of the conversation for both: the claims are judged against the turns the
+        // question's state was read with.
+        let (log, open) =
+            nypi_core::chat::turn_log(&self.paths).read(|log| (log.snapshot(), log.decision_open(target)))?;
+        let turns = self.hub.user_turns();
+        {
+            let mut replies = self.replies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            replies.retain(|_, claim| !claim.settled(&log, &turns, at));
+            if replies.contains_key(target) {
+                return Ok(None);
+            }
+        }
+        let claim = ReplyClaim { target: target.to_string(), turns: log.len(), user_turns: turns.begun, at };
+        Ok(open.then_some(claim))
+    }
+
+    /// A reply went to Chat as `reply_admitted` let it, under the same hold of `dismissals`.
+    fn claim_reply(&self, claim: ReplyClaim) {
+        let mut replies = self.replies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        replies.insert(claim.target.clone(), claim);
     }
 
     /// Persist a dismissal before publishing the changed inbox. Concurrent dismissals share
     /// the same lock so each successful action survives restart.
     fn acknowledge(&self, key: String) -> std::io::Result<()> {
         let writer = self.dismissals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dismissed = key.strip_prefix("decision:").map(str::to_string);
         // Read under the same lock as the rename. A damaged or restored file must never
         // be replaced with a previous in-memory copy.
         let mut kept = read_acknowledged(&self.paths)?;
@@ -356,10 +478,86 @@ impl Board {
         kept.make_contiguous().reverse();
         let bytes = serde_json::to_vec(&kept)?;
         nypi_vault::atomic::write_private(&acknowledged_file(&self.paths), &bytes)?;
+        // A dismissed question is closed for good: a reply's claim on it holds nothing any more.
+        if let Some(target) = dismissed {
+            self.replies.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&target);
+        }
         drop(writer);
         self.hub.nudge();
         Ok(())
     }
+}
+
+/// The longest a reply to a decision is held as on its way to Chat (`Board::reply_admitted`): a
+/// turn that ends with no record and no flight the board saw (the hub stopping as it took it)
+/// leaves the question answerable again after it.
+const REPLY_LONGEST: Duration = Duration::from_secs(10 * 60);
+
+/// How long after a turn for the user ended its record may still be on its way: Chat ends the
+/// turn's flight before it appends the turn to `chat/turns.jsonl`, and the board hears the end
+/// through the desk's queue. A turn ended this long ago with no record was cut off before it.
+const REPLY_GRACE: Duration = Duration::from_secs(2);
+
+/// A reply to a decision that went to Chat: where the conversation stood then.
+struct ReplyClaim {
+    target: String,
+    /// Turns in `chat/turns.jsonl` when it was sent: a turn after these answers for it.
+    turns: usize,
+    /// Chat's turns for the user begun when it was sent (`hub::UserTurns::begun`): a turn whose
+    /// number is above it began after it, and may be the one that took it.
+    user_turns: u64,
+    at: Instant,
+}
+
+impl ReplyClaim {
+    /// Whether Chat is done with the reply at instant `at`: a turn addressed to its target was
+    /// recorded after it (answered, or `pending` after an interrupted turn, a promised lookup, a
+    /// failed model or handoff, when the question stays open for a retry, decision D174); a turn
+    /// that took it was cut off before its record (`cut_off`); or it waited `REPLY_LONGEST`.
+    fn settled(&self, log: &[nypi_core::chat::TurnRecord], now: &hub::UserTurns, at: Instant) -> bool {
+        let recorded = log
+            .iter()
+            .skip(self.turns)
+            .any(|turn| turn.input.as_ref().and_then(|input| input.reply_to.as_deref()) == Some(self.target.as_str()));
+        recorded || at.saturating_duration_since(self.at) >= REPLY_LONGEST || self.cut_off(log, now, at)
+    }
+
+    /// Whether a turn for the user that began after the reply went ended, with chat idle,
+    /// `REPLY_GRACE` ago or more, and has no record of its own in the conversation. Each turn is
+    /// matched to its own record by its turn id, so the turns of messages queued before the reply
+    /// (an ordinary message, a reply to another question) that ended and were recorded are never
+    /// taken for the reply's while it still waits in Chat's queue; nor is a turn whose record is
+    /// still on its way.
+    fn cut_off(&self, log: &[nypi_core::chat::TurnRecord], now: &hub::UserTurns, at: Instant) -> bool {
+        !now.chat_flying
+            && now.ended.iter().filter(|ended| ended.seq > self.user_turns).any(|ended| {
+                at.saturating_duration_since(ended.at) >= REPLY_GRACE
+                    && ended.turn_id.as_deref().is_some_and(|id| !log.iter().rev().any(|turn| turn.turn_id == id))
+            })
+    }
+}
+
+/// What the home screen is read from on disk that another process may write with no word to this
+/// board, as far as a stamp tells a change (decision D157): the logs and records it shows, the
+/// settings, and the registers of devices and join requests (a folder's stamp tells a file added
+/// or taken away). Not the audit log, which every call of every plane grows (the alerts it holds
+/// come with the hub's hint, `Change::Stored`), nor the hub's heartbeat, which the hub writes
+/// every 15 s: what they change is read again at the next look (`publish_now`).
+fn now_inputs(paths: &Paths) -> Vec<std::path::PathBuf> {
+    vec![
+        paths.ledger(),
+        paths.chat_turns(),
+        acknowledged_file(paths),
+        paths.settings(),
+        paths.activations_index(),
+        paths.decisions(),
+        paths.principal_status(),
+        paths.join_requests(),
+        paths.peers(),
+        paths.devices(),
+        paths.links(),
+        paths.goals(),
+    ]
 }
 
 /// What the inbox says of a `settings.json` that does not read. Known by the file's time of
@@ -674,8 +872,15 @@ async fn now_current(board: &Arc<Board>) -> Arc<Now> {
 /// Serialize baseline builds and publications so an older read cannot replace a newer one.
 async fn refresh_now(board: &Arc<Board>) {
     let _guard = board.now_refresh.lock().await;
+    // The changes said before it is read: it is current only once published, and a change said
+    // while it is read leaves it not current, for the next round of `publish_now` and the next
+    // stream that opens.
+    let read = board.hub.now_reading();
     let worker = board.clone();
-    let Ok(now) = tokio::task::spawn_blocking(move || worker.compute_now()).await else { return };
+    let Ok((now, seen)) = tokio::task::spawn_blocking(move || worker.read_now()).await else {
+        return;
+    };
+    *board.now_seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = seen;
     board.now.send_if_modified(|current| {
         if **current == now {
             return false;
@@ -683,6 +888,7 @@ async fn refresh_now(board: &Arc<Board>) {
         *current = Arc::new(now);
         true
     });
+    board.hub.now_published(read);
 }
 
 /// Keep the home screen current, take what the hub's runtimes report (inside the hub), and
@@ -704,8 +910,11 @@ async fn start(
         })
     });
     let first = board.clone();
-    if let Ok(now) = tokio::task::spawn_blocking(move || first.compute_now()).await {
+    let read = board.hub.now_reading();
+    if let Ok((now, seen)) = tokio::task::spawn_blocking(move || first.read_now()).await {
+        *board.now_seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = seen;
         board.now.send_replace(Arc::new(now));
+        board.hub.now_published(read);
     }
     let publishing = tokio::spawn(publish_now(board.clone()));
     let feeding = tokio::spawn(feed::follow(board.clone()));
@@ -728,7 +937,8 @@ async fn start(
 /// What another process wrote (`nypi tasks`, a settings file edited by hand) is found by the look
 /// every `board.look`, the streams' own. Nothing is read while no stream follows it (decision
 /// D132): an idle hub with no board open looks at no file; the first reader reads it
-/// (`now_current`).
+/// (`now_current`). It hears only the hub's control channel, so what flights write never wakes it
+/// or makes it fall behind.
 async fn publish_now(board: Arc<Board>) {
     let mut changes = board.hub.subscribe();
     let devices = nypi_mesh::pairing::Devices::of(&board.paths);
@@ -760,6 +970,9 @@ async fn publish_now(board: Arc<Board>) {
         }
         devices_changed = devices.next_change();
         settings_changed = settings_change();
+        // A signal, a look, or a change the hub said (which marked it already): either way it is
+        // to be read again, and a stream that opens meanwhile does not take the published one.
+        board.hub.now_changed();
         if board.now.receiver_count() == 0 {
             continue;
         }

@@ -70,10 +70,13 @@ fn set_cookie(response: &mut Response<Body>, token: Option<&str>) {
     }
 }
 
+/// A page of the entry's own, in the board's language (the page's and NyPi.app's words): no
+/// `<style>` and no `<script>`, which the board's Content-Security-Policy refuses, only inline
+/// `style` attributes, which it allows (`style-src-attr 'unsafe-inline'`).
 fn page(board: &Board, status: StatusCode, title: &str, body: &str, refresh: bool) -> Response<Body> {
     let refresh = if refresh { "<meta http-equiv=refresh content=3>" } else { "" };
     let html = format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">{refresh}<title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>{title}</h1>{body}"
+        "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">{refresh}<title>NyPi 看板</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em;line-height:1.6\"><h1>{title}</h1>{body}"
     );
     respond(status, "text/html; charset=utf-8", Bytes::from(board.scrub_text(&html)))
 }
@@ -83,21 +86,27 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// A page that tells why (an error, a refusal's reason): the words come from elsewhere, so they are
-/// scrubbed while still as written (escaping first would hide a secret holding `&` or `<` from
-/// the scrubber) and then escaped, so they can never be markup.
-fn reason_page(board: &Board, status: StatusCode, title: &str, reason: &str) -> Response<Body> {
-    page(board, status, title, &format!("<p>{}</p>", escape(&board.scrub_text(reason))), false)
+/// A page that tells why (an error, a refusal's reason): `lead` in the board's words, then the
+/// reason as the system gave it, a technical line kept in its own words (decision D158). The
+/// reason comes from elsewhere, so it is scrubbed while still as written (escaping first would
+/// hide a secret holding `&` or `<` from the scrubber) and then escaped, so it can never be markup.
+fn reason_page(board: &Board, status: StatusCode, title: &str, lead: &str, reason: &str) -> Response<Body> {
+    let reason = escape(&board.scrub_text(reason));
+    page(board, status, title, &format!("<p>{lead}</p><p {TECHNICAL}>{reason}</p>"), false)
 }
+
+/// How a technical line (a diagnostic in English) is drawn beneath the board's words.
+const TECHNICAL: &str = "style=\"font:.9em ui-monospace,monospace;color:#555\"";
 
 fn waiting_page(board: &Board, code: &str) -> Response<Body> {
     let body = format!(
-        "<p>This browser asks to see your NyPi board. On a machine you already trust (the hub, a personal node, \
-         Telegram, or the board at home), admit the request that shows this code:</p><p style=\"font-size:2.2em;letter-spacing:.15em\"><b>{}</b></p><p>This page goes on by itself once you admit it. The request lasts {} minutes.</p>",
+        "<p>这个浏览器请求查看你的 NyPi 看板。请在一台你已信任的设备上（Hub、你的个人 Node、Telegram 或家里的看板），\
+         允许显示下面这个验证码的请求：</p><p style=\"font-size:2.2em;letter-spacing:.15em\"><b>{}</b></p><p>允许之后，\
+         这个页面会自动继续。请求在 {} 分钟内有效。</p>",
         nypi_node::identity::spaced(code),
         pairing::REQUEST_MINUTES
     );
-    page(board, StatusCode::UNAUTHORIZED, "Admit this browser", &body, true)
+    page(board, StatusCode::UNAUTHORIZED, "允许这个浏览器访问", &body, true)
 }
 
 /// Whether `asked` is a place on this board to send a browser to: a path of its own, never one
@@ -168,12 +177,11 @@ fn gate_page(board: &Board, next: &str) -> Response<Body> {
     let link = escape(next);
     let next = encode(next);
     let body = format!(
-        "<p>This is a private NyPi board. To see it from this browser, ask to be admitted; you then admit the \
-         request on a machine you already trust.</p><form method=post action=\"{PAIR}?next={next}\"><button \
-         type=submit style=\"font:inherit;padding:.5em 1.2em\">Request access</button></form><p><small>Admitted \
-         already? <a href=\"{link}\">Open the board</a>.</small></p>"
+        "<p>这是一个私人的 NyPi 看板。要在这个浏览器上查看，请先申请访问，再到一台你已信任的设备上允许这个请求。</p>\
+         <form method=post action=\"{PAIR}?next={next}\"><button type=submit style=\"font:inherit;padding:.5em 1.2em\">\
+         申请访问</button></form><p><small>已经获准？<a href=\"{link}\">打开看板</a>。</small></p>"
     );
-    page(board, StatusCode::OK, "NyPi board", &body, false)
+    page(board, StatusCode::OK, "NyPi 看板", &body, false)
 }
 
 /// The same response without its body, for `HEAD`.
@@ -196,8 +204,8 @@ pub async fn admission(board: &std::sync::Arc<Board>, request: &Request<Incoming
         return page(
             board,
             StatusCode::FORBIDDEN,
-            "Not from this page",
-            "<p>Ask from the board's own page: open it and press its button.</p>",
+            "请求不是来自本页面",
+            "<p>请在看板自己的页面上申请：打开看板，按下其中的按钮。</p>",
             false,
         );
     }
@@ -255,7 +263,7 @@ async fn admit(board: &std::sync::Arc<Board>, request: &Request<Incoming>, pair:
         response
     });
     decided.await.unwrap_or_else(|_| {
-        page(board, StatusCode::INTERNAL_SERVER_ERROR, "Not now", "<p>The board failed; try again.</p>", false)
+        page(board, StatusCode::INTERNAL_SERVER_ERROR, "暂时无法处理", "<p>看板出错了，请重试。</p>", false)
     })
 }
 
@@ -279,7 +287,10 @@ fn decide(board: &Board, asking: Asking, pair: bool) -> (Response<Body>, bool) {
                 pairing::forget_request(paths, &asked.id);
                 return match peers.add(&key, browser) {
                     Ok(_) => (see_other(&next), false),
-                    Err(error) => (reason_page(board, StatusCode::CONFLICT, "Not admitted", &error.to_string()), false),
+                    Err(error) => {
+                        let lead = "请求已获允许，但这个浏览器没能登记为已授权浏览器：";
+                        (reason_page(board, StatusCode::CONFLICT, "未能获准访问", lead, &error.to_string()), false)
+                    }
                 };
             }
             Some(asked) if asked.answer.is_some() => {
@@ -287,8 +298,8 @@ fn decide(board: &Board, asking: Asking, pair: bool) -> (Response<Body>, bool) {
                 let mut response = page(
                     board,
                     StatusCode::FORBIDDEN,
-                    "Not admitted",
-                    "<p>The request was refused. Reload to ask again.</p>",
+                    "未获准访问",
+                    "<p>这个请求已被拒绝。刷新页面可以再次申请。</p>",
                     false,
                 );
                 set_cookie(&mut response, None);
@@ -310,8 +321,8 @@ fn decide(board: &Board, asking: Asking, pair: bool) -> (Response<Body>, bool) {
         let response = page(
             board,
             StatusCode::SERVICE_UNAVAILABLE,
-            "Not now",
-            "<p>This machine could not make a safe session; try again.</p>",
+            "暂时无法申请",
+            "<p>这台机器没能生成安全的会话，请重试。</p>",
             false,
         );
         return (response, false);
@@ -333,7 +344,13 @@ fn decide(board: &Board, asking: Asking, pair: bool) -> (Response<Body>, bool) {
             (response, false)
         }
         Err(refusal) => (
-            reason_page(board, StatusCode::TOO_MANY_REQUESTS, "Not now", &format!("{}.", refusal.reason)),
+            reason_page(
+                board,
+                StatusCode::TOO_MANY_REQUESTS,
+                "暂时无法申请",
+                "访问请求暂时不被接受：",
+                &refusal.reason,
+            ),
             refusal.tell_user,
         ),
     }
@@ -355,12 +372,16 @@ mod tests {
         store.set(&nypi_vault::secrets::Handle::parse("cred://gate/key").unwrap(), SECRET).unwrap();
         let board = crate::Board::new(paths, crate::Host::bare(), "0123456789abcdef0123456789abcdef".into(), None);
         let reason = format!("<script>alert('x')</script> & {SECRET}");
-        let response = reason_page(&board, StatusCode::CONFLICT, "Not admitted", &reason);
+        let response = reason_page(&board, StatusCode::CONFLICT, "未能获准访问", "原因：", &reason);
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8_lossy(&body);
         assert!(
-            body.contains("<p>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; [REDACTED:cred://gate/key]</p>"),
+            body.starts_with("<!doctype html><html lang=zh-CN>") && body.contains("<h1>未能获准访问</h1>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; [REDACTED:cred://gate/key]</p>"),
             "{body}"
         );
         assert!(!body.contains("<script>") && !body.contains("sk-") && !body.contains("&lt;gate&gt;"), "{body}");

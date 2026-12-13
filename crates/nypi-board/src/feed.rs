@@ -6,19 +6,22 @@
 //! are in, and when chat's turn for the user begins, moves, or ends, the trace in flight. The whole
 //! window is read only when a page first follows, when the feed fell behind, and when its look
 //! finds the planes' logs changed (what was written with no word to this board). It compares what
-//! it read with what it read before and sends the difference; each event goes out through
-//! `Board::scrub` like every other (`web::event`). Nothing is read while no page follows.
+//! it read with what it read before and sends the difference, as one frame every page that
+//! follows shares (`frame::Shared`), scrubbed once for all of them with the secrets as they are
+//! when it is sent. It hears only the hub's control channel: what flights write never makes it fall
+//! behind. Nothing is read while no page follows.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nypi_board_proto::{Plane, TraceSummary};
+use nypi_board_proto::{LiveEvent, TraceSummary};
 use nypi_core::config::Paths;
 use tokio::sync::{Notify, broadcast};
 
-use super::hub::{Change, FlightChange};
+use super::frame::Shared;
+use super::hub::Change;
 use super::{Board, Stamp};
 
 /// How long changes gather before the traces are read: a model call writes its activation's step,
@@ -36,12 +39,16 @@ pub struct TraceUpdate {
 }
 
 pub struct TraceFeed {
-    updates: broadcast::Sender<Arc<TraceUpdate>>,
+    /// Each a `LiveEvent::Traces`, shared by every page that follows.
+    updates: broadcast::Sender<Arc<Shared>>,
     followers: AtomicUsize,
     /// A first page began to follow: read now, since nothing was read while none did.
     woken: Notify,
     /// Times the traces were read.
     reads: AtomicU64,
+    /// Times the whole window was read, for the tests that count them.
+    #[cfg(test)]
+    whole_reads: AtomicU64,
 }
 
 impl TraceFeed {
@@ -51,11 +58,13 @@ impl TraceFeed {
             followers: AtomicUsize::new(0),
             woken: Notify::new(),
             reads: AtomicU64::new(0),
+            #[cfg(test)]
+            whole_reads: AtomicU64::new(0),
         }
     }
 
     /// Follow the traces that change, until the guard is dropped.
-    pub fn follow(&self) -> (broadcast::Receiver<Arc<TraceUpdate>>, Following<'_>) {
+    pub fn follow(&self) -> (broadcast::Receiver<Arc<Shared>>, Following<'_>) {
         let updates = self.updates.subscribe();
         if self.followers.fetch_add(1, Ordering::SeqCst) == 0 {
             self.woken.notify_one();
@@ -71,6 +80,12 @@ impl TraceFeed {
     #[cfg(test)]
     pub fn reads(&self) -> u64 {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Times the whole window was read so far.
+    #[cfg(test)]
+    pub fn whole_reads(&self) -> u64 {
+        self.whole_reads.load(Ordering::SeqCst)
     }
 }
 
@@ -96,9 +111,8 @@ fn moved(feed: &TraceFeed, change: &Change, ids: &mut HashSet<String>) -> bool {
             !named.is_empty()
         }
         // Chat's turn for the user is a trace of its own while in flight (`traces::live_traces`).
-        Change::Plane(live) => live.plane == Plane::Chat,
-        Change::Flight(FlightChange::End { plane, .. }) => *plane == Plane::Chat,
-        _ => false,
+        Change::ChatMoved => true,
+        Change::Now | Change::Stored | Change::Story { .. } => false,
     }
 }
 
@@ -230,6 +244,8 @@ pub async fn follow(board: Arc<Board>) {
         };
         board.feed.reads.fetch_add(1, Ordering::SeqCst);
         if read_whole {
+            #[cfg(test)]
+            board.feed.whole_reads.fetch_add(1, Ordering::SeqCst);
             seen = stamped;
         }
         let cutoff = chrono::Utc::now().timestamp_millis() - i64::from(HOURS) * 3_600_000;
@@ -245,7 +261,8 @@ pub async fn follow(board: Arc<Board>) {
             Some(known) => changed(known, fresh, &vanished),
         };
         if !update.traces.is_empty() || !update.removed.is_empty() {
-            let _ = board.feed.updates.send(Arc::new(update));
+            let TraceUpdate { traces, removed } = update;
+            let _ = board.feed.updates.send(Shared::new(LiveEvent::Traces { traces, removed, resync: false }));
         }
     }
 }

@@ -35,7 +35,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::Board;
 use super::failure::ReadError;
-use super::hub::{Change, FlightChange, Reach};
+use super::hub::{Change, Reach};
 use super::planes;
 use super::public;
 use super::records::{self, ActivityFilter};
@@ -427,7 +427,7 @@ fn response_is_full(headers: &hyper::HeaderMap) -> bool {
 
 const LOCKED: &str = "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>NyPi 看板</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>看板已锁定</h1><p>请打开 <code>nypi board</code> 打印的链接，它带有访问令牌。在手机上，请扫描或粘贴局域网链接。</p>";
 
-const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>NyPi board</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>The page is not built</h1><p>Run <code>scripts/build-board.sh</code>, then rebuild <code>nypi</code>. The API under <code>/api/</code> works meanwhile.</p>";
+const NOT_BUILT: &str = "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>NyPi 看板</title><body style=\"font:16px system-ui;margin:3em auto;max-width:32em;padding:0 1em\"><h1>看板页面尚未构建</h1><p>请运行 <code>scripts/build-board.sh</code>，然后重新构建 <code>nypi</code>。在此期间，<code>/api/</code> 下的接口照常可用。</p>";
 
 async fn handle(
     board: Arc<Board>,
@@ -941,18 +941,28 @@ async fn say(
     let place = Place::of(device, folder);
     let text = text.to_string();
     off_thread(board, move |board| {
-        // Order addressed submissions against dismissals. An ordinary message needs neither
+        // Order addressed submissions against dismissals and against each other: the check, the
+        // send, and the claim happen under one hold, so of two replies racing to one question
+        // one goes to Chat and the other is told it is closed. An ordinary message needs neither
         // the lock nor either receipt file. Check the place and the receipts off the async threads.
         let _admission = reply_to.as_ref().map(|_| board.dismissals.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(target) = &reply_to {
-            match board.decision_open(target) {
-                Ok(true) => {}
-                Ok(false) => return ActionResult::refused(Outcome::DecisionClosed),
+        let claim = match &reply_to {
+            Some(target) => match board.reply_admitted(target) {
+                Ok(Some(claim)) => Some(claim),
+                Ok(None) => return ActionResult::refused(Outcome::DecisionClosed),
                 Err(error) => return ActionResult::refused(Outcome::Failed).because(error.to_string()),
-            }
-        }
+            },
+            None => None,
+        };
         match voice.say(&place, &text, &checked, reply_to) {
-            Said::Sent => ActionResult::done(Outcome::Sent),
+            Said::Sent => {
+                // Only a reply Chat took is held: one refused or with no hub leaves the question
+                // answerable at once.
+                if let Some(claim) = claim {
+                    board.claim_reply(claim);
+                }
+                ActionResult::done(Outcome::Sent)
+            }
             Said::NoHub => ActionResult::refused(Outcome::HubStopping),
             Said::Refused(why) => ActionResult::refused(Outcome::PlaceRefused).because(why),
         }
@@ -1105,24 +1115,11 @@ async fn fingerprints(files: Arc<Vec<std::path::PathBuf>>) -> Vec<super::Stamp> 
     tokio::task::spawn_blocking(move || super::stamps(&files)).await.unwrap_or_default()
 }
 
-/// One server-sent event, scrubbed whole (`Board::scrub`); None when it cannot be written as JSON,
-/// so a broken event is left out rather than sent empty.
+/// One server-sent event, scrubbed whole with the secrets as they are now (`frame::render`); None
+/// when it cannot be written as JSON, so a broken event is left out rather than sent empty. What
+/// every stream sends alike goes as a shared frame instead (`frame::Shared`).
 fn event(board: &Board, event: &LiveEvent) -> Option<Bytes> {
-    let name = match event {
-        LiveEvent::Now { .. } => "now",
-        LiveEvent::Task { .. } => "task",
-        LiveEvent::Chat { .. } => "chat",
-        LiveEvent::ChatTurns { .. } => "chatTurns",
-        LiveEvent::Activation { .. } => "activation",
-        LiveEvent::Plane { .. } => "plane",
-        LiveEvent::PlaneDelta { .. } => "planeDelta",
-        LiveEvent::PlaneTool { .. } => "planeTool",
-        LiveEvent::PlaneEnd { .. } => "planeEnd",
-        LiveEvent::Traces { .. } => "traces",
-    };
-    // JSON text holds no raw newline (one in a string is written `\n`), so it is one `data:` line.
-    let data = board.scrub(event).ok()?;
-    Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
+    super::frame::render(&board.secrets(), event)
 }
 
 /// The user's answer to a join request, given on the board (decision D93). The register is files:
@@ -1160,6 +1157,9 @@ struct Following {
     chat: bool,
     activation: Option<String>,
     traces: bool,
+    /// Whether it is sent what flights write (`flights=0` says no): a reader of the home screen
+    /// alone (NyPi.app's menu-bar stream) needs none of it.
+    flights: bool,
 }
 
 impl Following {
@@ -1173,6 +1173,7 @@ impl Following {
             chat: param(query, "chat").is_some(),
             activation: param(query, "activation"),
             traces: param(query, "traces").is_some(),
+            flights: param(query, "flights").is_none_or(|value| value != "0"),
         }
     }
 
@@ -1184,6 +1185,17 @@ impl Following {
             && !self.traces
             && !self.everyone
             && self.process.is_none()
+    }
+
+    /// Whether any flight may be one this stream shows: a stream of the home screen alone, or one
+    /// that said `flights=0`, does not follow the flight channel at all.
+    fn wants_flights(&self) -> bool {
+        self.flights
+            && (self.everyone
+                || self.process.is_some()
+                || self.chat
+                || self.activation.is_some()
+                || self.task.is_some())
     }
 
     /// Whether the flight `id` of `plane` is one this stream shows; `runs` are the cards whose run
@@ -1199,18 +1211,54 @@ impl Following {
     }
 }
 
+/// Every flight in the air that `ask` shows, whole, as frames: what a stream is sent as it opens,
+/// so a page opened mid-turn misses nothing, and again after it fell behind on the flight channel.
+/// The pieces that follow carry a `seq` that says whether they are in it (decision D101). Notes in
+/// `runs` the cards whose run is of the stream's task.
+fn whole_flights(board: &Board, ask: &Following, runs: &mut HashSet<String>) -> Vec<Bytes> {
+    let flying = [Plane::Chat, Plane::Principal]
+        .into_iter()
+        .filter_map(|plane| board.hub.plane(plane))
+        .chain(board.hub.worker_flights());
+    let mut frames = Vec::new();
+    for live in flying {
+        if ask.task.is_some() && live.task_id == ask.task {
+            runs.insert(live.id.clone());
+        }
+        if ask.shows_flight(live.plane, &live.id, runs) {
+            frames.extend(event(board, &LiveEvent::Plane { live }));
+        }
+    }
+    frames
+}
+
+/// The next of `receiver`'s, or never when there is none.
+async fn next_of<T: Clone>(receiver: &mut Option<broadcast::Receiver<T>>) -> Result<T, broadcast::error::RecvError> {
+    match receiver.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The live stream: the home screen whenever it changes (unless the stream is a page's own for
 /// one task or activation); with `watch=*` every flight, chat's, the Principal's, and every
 /// task's run, as they are written, and with `watch=<card>` that run's; with `task=<id>` that
 /// task's story as it grows and its runs' flights; with `chat=1` the conversation, whole as the
 /// stream opens and then the turns added or changed (decision D127), and chat's flights; with
 /// `activation=<id>` that activation's story as it grows, with the Principal's stack, and its
-/// flight (decision D86); with `traces=1` the traces that changed (decision D122). What a plane
-/// writes reaches it at once, by its hint (`Change::Committed`); a look at the logs every
-/// `Board::look` finds what was written without one. While it is open, it is one of the board's
-/// viewers (decision D104), unless it says `passive=1`: then it brings the same events and counts
-/// as no one reading, so the hub still sends its notices (Telegram, the outbox) while the only
-/// pages open are out of sight (a hidden tab, NyPi.app's menu-bar item or closed window).
+/// flight (decision D86); with `traces=1` the traces that changed (decision D122); with
+/// `flights=0` no flight at all, whatever else it follows. What a plane writes reaches it at once,
+/// by its hint (`Change::Committed`); a look at the logs every `Board::look` finds what was written
+/// without one. While it is open, it is one of the board's viewers (decision D104), unless it says
+/// `passive=1`: then it brings the same events and counts as no one reading, so the hub still sends
+/// its notices (Telegram, the outbox) while the only pages open are out of sight (a hidden tab,
+/// NyPi.app's menu-bar item or closed window).
+///
+/// It hears the hub on two channels (`hub`): the control channel, whose every change it acts on,
+/// and the flight channel, only when it shows flights. Falling behind on one is handled apart from
+/// the other: pieces missed are made good by the flights whole again, and never cost a read of the
+/// conversation whole. What every stream sends alike (the home screen, the traces that changed, a
+/// flight's piece) is a frame made once for all of them (`frame::Shared`).
 fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Body> {
     let ask = Following::of(query);
     let (tx, rx) = mpsc::channel::<Bytes>(256);
@@ -1229,21 +1277,33 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
             false => (None, None),
         };
         let mut changes = board.hub.subscribe();
+        // Subscribed before the flights in the air are read, so no piece written between the two
+        // is missed (one in both is told apart by its `seq`).
+        let mut flights = ask.wants_flights().then(|| board.hub.subscribe_flights());
         // A page's own stream for one task or activation does not follow the home screen, so it
-        // keeps no one reading it (decision D132). Read again first when no stream followed it,
-        // so the first view is current.
+        // keeps no one reading it (decision D132). The first view is current: read again when no
+        // stream followed it (nothing kept it current then), when a change it shows waits to be
+        // read, or when a file it is read from changed with no word to this board (another
+        // process, or a machine that slept while a stream kept the old one); else the one
+        // published is what a read would find, and every stream shares it.
         let page_only = ask.page_only();
         let mut now = match page_only {
             true => None,
             false => {
+                let followed = board.now.receiver_count() > 0;
                 let receiver = board.now.subscribe();
-                super::refresh_now(&board).await;
+                let fresh = followed
+                    && board.hub.now_is_current()
+                    && off_thread(&board, |board| board.now_unchanged()).await.unwrap_or(false);
+                if !fresh {
+                    super::refresh_now(&board).await;
+                }
                 Some(receiver)
             }
         };
         if let Some(now) = now.as_mut() {
-            let current = LiveEvent::Now { now: (**now.borrow_and_update()).clone() };
-            if let Some(first) = event(&board, &current)
+            let current = now.borrow_and_update().clone();
+            if let Some(first) = board.now_frame(&current).frame(&board.secrets())
                 && tx.send(first).await.is_err()
             {
                 return;
@@ -1251,23 +1311,11 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         }
         // The cards whose run is of the stream's task, as their flights say (decision D127).
         let mut runs: HashSet<String> = HashSet::new();
-        // What is being written now, whole, so a page opened mid-turn misses nothing; the
-        // pieces that follow carry a `seq` that says whether they are in it (decision D101).
-        let flying = [Plane::Chat, Plane::Principal]
-            .into_iter()
-            .filter_map(|plane| board.hub.plane(plane))
-            .chain(board.hub.worker_flights());
-        for live in flying {
-            if ask.task.is_some() && live.task_id == ask.task {
-                runs.insert(live.id.clone());
-            }
-            if !ask.shows_flight(live.plane, &live.id, &runs) {
-                continue;
-            }
-            if let Some(flight) = event(&board, &LiveEvent::Plane { live })
-                && tx.send(flight).await.is_err()
-            {
-                return;
+        if flights.is_some() {
+            for flight in whole_flights(&board, &ask, &mut runs) {
+                if tx.send(flight).await.is_err() {
+                    return;
+                }
             }
         }
         let mut story_due = ask.task.as_ref().map(|_| tokio::time::Instant::now());
@@ -1293,7 +1341,8 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
         // never sent chat's empty view waits on it for good.
         let mut seen: Option<Vec<super::Stamp>> = None;
         // The turns this stream sent, to send only what changed after (decision D127); None until
-        // the whole conversation went out, and again after the stream fell behind.
+        // the whole conversation went out, and again after the stream fell behind on the control
+        // channel (never for pieces of flights missed).
         let mut sent_turns: Option<HashMap<String, ChatTurn>> = None;
         // Whether a plane's record is one this stream shows.
         let shows = |log: CommittedLog, ids: &[String]| match log {
@@ -1327,16 +1376,10 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                     None => std::future::pending().await,
                 }
             };
-            let traced = async {
-                match traces.as_mut() {
-                    Some(updates) => updates.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
             let home = async {
                 match now.as_mut() {
                     Some(now) => match now.changed().await {
-                        Ok(()) => Some((**now.borrow_and_update()).clone()),
+                        Ok(()) => Some(now.borrow_and_update().clone()),
                         Err(_) => None,
                     },
                     None => std::future::pending().await,
@@ -1348,7 +1391,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                 _ = board.stop.cancelled() => break,
                 _ = tx.closed() => break,
                 changed = home => match changed {
-                    Some(now) => event(&board, &LiveEvent::Now { now }),
+                    Some(now) => board.now_frame(&now).frame(&board.secrets()),
                     None => break,
                 },
                 change = changes.recv() => {
@@ -1379,23 +1422,7 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             }
                             None
                         }
-                        // A flight begun or told whole names its task: a stream of that task
-                        // follows that run from now on.
-                        Ok(Change::Plane(live)) => {
-                            if ask.task.is_some() && live.task_id == ask.task {
-                                runs.insert(live.id.clone());
-                            }
-                            match ask.shows_flight(live.plane, &live.id, &runs) {
-                                true => event(&board, &LiveEvent::Plane { live: *live }),
-                                false => None,
-                            }
-                        }
-                        Ok(Change::Flight(change)) if ask.shows_flight(change.of().0, change.of().1, &runs) => {
-                            if let FlightChange::End { id, .. } = &change {
-                                runs.remove(id);
-                            }
-                            event(&board, &flight_event(change))
-                        }
+                        Ok(Change::Now | Change::Story { .. } | Change::ChatMoved) => None,
                         // Hints may be among what was missed: look at the logs, send the
                         // conversation whole again, and read the task's story again (a stream of
                         // one task watches no log, and would otherwise wait for its next hint).
@@ -1410,15 +1437,45 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
                             None
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
-                        _ => None,
                     }
                 }
-                update = traced => match update {
-                    Ok(update) => event(&board, &LiveEvent::Traces {
-                        traces: update.traces.clone(),
-                        removed: update.removed.clone(),
-                        resync: false,
-                    }),
+                flight = next_of(&mut flights) => match flight {
+                    Ok(shared) => {
+                        // A flight begun or told whole names its task: a stream of that task
+                        // follows that run from now on, and an ended run is followed no more.
+                        if let LiveEvent::Plane { live } = shared.event()
+                            && ask.task.is_some()
+                            && live.task_id == ask.task
+                        {
+                            runs.insert(live.id.clone());
+                        }
+                        match super::hub::flight_of(shared.event()) {
+                            Some((plane, id)) if ask.shows_flight(plane, id, &runs) => {
+                                if let LiveEvent::PlaneEnd { id, .. } = shared.event() {
+                                    runs.remove(id);
+                                }
+                                shared.frame(&board.secrets())
+                            }
+                            _ => None,
+                        }
+                    }
+                    // Pieces went by unsent: the flights in the air whole again, which the page
+                    // takes in place of what it holds (their `seq` says which pieces follow).
+                    // Nothing else is read again: the control channel missed nothing. The task's
+                    // runs are noted again from the flights in the air, since an end that went by
+                    // unsent would leave its run followed.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        runs.clear();
+                        let frames = whole_flights(&board, &ask, &mut runs);
+                        (!frames.is_empty()).then(|| Bytes::from(frames.concat()))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        flights = None;
+                        None
+                    }
+                },
+                update = next_of(&mut traces) => match update {
+                    Ok(shared) => shared.frame(&board.secrets()),
                     // Some went by unsent: the page reads the list again.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         event(&board, &LiveEvent::Traces { traces: Vec::new(), removed: Vec::new(), resync: true })
@@ -1488,16 +1545,6 @@ fn live(board: &Arc<Board>, query: &str, session: Option<String>) -> Response<Bo
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     secure(&mut response);
     response
-}
-
-fn flight_event(change: FlightChange) -> LiveEvent {
-    match change {
-        FlightChange::Delta { plane, id, seq, thinking, text } => {
-            LiveEvent::PlaneDelta { plane, id, seq, thinking, text }
-        }
-        FlightChange::Tool { plane, id, seq, tool } => LiveEvent::PlaneTool { plane, id, seq, tool },
-        FlightChange::End { plane, id, cancelled } => LiveEvent::PlaneEnd { plane, id, cancelled },
-    }
 }
 
 /// What changed in the planes a stream follows, as its events: the conversation whole the first

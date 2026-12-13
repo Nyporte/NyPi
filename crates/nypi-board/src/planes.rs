@@ -40,12 +40,24 @@ pub(super) fn midnight(now: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// Chat and the Principal for the home screen. Of chat the page reads whether it has a model to
-/// answer on and its flight, which the caller puts in.
-pub fn planes(reads: &ReadCache, paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Planes {
-    Planes {
-        chat: ChatCard { has_model: has_model(paths, settings, now), live: None },
-        principal: principal_card(reads, paths, settings, now),
-    }
+/// answer on and its flight, which the caller puts in. The error is why the Principal's status
+/// did not read (`principal_status`): the card shows it idle, and the home screen says why.
+pub fn planes(
+    reads: &ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> (Planes, Option<std::io::Error>) {
+    let (principal, unread) = principal_card_read(reads, paths, settings, now);
+    (Planes { chat: ChatCard { has_model: has_model(paths, settings, now), live: None }, principal }, unread)
+}
+
+/// The Principal's saved status as `principal/status.json` reads (decision D201): None while no
+/// live writer holds it. A file that does not read is the error, never taken for idle in
+/// silence: the card still draws (as idle, which is all the board can say), and the caller
+/// reports why.
+pub(super) fn principal_status(paths: &Paths) -> Result<Option<principal::SavedStatus>, std::io::Error> {
+    principal::try_saved_status(paths)
 }
 
 /// Whether chat has a model to answer on (decision D152): the settings name one for chat or for
@@ -108,10 +120,25 @@ pub(super) fn principal_card(
     settings: &Settings,
     now: DateTime<Utc>,
 ) -> PrincipalCard {
+    // A stream of one activation draws the card beside its story; the home screen reports an
+    // unreadable status (`planes`), so it is not said twice here.
+    principal_card_read(reads, paths, settings, now).0
+}
+
+/// `principal_card`, with why the status did not read.
+fn principal_card_read(
+    reads: &ReadCache,
+    paths: &Paths,
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> (PrincipalCard, Option<std::io::Error>) {
     let start = midnight(now);
-    let status = principal::saved_status(paths).map(|saved| saved.status).unwrap_or_default();
+    let (status, unread) = match principal_status(paths) {
+        Ok(saved) => (saved.map(|saved| saved.status).unwrap_or_default(), None),
+        Err(error) => (principal::PrincipalStatus::default(), Some(error)),
+    };
     let spends = economics::principal_spends(reads, paths, start.timestamp_millis(), now.timestamp_millis() + 1);
-    PrincipalCard {
+    let card = PrincipalCard {
         model: super::settings::principal_model(settings),
         active: status.active.as_ref().map(|view| card_of(reads, paths, view)),
         suspended: status.suspended.iter().map(|view| card_of(reads, paths, view)).collect(),
@@ -119,18 +146,32 @@ pub(super) fn principal_card(
         decisions_today: activations::decisions_since(paths, start.timestamp_millis()) as u32,
         cost_today: spends.ok().map(|calls| calls.iter().map(|call| call.usage.cost).sum()),
         live: None,
-    }
+    };
+    (card, unread)
 }
 
 /// The newest `limit` turns, oldest first, each with what opens beneath it, built afresh: what
 /// `/api/chat` serves, kept, through `chat_view_shared`.
 #[cfg(test)]
 pub fn chat_view(paths: &Paths, limit: usize) -> ChatView {
-    chat_view_reading(&ReadCache::new(), paths, limit, &mut Inputs::default()).unwrap()
+    match chat_view_reading(&ReadCache::new(), paths, limit, &mut Inputs::default()).unwrap() {
+        ChatRead::Whole(view) | ChatRead::Partial(view) => view,
+    }
+}
+
+/// A chat view as it was read.
+enum ChatRead {
+    /// Read from everything it is made of.
+    Whole(ChatView),
+    /// The audit log did not read, so the tasks' final answers are unknown and their citations
+    /// were read from the ledger's note (`SettledAnswers::cited_in`). The audit log is no input of
+    /// the view, so such a view is never kept: kept, it would be served until some other file
+    /// changed, long after the log reads again.
+    Partial(ChatView),
 }
 
 /// `/api/chat`'s turns, recording every file it reads.
-fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> std::io::Result<ChatView> {
+fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mut Inputs) -> std::io::Result<ChatRead> {
     inputs.read(paths.chat_turns());
     let acknowledged = super::acknowledged_file(paths);
     inputs.read(acknowledged);
@@ -143,15 +184,154 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
     // Release the fold before opening any files referenced by a turn. The snapshot shares
     // the record vector so long replies and tool results need no intermediate copies.
     let log = nypi_core::chat::turn_log(paths).read(Clone::clone)?;
-    let turns = log
-        .visible(limit, |id| !dismissed.contains(&format!("decision:{id}")))
+    let visible = log.visible(limit, |id| !dismissed.contains(&format!("decision:{id}")));
+    // The tasks each turn tells of, once: their final answers are read for all of them together.
+    let told: Vec<Vec<TaskId>> = visible
+        .iter()
+        .map(|turn| turn.stimulus.as_ref().map(|s| stimulus_tasks(paths, s)).unwrap_or_default())
+        .collect();
+    let answers = SettledAnswers::read(reads, paths, &ledger, told.iter().flatten());
+    let kept = Kept { ledger: &ledger, vault: vault.as_ref(), answers: &answers };
+    let turns = visible
         .into_iter()
-        .map(|turn| ChatTurn {
-            attachments: attachments(reads, paths, turn, &ledger, vault.as_ref(), inputs),
+        .zip(&told)
+        .map(|(turn, tasks)| ChatTurn {
+            attachments: attachments(reads, paths, turn, tasks, &kept, inputs),
             ..chat_turn(turn)
         })
         .collect();
-    Ok(ChatView { turns, live: None })
+    let view = ChatView { turns, live: None };
+    Ok(match answers.unread {
+        true => ChatRead::Partial(view),
+        false => ChatRead::Whole(view),
+    })
+}
+
+/// What the turns' attachments are read against, read once for the whole view.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    ledger: &'a BTreeMap<TaskId, TaskRecord>,
+    vault: Option<&'a Vault>,
+    answers: &'a SettledAnswers,
+}
+
+/// The tasks a stimulus tells of: those it names, or, logged before decision D114, the tasks its
+/// activation started.
+fn stimulus_tasks(paths: &Paths, stimulus: &principal::Stimulus) -> Vec<TaskId> {
+    let tasks: Vec<TaskId> = stimulus.task_ids.iter().map(|id| TaskId(id.clone())).collect();
+    if tasks.is_empty() && !stimulus.activation.is_empty() {
+        return nypi_core::ledger::Ledger::new(paths.ledger()).spawned_by(&stimulus.activation);
+    }
+    tasks
+}
+
+/// A task's final answer as its last run settled it (`runSettled`'s `answer`), kept in the read
+/// cache by the task's session file and its last ledger event.
+struct SettledAnswer(String);
+
+/// The final answers of the tasks a chat view tells of, read as a task's story reads them
+/// (`read_model::story`, `StoryStep::Ended.answer`), so the Evidence chip beneath a turn counts
+/// the same citations as the Evidence drawer of its task (decision D87): the report and the final
+/// answer, never the ledger's short note.
+///
+/// Cache rule: an answer is kept by the task's session file (stamped) and named by the task's
+/// last ledger event and round. A run writes its session before it settles, publishes its
+/// `runSettled` (which the audit log records) and only then settles the ledger, so any new answer
+/// comes with a new ledger event, and so with a new name. The audit log itself is no input of the
+/// chat view: it grows with every call of every plane, and the ledger (an input) moves with every
+/// answer that matters here.
+struct SettledAnswers {
+    answers: std::collections::HashMap<TaskId, String>,
+    /// The audit log did not read: the answers missing are unknown, not empty.
+    unread: bool,
+}
+
+impl SettledAnswers {
+    fn read<'a>(
+        reads: &ReadCache,
+        paths: &Paths,
+        ledger: &BTreeMap<TaskId, TaskRecord>,
+        told: impl IntoIterator<Item = &'a TaskId>,
+    ) -> SettledAnswers {
+        let mut out = SettledAnswers { answers: Default::default(), unread: false };
+        // Only a task whose session is there has evidence to count (`evidence::task_steps`), and a
+        // task whose first run has not ended has no answer yet: neither is looked for in the log,
+        // which would be scanned again at every view for an answer that cannot be kept.
+        let mut wanted: Vec<&TaskRecord> = Vec::new();
+        let answerable = |record: &&TaskRecord| {
+            record.session_path.as_ref().is_some_and(|session| session.is_file())
+                && !(record.round == 0 && matches!(record.state, TaskState::Planned | TaskState::Running))
+        };
+        for id in told {
+            let Some(record) = ledger.get(id).filter(answerable) else { continue };
+            if out.answers.contains_key(id) || wanted.iter().any(|known| known.id == *id) {
+                continue;
+            }
+            match Self::kept(reads, record, None) {
+                Some(answer) => {
+                    out.answers.insert(id.clone(), answer);
+                }
+                None => wanted.push(record),
+            }
+        }
+        if wanted.is_empty() {
+            return out;
+        }
+        // One pass over the log for every task not kept yet, from the oldest one's story's start:
+        // its pulses only, which are all a run's end is told by (`story::Scope` takes a task's
+        // pulses by their causes alone).
+        let begun =
+            |record: &TaskRecord| DateTime::parse_from_rfc3339(&record.created).ok().map(|at| at.with_timezone(&Utc));
+        let oldest = wanted.iter().filter_map(|record| begun(record)).min();
+        let from = oldest.map(|at| (at - nypi_core::read_model::story::LEAD).to_rfc3339()).unwrap_or_default();
+        let days = oldest.map_or(2, |at| (Utc::now() - at).num_days().max(0) as usize + 2);
+        let audit = nypi_core::read_model::audit::raw_is_pulse;
+        let pulses = reads.load_window(&paths.audit(), days, &from, |line| {
+            audit(line).then(|| nypi_core::read_model::audit::parse(line)).flatten()
+        });
+        let Ok(pulses) = pulses else {
+            out.unread = true;
+            return out;
+        };
+        for record in wanted {
+            let story = nypi_core::read_model::story::tell(ledger, record, &pulses);
+            // The last run's end, as the drawer takes it (`story::beside`).
+            let answer = story
+                .steps
+                .iter()
+                .rev()
+                .find_map(|step| match step {
+                    nypi_core::read_model::story::Step::Ended { answer, .. } => Some(answer.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Self::kept(reads, record, Some(&answer));
+            out.answers.insert(record.id.clone(), answer);
+        }
+        out
+    }
+
+    /// The answer kept for `record`, or (with `found`) keep that one.
+    fn kept(reads: &ReadCache, record: &TaskRecord, found: Option<&str>) -> Option<String> {
+        let session = record.session_path.as_ref()?;
+        let name = format!("settled-answer|{}|{}|{:?}", record.round, record.heartbeat_at, record.state);
+        let kept = reads.file(session, &name, |_| {
+            let answer = found?.to_string();
+            let weight = answer.len() as u64;
+            Some((SettledAnswer(answer), weight))
+        })?;
+        Some(kept.0.clone())
+    }
+
+    /// What a task's citations are read from beside its report: its final answer; the ledger's
+    /// note only when the log that holds the answer did not read.
+    fn cited_in<'a>(&'a self, record: &'a TaskRecord) -> &'a str {
+        match self.answers.get(&record.id) {
+            Some(answer) => answer,
+            None if self.unread => &record.note,
+            None => "",
+        }
+    }
 }
 
 /// The conversation with its attachments and its turns' traces (`chat_view`, then
@@ -163,43 +343,61 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
 /// knowing.
 pub fn chat_view_shared(reads: &ReadCache, paths: &Paths, limit: usize) -> std::io::Result<ChatView> {
     // Whether the Principal's process lives decides what its saved status says, file unchanged.
-    let alive = principal::saved_status(paths).is_some();
-    let salt = format!("{limit}|{alive}");
-    reads
-        .try_view(&paths.home, "chat", &salt, |inputs| {
-            for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
-                inputs.read(file);
-            }
-            let mut view = chat_view_reading(reads, paths, limit, inputs)?;
-            super::traces::attach(reads, paths, &mut view.turns)?;
-            Ok(Some(view))
-        })
-        .map(Option::unwrap_or_default)
+    // A status that does not read is a state of its own in the salt: the view built while it was
+    // unreadable is never served as one built while it read (the file is an input, so mending it
+    // builds the view again too). The home screen reports why it did not read (`planes`).
+    let principal = match principal_status(paths) {
+        Ok(Some(_)) => "alive",
+        Ok(None) => "idle",
+        Err(_) => "unreadable",
+    };
+    let salt = format!("{limit}|{principal}");
+    // A partial view leaves the cache as an error does, and is served all the same.
+    enum NotKept {
+        Failed(std::io::Error),
+        Partial(Box<ChatView>),
+    }
+    let built = reads.try_view(&paths.home, "chat", &salt, |inputs| {
+        for file in [paths.activations_index(), paths.decisions(), paths.principal_status()] {
+            inputs.read(file);
+        }
+        let (mut view, whole) = match chat_view_reading(reads, paths, limit, inputs).map_err(NotKept::Failed)? {
+            ChatRead::Whole(view) => (view, true),
+            ChatRead::Partial(view) => (view, false),
+        };
+        super::traces::attach(reads, paths, &mut view.turns).map_err(NotKept::Failed)?;
+        match whole {
+            true => Ok(Some(view)),
+            false => Err(NotKept::Partial(Box::new(view))),
+        }
+    });
+    match built {
+        Ok(view) => Ok(view.unwrap_or_default()),
+        Err(NotKept::Partial(view)) => Ok(*view),
+        Err(NotKept::Failed(error)) => Err(error),
+    }
 }
 
 /// What opens beneath a turn's reply (decision D114), drawn from what the planes keep: the
 /// report and evidence of each task a stimulus tells of (for turns logged before D114, the
 /// tasks its activation started), its notes and artifacts, and the lookups the turn made.
-pub(super) fn attachments(
+fn attachments(
     reads: &ReadCache,
     paths: &Paths,
     turn: &nypi_core::chat::TurnRecord,
-    ledger: &BTreeMap<TaskId, TaskRecord>,
-    vault: Option<&nypi_vault::vault::Vault>,
+    tasks: &[TaskId],
+    kept: &Kept,
     inputs: &mut Inputs,
 ) -> Vec<TurnAttachment> {
+    let Kept { ledger, vault, answers } = *kept;
     let mut out = Vec::new();
     if let Some(stimulus) = &turn.stimulus {
-        let mut tasks: Vec<TaskId> = stimulus.task_ids.iter().map(|id| TaskId(id.clone())).collect();
-        if tasks.is_empty() && !stimulus.activation.is_empty() {
-            tasks = nypi_core::ledger::Ledger::new(paths.ledger()).spawned_by(&stimulus.activation);
-        }
         let mut reported_notes: std::collections::HashMap<String, String> = Default::default();
         for id in tasks {
-            let Some(record) = ledger.get(&id) else { continue };
+            let Some(record) = ledger.get(id) else { continue };
             let round = stimulus.task_rounds.get(&id.0).copied().unwrap_or_else(|| {
                 super::traces::ms_of(&turn.at)
-                    .map_or(record.round, |at| nypi_core::ledger::Ledger::new(paths.ledger()).round_at(&id, at))
+                    .map_or(record.round, |at| nypi_core::ledger::Ledger::new(paths.ledger()).round_at(id, at))
             });
             let report_path = vault.and_then(|v| nypi_core::evidence::report_path(v, record, round).ok().flatten());
             if let Some(path) = &report_path {
@@ -234,10 +432,12 @@ pub(super) fn attachments(
                 });
             }
             if round == record.round
-                && let Some(steps) = nypi_core::evidence::task_steps(reads, paths, &id)
+                && let Some(steps) = nypi_core::evidence::task_steps(reads, paths, id)
                     .filter(|steps| !steps.steps.is_empty() || steps.oversized_bytes.is_some())
             {
-                let cited_in = format!("{}\n{}", report.as_deref().unwrap_or_default(), record.note);
+                // What the drawer cites from (`story::beside`): the report and the final answer, so
+                // a task with no `report.md` (the fast lane) counts the citations of its answer.
+                let cited_in = format!("{}\n{}", report.as_deref().unwrap_or_default(), answers.cited_in(record));
                 let manifest = nypi_core::evidence::manifest(&steps, &cited_in);
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
                 out.push(TurnAttachment::Evidence {
@@ -245,7 +445,9 @@ pub(super) fn attachments(
                     verified: count(manifest.cited.len()),
                     unknown: count(manifest.unknown.len()),
                     changes: count(manifest.changes.len()),
-                    unchecked_change: manifest.unchecked_change(),
+                    // Only a task reported Done claims its change was checked (decision D87);
+                    // one running, blocked, failed, or cancelled has said no such thing.
+                    unchecked_change: record.state == TaskState::Done && manifest.unchecked_change(),
                 });
             }
         }
@@ -838,6 +1040,231 @@ mod tests {
         let mut files: Vec<std::path::PathBuf> = walk(&dir);
         files.retain(|path| path.extension().is_some_and(|x| x == "jsonl"));
         files.pop().expect("the session was written")
+    }
+
+    /// A worker's session in its own folder: each call (id, tool, arguments) and the result it
+    /// got, numbered `[tN]` by the harness as it is.
+    fn worker_session(
+        home: &Home,
+        folder: &str,
+        calls: &[(&str, &str, serde_json::Value, &str)],
+    ) -> std::path::PathBuf {
+        let dir = home.paths.home.join("sessions").join(folder);
+        let mut store = nypi_core::session::SessionStore::create(&dir, std::path::Path::new("/work"));
+        let message = |value: serde_json::Value| serde_json::from_value::<nypi_ai::Message>(value).unwrap();
+        store.append_message(nypi_ai::Message::user_text("Fix the build")).unwrap();
+        for (id, tool, arguments, output) in calls {
+            store
+                .append_message(message(json!({ "role": "assistant", "api": "faux", "provider": "faux", "model": "m",
+                    "content": [ { "type": "toolCall", "id": id, "name": tool, "arguments": arguments } ],
+                    "stopReason": "toolUse", "timestamp": 1 })))
+                .unwrap();
+            store
+                .append_message(message(json!({ "role": "toolResult", "toolCallId": id, "toolName": tool,
+                    "content": [ { "type": "text", "text": output } ], "isError": false, "timestamp": 2 })))
+                .unwrap();
+        }
+        let mut files: Vec<std::path::PathBuf> = walk(&dir);
+        files.retain(|path| path.extension().is_some_and(|x| x == "jsonl"));
+        files.pop().expect("the session was written")
+    }
+
+    /// The Evidence chip of `turn`'s first task.
+    fn evidence_of(view: &ChatView, turn: &str) -> (u32, u32, bool) {
+        let turn = view.turns.iter().find(|t| t.turn_id == turn).unwrap();
+        turn.attachments
+            .iter()
+            .find_map(|attachment| match attachment {
+                TurnAttachment::Evidence { verified, unknown, unchecked_change, .. } => {
+                    Some((*verified, *unknown, *unchecked_change))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no Evidence chip: {:?}", turn.attachments))
+    }
+
+    /// P1-25: a task with no `report.md` (the fast lane, `workspace: false`) cites its tool
+    /// results in its final answer. The Evidence chip beneath the turn that tells of it counts
+    /// them as its Evidence drawer does (the answer the run settled with, `runSettled`), not
+    /// from the ledger's short note, which cites nothing.
+    #[test]
+    fn a_fast_lane_tasks_chip_counts_its_final_answers_citations_as_its_drawer_does() {
+        let home = Home::new();
+        let session = worker_session(
+            &home,
+            "fast",
+            &[
+                ("w1", "bash", json!({ "command": "cargo test" }), "[t1] test result: ok"),
+                ("w2", "read", json!({ "path": "/work/src/lib.rs" }), "[t2] fn main() {}"),
+            ],
+        );
+        for event in [
+            json!({ "event": "created", "task": "t-fast", "at": home.ago(100), "goal": "Fix the build",
+                "prompt": "Fix the build", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
+                "sessionPath": session, "cwd": "/work", "pid": 0, "pulse": "p-1" }),
+            json!({ "event": "state", "task": "t-fast", "at": home.ago(50), "state": "done", "note": "Done" }),
+        ] {
+            home.append(&home.paths.ledger(), &event.to_string());
+        }
+        let answer = "The build passes [t1]; the entry point is as it should be [t2]. See also [t9].";
+        home.audit(&[home.pulse(
+            55,
+            "p-2",
+            Some("p-1"),
+            json!({ "kind": "runSettled", "status": { "kind": "done", "text": "Done" }, "answer": answer }),
+        )]);
+        home.turn(json!({ "turnId": "c-fast", "at": home.ago(30), "origin": "principalStimulus",
+            "replyText": "The build passes.", "stimulus": { "activation": "a-1", "kind": "result",
+            "headline": "Build", "mustConvey": [], "taskIds": ["t-fast"] } }));
+        let reads = ReadCache::new();
+        let view = chat_view_shared(&reads, &home.paths, 50).unwrap();
+        let (verified, unknown, unchecked) = evidence_of(&view, "c-fast");
+        assert_eq!((verified, unknown, unchecked), (2, 1, false));
+        let secrets = SecretScrubber::default();
+        let drawer = super::super::story::kept(&reads, &home.paths, "t-fast", &secrets, None).unwrap().unwrap();
+        assert_eq!(drawer.report, None, "no report.md: the answer alone is cited");
+        assert_eq!(
+            (verified as usize, unknown as usize, unchecked),
+            (drawer.verified_refs.len(), drawer.unknown_refs.len(), drawer.unchecked_change),
+            "the chip and the drawer count the same"
+        );
+        // Built again (a turn appended), the answer is the one kept, and still the same count.
+        home.turn(json!({ "turnId": "c-later", "at": home.ago(10), "origin": "userSay", "userText": "Thanks",
+            "replyText": "You're welcome." }));
+        let again = chat_view_shared(&reads, &home.paths, 50).unwrap();
+        assert_eq!(evidence_of(&again, "c-fast"), (2, 1, false));
+    }
+
+    /// P1-25: while the audit log does not read, a task's citations are read from the ledger's
+    /// note, and that view is not kept: once the log reads again, the next view cites the final
+    /// answer the run settled with, though no file the view is made from changed meanwhile. A task
+    /// whose session is gone, or whose first run has not ended, is not looked for in the log.
+    #[test]
+    fn an_unreadable_audit_log_degrades_to_the_note_and_recovers_by_itself() {
+        let home = Home::new();
+        let session = worker_session(
+            &home,
+            "fast",
+            &[
+                ("w1", "bash", json!({ "command": "cargo test" }), "[t1] test result: ok"),
+                ("w2", "read", json!({ "path": "/work/src/lib.rs" }), "[t2] fn main() {}"),
+            ],
+        );
+        let created = |task: &str, session: &std::path::Path| {
+            json!({ "event": "created", "task": task, "at": home.ago(100), "goal": "Fix the build",
+                "prompt": "Fix the build", "owner": "lucia", "origin": "principal", "parent": null, "sessionId": "s1",
+                "sessionPath": session, "cwd": "/work", "pid": 0, "pulse": "p-1" })
+        };
+        let gone = home.paths.home.join("sessions/gone.jsonl");
+        for event in [
+            created("t-fast", &session),
+            json!({ "event": "state", "task": "t-fast", "at": home.ago(50), "state": "done", "note": "Checked [t1]." }),
+            created("t-gone", &gone),
+            json!({ "event": "state", "task": "t-gone", "at": home.ago(50), "state": "done", "note": "Done" }),
+            created("t-new", &session),
+        ] {
+            home.append(&home.paths.ledger(), &event.to_string());
+        }
+        let answer = "The build passes [t1]; the entry point is as it should be [t2]. See also [t9].";
+        home.audit(&[home.pulse(
+            55,
+            "p-2",
+            Some("p-1"),
+            json!({ "kind": "runSettled", "status": { "kind": "done", "text": "Done" }, "answer": answer }),
+        )]);
+        home.turn(json!({ "turnId": "c-fast", "at": home.ago(30), "origin": "principalStimulus",
+            "replyText": "The build passes.", "stimulus": { "activation": "a-1", "kind": "result",
+            "headline": "Build", "mustConvey": [], "taskIds": ["t-fast"] } }));
+        let ledger = nypi_core::ledger::Ledger::new(home.paths.ledger()).try_snapshot().unwrap();
+        let reads = ReadCache::new();
+        let only = |id: &str| SettledAnswers::read(&reads, &home.paths, &ledger, [&TaskId(id.into())]);
+        for id in ["t-gone", "t-new"] {
+            let answers = only(id);
+            assert!(answers.answers.is_empty() && !answers.unread, "{id} is not looked for");
+        }
+
+        // The day's audit file stops reading: a folder where the file was.
+        let mut days = walk(&home.paths.audit());
+        days.retain(|path| path.extension().is_some_and(|x| x == "jsonl"));
+        let day = days.pop().expect("the audit log was written");
+        let saved = home.paths.home.join("audit-saved.jsonl");
+        std::fs::rename(&day, &saved).unwrap();
+        std::fs::create_dir(&day).unwrap();
+        assert!(only("t-fast").unread);
+        for _ in 0..2 {
+            let view = chat_view_shared(&reads, &home.paths, 50).unwrap();
+            assert_eq!(evidence_of(&view, "c-fast"), (1, 0, false), "the note's citations while the log is unread");
+        }
+
+        std::fs::remove_dir(&day).unwrap();
+        std::fs::rename(&saved, &day).unwrap();
+        let view = chat_view_shared(&reads, &home.paths, 50).unwrap();
+        assert_eq!(evidence_of(&view, "c-fast"), (2, 1, false), "the final answer's, with nothing else changed");
+        let built = reads.stats().views_built;
+        assert_eq!(evidence_of(&chat_view_shared(&reads, &home.paths, 50).unwrap(), "c-fast"), (2, 1, false));
+        assert_eq!(reads.stats().views_built, built, "the whole view is kept");
+    }
+
+    /// P1-25: only a task that reported Done claims its changes were checked. One running,
+    /// blocked, failed, or cancelled that changed a file with no check after it shows no amber
+    /// "unchecked change" on its chip, as its drawer shows none; one Done does, on both.
+    #[test]
+    fn only_a_done_task_shows_an_unchecked_change() {
+        let home = Home::new();
+        let reads = ReadCache::new();
+        let secrets = SecretScrubber::default();
+        for (n, state) in ["running", "blockedOnUser", "failed", "cancelled", "done"].into_iter().enumerate() {
+            let id = format!("t-{state}");
+            let session = worker_session(
+                &home,
+                state,
+                &[("w1", "write", json!({ "path": "/work/notes.txt", "content": "x" }), "[t1] wrote 1 byte")],
+            );
+            for event in [
+                json!({ "event": "created", "task": id, "at": home.ago(100), "goal": "Edit notes",
+                    "prompt": "Edit notes", "owner": "lucia", "origin": "principal", "parent": null,
+                    "sessionId": format!("s-{state}"), "sessionPath": session, "cwd": "/work", "pid": 0,
+                    "pulse": format!("p-{n}") }),
+                json!({ "event": "state", "task": id, "at": home.ago(50), "state": state, "note": "" }),
+            ] {
+                home.append(&home.paths.ledger(), &event.to_string());
+            }
+            let turn = format!("c-{state}");
+            home.turn(json!({ "turnId": turn, "at": home.ago(30), "origin": "principalStimulus",
+                "replyText": "Notes.", "stimulus": { "activation": "a-1", "kind": "result", "headline": "Notes",
+                "mustConvey": [], "taskIds": [id] } }));
+            let view = chat_view_shared(&reads, &home.paths, 50).unwrap();
+            let (.., unchecked) = evidence_of(&view, &turn);
+            assert_eq!(unchecked, state == "done", "{state}");
+            let drawer = super::super::story::kept(&reads, &home.paths, &id, &secrets, None).unwrap().unwrap();
+            assert_eq!(unchecked, drawer.unchecked_change, "{state}: the chip and the drawer agree");
+        }
+    }
+
+    /// DESIGN-8: a `principal/status.json` that does not read is no Principal at rest in silence:
+    /// the card is drawn idle, the error goes to whoever reports it, and the shared chat view
+    /// built meanwhile is told apart from one built while it read.
+    #[test]
+    fn an_unreadable_principal_status_is_shown_idle_and_reported() {
+        let home = Home::new();
+        let settings = Settings::default();
+        let status = home.paths.principal_status();
+        std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+        std::fs::write(&status, b"{ torn").unwrap();
+        let reads = ReadCache::new();
+        let (planes, unread) = planes(&reads, &home.paths, &settings, Utc::now());
+        assert!(unread.is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(planes.principal.active.is_none() && planes.principal.queued.is_empty());
+        home.turn(json!({ "turnId": "c-1", "at": home.ago(30), "origin": "userSay", "userText": "Hi", "replyText": "Hello." }));
+        let torn = chat_view_shared(&reads, &home.paths, 50).unwrap();
+        assert_eq!(torn.turns.len(), 1);
+        // Mended (no live writer: idle), it reads, and the view is built again for it.
+        std::fs::remove_file(&status).unwrap();
+        let built = reads.stats().views_built;
+        let (_, unread) = super::planes(&reads, &home.paths, &settings, Utc::now());
+        assert!(unread.is_none());
+        assert_eq!(chat_view_shared(&reads, &home.paths, 50).unwrap(), torn);
+        assert_eq!(reads.stats().views_built, built + 1, "an unreadable status is a state of the view's own");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

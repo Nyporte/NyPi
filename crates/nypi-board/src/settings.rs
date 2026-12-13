@@ -51,7 +51,7 @@ fn applies_from(id: SlotId, settings: &Settings) -> AppliesFrom {
         live_settings::AppliesFrom::Turn => AppliesFrom::Turn,
         live_settings::AppliesFrom::Lookup => AppliesFrom::Lookup,
         // While a coding agent runs the Principal, this model only stands in when that fails.
-        live_settings::AppliesFrom::Activation if settings.principal.runner_for(&settings.tasks).is_some() => {
+        live_settings::AppliesFrom::Activation if matches!(principal_head(settings), Some(WorkerRunner::Acp(_))) => {
             AppliesFrom::Takeover
         }
         live_settings::AppliesFrom::Activation => AppliesFrom::Activation,
@@ -253,22 +253,33 @@ fn runners(settings: &Settings, role: RunnerRole) -> RunnerSettings {
     RunnerSettings { order: runner_order(settings, role), models, thinking }
 }
 
-/// Preferred executor on the board before the first live step reports the actual one.
+/// The executor an activation tries first (decisions D200, D205): the head of the Principal's
+/// effective order, `runnerOrder` when the file has one, else the legacy single runner (an `auto`
+/// Principal resolved against `tasks.defaultRunner`, never against the Worker's `runnerOrder`)
+/// with native after it only when `fallbackToNative` says so. The one reading of it that the
+/// Principal's card (`principal_model`), its slot's `applies_from`, and the fleet Overview's
+/// `principal_order` (`runner_order`) share, so the three never disagree on what runs first.
+fn principal_head(settings: &Settings) -> Option<WorkerRunner> {
+    settings.principal.order(&settings.tasks).into_iter().next()
+}
+
+/// Preferred executor on the board before the first live step reports the actual one: a harness
+/// by name, with its own model for this plane when one is set (`runnerModels`, an explicit null
+/// choosing the harness's default; else a legacy `acpModel` of the harness that file named), or
+/// NyPi's own model when native runs first (`principal.model`, else `defaultModel`). A model that
+/// is only blanks names none, and one written with blanks around it is shown without them.
 pub fn principal_model(settings: &Settings) -> String {
-    match settings.principal.runner_for(&settings.tasks) {
-        Some(name) => settings
-            .principal
-            .model_for(&name, &settings.tasks)
-            .filter(|id| !id.trim().is_empty())
-            .map(|model| format!("{name}/{model}"))
-            .unwrap_or(name),
-        None => settings
-            .principal
-            .model
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .or_else(|| settings.default_model.clone())
+    let named = |model: Option<&str>| model.map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
+    match principal_head(settings) {
+        Some(WorkerRunner::Acp(name)) => match named(settings.principal.model_for(&name, &settings.tasks).as_deref()) {
+            Some(model) => format!("{name}/{model}"),
+            None => name,
+        },
+        Some(WorkerRunner::Native) => named(settings.principal.model.as_deref())
+            .or_else(|| named(settings.default_model.as_deref()))
             .unwrap_or_default(),
+        // A loaded order is never empty and never `auto` (`read_runner_order`).
+        Some(WorkerRunner::Auto) | None => String::new(),
     }
 }
 
@@ -538,6 +549,92 @@ mod tests {
             assert_eq!(fleet.worker_order, worker);
             assert_eq!(fleet.principal_order, runners(&setting, RunnerRole::Principal).order);
             assert_eq!(fleet.worker_order, runners(&setting, RunnerRole::Worker).order);
+        }
+    }
+
+    /// Decisions D200, D205, D219: the Principal's card, its model slot's `applies_from`, and the
+    /// fleet Overview read one effective order, whatever older keys the file still holds beside
+    /// `runnerOrder`, `runnerModels`, and `runnerThinking`; models are shown trimmed, and a blank
+    /// one names none.
+    #[test]
+    fn the_principal_card_slot_and_overview_agree_on_the_order_head() {
+        let (_dir, paths) = home();
+        let reads = nypi_core::read_model::ReadCache::new();
+        let cases = [
+            // `runnerOrder` overrides the legacy runner, its acpModel, and its fallback switch.
+            (
+                serde_json::json!({ "principal": { "runner": "agy", "acpModel": "legacy-m", "fallbackToNative": false,
+                    "runnerOrder": ["codex", "native"], "runnerThinking": { "codex": "high" } } }),
+                "codex",
+                vec!["codex", "native"],
+            ),
+            // An explicit null keeps the harness's own default over a legacy acpModel.
+            (
+                serde_json::json!({ "principal": { "runner": "agy", "acpModel": "legacy-m",
+                    "runnerOrder": ["agy"], "runnerModels": { "agy": null } } }),
+                "agy",
+                vec!["agy"],
+            ),
+            // A legacy acpModel still names the model of the harness its file named.
+            (
+                serde_json::json!({ "principal": { "runner": "agy", "acpModel": " legacy-m " } }),
+                "agy/legacy-m",
+                vec!["agy"],
+            ),
+            // A harness model written with blanks is shown without them.
+            (
+                serde_json::json!({ "principal": { "runnerOrder": ["codex"], "runnerModels": { "codex": "  m1 " } } }),
+                "codex/m1",
+                vec!["codex"],
+            ),
+            // Native first: the Principal's own model, blanks naming none, then the default model.
+            (
+                serde_json::json!({ "defaultModel": " faux/work ", "principal": { "model": "   ",
+                    "runnerOrder": ["native", "agy"], "runnerModels": { "agy": "a1" } } }),
+                "faux/work",
+                vec!["native", "agy"],
+            ),
+            (
+                serde_json::json!({ "defaultModel": "faux/work", "principal": { "model": " faux/lead ",
+                    "runnerOrder": ["native"] } }),
+                "faux/lead",
+                vec!["native"],
+            ),
+            (
+                serde_json::json!({ "defaultModel": "  ", "principal": { "runnerOrder": ["native"] } }),
+                "",
+                vec!["native"],
+            ),
+            // An automatic legacy Principal takes `tasks.defaultRunner` and its acpModel; the
+            // Worker's `runnerOrder` and its fallback do not move it (decision D205).
+            (
+                serde_json::json!({ "principal": { "runner": "auto", "acpModel": "cx-m" },
+                    "tasks": { "defaultRunner": "codex", "runnerOrder": ["agy", "native"] } }),
+                "codex/cx-m",
+                vec!["codex"],
+            ),
+            // The legacy fallback puts native after the legacy runner only.
+            (
+                serde_json::json!({ "principal": { "runner": "agy", "fallbackToNative": true } }),
+                "agy",
+                vec!["agy", "native"],
+            ),
+        ];
+        for (file, model, order) in cases {
+            let mut file = file;
+            file["envFiles"] = serde_json::json!([]);
+            std::fs::write(paths.settings(), serde_json::to_vec(&file).unwrap()).unwrap();
+            let settings = load(&paths).unwrap();
+            let fleet = overview(&reads, &paths, &settings).unwrap();
+            assert_eq!(fleet.principal_order, order, "{file}");
+            assert_eq!(principal_model(&settings), model, "{file}");
+            let head = &fleet.principal_order[0];
+            let expected = if head == "native" { AppliesFrom::Activation } else { AppliesFrom::Takeover };
+            assert_eq!(applies_from(SlotId::Principal, &settings), expected, "{file}");
+            if head != "native" {
+                assert!(principal_model(&settings).split('/').next() == Some(head.as_str()), "{file}");
+            }
+            assert_eq!(fleet.principal_order, runners(&settings, RunnerRole::Principal).order, "{file}");
         }
     }
 
