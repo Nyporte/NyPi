@@ -282,27 +282,85 @@ pub struct MemoryStore {
     live: crate::jsonl::Folded<Live>,
 }
 
-/// The live memories as the log's events leave them, in the order they were added.
+/// The live memories as the log's events leave them, in the order they were added, with what
+/// ranking needs of them made once rather than at every query: their parsed times, kept in step
+/// with every event, and the BM25 corpus of their words, made at the first search after the words
+/// changed.
 #[derive(Default)]
 struct Live {
     /// Shared with whoever is reading; copied only when an event arrives while someone still is.
     list: Arc<Vec<Memory>>,
     /// Where each id is in `list`.
     place: std::collections::HashMap<String, usize>,
+    /// The parsed `created` and `recalls` of each memory, at the same place as in `list`.
+    stamps: Arc<Vec<Stamps>>,
+    /// The corpus of `list`'s documents (`document`), in `list`'s order. Emptied only when a
+    /// memory comes or goes or its text or tags change: a recall, or an update of importance,
+    /// emotion, sensitivity, or embedding, changes no word, so the corpus stands.
+    corpus: std::sync::OnceLock<Arc<Corpus>>,
 }
 
-impl Live {
-    fn remove(&mut self, id: &str) {
-        let Some(index) = self.place.remove(id) else { return };
-        Arc::make_mut(&mut self.list).remove(index);
-        for place in self.place.values_mut().filter(|place| **place > index) {
-            *place -= 1;
+/// A memory's times as ranking reads them, parsed once when its event is taken in. A time that
+/// does not parse stays None, which activation reads exactly as it reads the unparsed text.
+#[derive(Clone, Debug, Default)]
+struct Stamps {
+    created: Option<chrono::DateTime<chrono::Utc>>,
+    /// In the order of `Memory::recalls`, as many.
+    recalls: Vec<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+fn parse_time(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|t| t.with_timezone(&chrono::Utc))
+}
+
+impl Stamps {
+    fn of(memory: &Memory) -> Stamps {
+        Stamps {
+            created: parse_time(&memory.created),
+            recalls: memory.recalls.iter().map(|at| parse_time(at)).collect(),
         }
     }
 
-    fn get_mut(&mut self, id: &str) -> Option<&mut Memory> {
+    /// Creation first, then each recall, the order activation sums them in.
+    fn times(&self) -> impl Iterator<Item = Option<chrono::DateTime<chrono::Utc>>> + '_ {
+        std::iter::once(self.created).chain(self.recalls.iter().copied())
+    }
+}
+
+impl Live {
+    /// The words of the memories changed: the next search makes the corpus again.
+    fn words_changed(&mut self) {
+        self.corpus = std::sync::OnceLock::new();
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some(index) = self.place.remove(id) else { return };
+        Arc::make_mut(&mut self.list).remove(index);
+        Arc::make_mut(&mut self.stamps).remove(index);
+        for place in self.place.values_mut().filter(|place| **place > index) {
+            *place -= 1;
+        }
+        self.words_changed();
+    }
+
+    fn push(&mut self, memory: Memory) {
+        self.place.insert(memory.id.clone(), self.list.len());
+        Arc::make_mut(&mut self.stamps).push(Stamps::of(&memory));
+        Arc::make_mut(&mut self.list).push(memory);
+        self.words_changed();
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<(&mut Memory, &mut Stamps)> {
         let index = *self.place.get(id)?;
-        Arc::make_mut(&mut self.list).get_mut(index)
+        let memory = Arc::make_mut(&mut self.list).get_mut(index)?;
+        let stamps = Arc::make_mut(&mut self.stamps).get_mut(index)?;
+        Some((memory, stamps))
+    }
+
+    /// The corpus of the memories now, made if the words changed since it was last made. Called
+    /// under the fold's lock, so it is made once however many search at the same time.
+    fn corpus(&self) -> Arc<Corpus> {
+        self.corpus.get_or_init(|| Arc::new(corpus_of(&self.list))).clone()
     }
 }
 
@@ -334,15 +392,17 @@ fn take_in(live: &mut Live, line: &str) {
             };
             // Added again under the same id, it is the newer one, in the newer place.
             live.remove(&id);
-            live.place.insert(id, live.list.len());
-            Arc::make_mut(&mut live.list).push(memory);
+            live.push(memory);
         }
         MemoryEvent::Updated { id, text, tags, importance, emotion, sensitive, embedding, .. } => {
-            if let Some(memory) = live.get_mut(&id) {
+            let mut words_changed = false;
+            if let Some((memory, _)) = live.get_mut(&id) {
                 if let Some(text) = text {
+                    words_changed |= memory.text != text;
                     memory.text = text;
                 }
                 if let Some(tags) = tags {
+                    words_changed |= memory.tags != tags;
                     memory.tags = tags;
                 }
                 if let Some(importance) = importance {
@@ -358,12 +418,18 @@ fn take_in(live: &mut Live, line: &str) {
                     memory.embedding = embedding;
                 }
             }
+            if words_changed {
+                live.words_changed();
+            }
         }
         MemoryEvent::Recalled { id, at } => {
-            if let Some(memory) = live.get_mut(&id) {
+            if let Some((memory, stamps)) = live.get_mut(&id) {
+                // The parsed times follow `recalls` one for one, trimmed alike.
+                stamps.recalls.push(parse_time(&at));
                 memory.recalls.push(at.clone());
                 if memory.recalls.len() > RECALLS_KEPT {
                     memory.recalls.remove(0);
+                    stamps.recalls.remove(0);
                 }
                 memory.last_recalled = Some(at);
                 memory.recall_count += 1;
@@ -435,10 +501,27 @@ impl MemoryStore {
         query_embedding: Option<(&str, &[f32])>,
         weights: &RetrievalWeights,
     ) -> std::io::Result<Vec<Hit>> {
-        let memories = self.snapshot()?;
-        let hits = rank(&memories, query, limit, query_embedding, weights, chrono::Utc::now());
+        let hits = self.ranked(query, limit, query_embedding, weights, chrono::Utc::now())?;
         self.record_recalls(hits.iter().map(|h| h.memory.id.as_str()));
         Ok(hits)
+    }
+
+    /// `rank` over the live memories at `now`, with the corpus and parsed times the fold keeps:
+    /// the same hits, scores, and order as `rank` of a snapshot, without tokenizing every memory
+    /// and parsing every time again at each query.
+    fn ranked(
+        &self,
+        query: &str,
+        limit: usize,
+        query_embedding: Option<(&str, &[f32])>,
+        weights: &RetrievalWeights,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> std::io::Result<Vec<Hit>> {
+        // One look under the fold's lock, so the three agree on which memory is at which place.
+        let (memories, corpus, stamps) =
+            self.live.read(|live| (live.list.clone(), live.corpus(), live.stamps.clone()))?;
+        let activation_of = |index: usize, tau: f64| activation_at(stamps[index].times(), tau, now);
+        Ok(rank_in(&memories, &corpus, activation_of, query, limit, query_embedding, weights))
     }
 
     /// Embed memories that have no vector from the active embedding model (none yet, or another
@@ -457,19 +540,25 @@ impl MemoryStore {
         for batch in stale.chunks(8) {
             let texts: Vec<String> = batch.iter().map(|m| embedding_text(&m.text, &m.tags)).collect();
             let (reference, vectors) = embeddings.embed(&texts, EmbedKind::Document).await?;
-            for (memory, vector) in batch.iter().zip(vectors) {
-                self.append(&MemoryEvent::Updated {
+            let at = now();
+            let updates: Vec<MemoryEvent> = batch
+                .iter()
+                .zip(vectors)
+                .map(|(memory, vector)| MemoryEvent::Updated {
                     id: memory.id.clone(),
-                    at: now(),
+                    at: at.clone(),
                     text: None,
                     tags: None,
                     importance: None,
                     emotion: None,
                     sensitive: None,
                     embedding: Some((reference.clone(), vector)),
-                })?;
-                done += 1;
-            }
+                })
+                .collect();
+            // One write and one sync for the chunk, not one per memory: the vectors of a chunk
+            // come together and are kept together, or none of them is.
+            crate::jsonl::append_all(&self.path, &updates)?;
+            done += updates.len();
         }
         Ok(done)
     }
@@ -505,9 +594,30 @@ pub fn rank(
     weights: &RetrievalWeights,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Hit> {
-    let terms = Corpus::terms(query);
+    let corpus = corpus_of(memories);
+    let activation_of = |index: usize, tau: f64| activation(&memories[index], tau, now);
+    rank_in(memories, &corpus, activation_of, query, limit, query_embedding, weights)
+}
+
+/// The BM25 corpus of these memories' words, in their order.
+fn corpus_of(memories: &[Memory]) -> Corpus {
     let texts: Vec<String> = memories.iter().map(document).collect();
-    let corpus = Corpus::new(texts.iter().map(String::as_str));
+    Corpus::new(texts.iter().map(String::as_str))
+}
+
+/// `rank`, with the corpus of `memories` and each one's activation (by its place and the time
+/// constant of its kind) given: from scratch for `rank`, from the fold's cache for a search. One
+/// body for both, so they cannot score or order differently.
+fn rank_in(
+    memories: &[Memory],
+    corpus: &Corpus,
+    activation_of: impl Fn(usize, f64) -> f64,
+    query: &str,
+    limit: usize,
+    query_embedding: Option<(&str, &[f32])>,
+    weights: &RetrievalWeights,
+) -> Vec<Hit> {
+    let terms = Corpus::terms(query);
     let blend = weights.blend();
     let [wr, wi, we, wa] = weights.normalized();
     let mut hits: Vec<Hit> = memories
@@ -527,7 +637,7 @@ pub fn rank(
                 relevance,
                 importance: memory.importance,
                 emotion: memory.emotion.map_or(0.0, |e| e.arousal),
-                activation: activation(memory, weights.tau(memory.kind), now),
+                activation: activation_of(index, weights.tau(memory.kind)),
             };
             let score = relevance * (wr + wi * factors.importance + we * factors.emotion + wa * factors.activation);
             Some(Hit { memory: memory.clone(), score, factors })
@@ -543,16 +653,20 @@ pub fn rank(
 /// ACT-R-style base-level activation, squashed to 0..1: `ln(1 + Σ (age_j / tau)^-0.5)` over the
 /// creation and every recall, so a memory in use stays strong and an unused one fades.
 pub fn activation(memory: &Memory, tau_days: f64, now: chrono::DateTime<chrono::Utc>) -> f64 {
-    let age_days = |at: &str| {
-        chrono::DateTime::parse_from_rfc3339(at)
-            .map(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 86_400.0)
-            .unwrap_or(tau_days)
-            .max(MIN_AGE_DAYS)
+    activation_at(Stamps::of(memory).times(), tau_days, now)
+}
+
+/// `activation` from times already parsed, creation first: a time that did not parse counts as
+/// `tau_days` old, as an unparsable text always did.
+fn activation_at(
+    times: impl Iterator<Item = Option<chrono::DateTime<chrono::Utc>>>,
+    tau_days: f64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> f64 {
+    let age_days = |at: Option<chrono::DateTime<chrono::Utc>>| {
+        at.map(|t| (now - t).num_seconds() as f64 / 86_400.0).unwrap_or(tau_days).max(MIN_AGE_DAYS)
     };
-    let sum: f64 = std::iter::once(memory.created.as_str())
-        .chain(memory.recalls.iter().map(String::as_str))
-        .map(|at| (age_days(at) / tau_days).powf(-0.5))
-        .sum();
+    let sum: f64 = times.map(|at| (age_days(at) / tau_days).powf(-0.5)).sum();
     let raw = (1.0 + sum).ln();
     raw / (raw + 1.0)
 }
@@ -791,5 +905,165 @@ mod tests {
         assert!(store.get("m-00003").unwrap().is_none());
         assert_eq!(after[3].id, "m-00004", "the order of the rest stands");
         assert_eq!(first.len(), 1500, "a reader's snapshot is not changed under it");
+    }
+
+    /// The corpus the fold keeps for searching right now.
+    fn corpus_now(store: &MemoryStore) -> Arc<Corpus> {
+        store.live.read(Live::corpus).unwrap()
+    }
+
+    /// The fields an update sets, the rest left out.
+    #[derive(Default)]
+    struct Change {
+        text: Option<String>,
+        tags: Option<Vec<String>>,
+        importance: Option<f64>,
+        emotion: Option<Emotion>,
+        sensitive: Option<bool>,
+        embedding: Option<(String, Vec<f32>)>,
+    }
+
+    fn updated(id: &str, change: Change) -> MemoryEvent {
+        let Change { text, tags, importance, emotion, sensitive, embedding } = change;
+        MemoryEvent::Updated { id: id.into(), at: now(), text, tags, importance, emotion, sensitive, embedding }
+    }
+
+    /// The corpus is made once and kept across recalls and updates that change no word
+    /// (importance, emotion, an embedding, the same text again); it is made again when a memory
+    /// comes or goes, or its text or tags change, and not for forgetting an id nobody has.
+    #[test]
+    fn the_corpus_is_kept_until_the_words_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path().join("memories.jsonl"));
+        let a = store.add(NewMemory { text: "The user's editor is Helix.".into(), ..Default::default() }).unwrap();
+        let b = store.add(NewMemory { text: "The user's cat is Miso.".into(), ..Default::default() }).unwrap();
+        let first = corpus_now(&store);
+        assert!(Arc::ptr_eq(&first, &corpus_now(&store)), "made once");
+
+        let w = RetrievalWeights::default();
+        assert!(!store.search("editor", 5, None, &w).unwrap().is_empty(), "a search records a recall");
+        store.record_recalls([a.as_str(), b.as_str()]);
+        let kept = |event: MemoryEvent| {
+            store.append(&event).unwrap();
+            assert!(Arc::ptr_eq(&first, &corpus_now(&store)), "rebuilt for {event:?}");
+        };
+        kept(updated(&a, Change { embedding: Some(("m".into(), vec![1.0, 0.0])), ..Default::default() }));
+        kept(updated(&a, Change { importance: Some(0.9), emotion: Some(Emotion::default()), ..Default::default() }));
+        kept(updated(&b, Change { sensitive: Some(true), ..Default::default() }));
+        kept(updated(&a, Change { text: Some("The user's editor is Helix.".into()), ..Default::default() }));
+        kept(updated("m-unknown", Change { text: Some("not here".into()), ..Default::default() }));
+        kept(MemoryEvent::Forgotten { id: "m-unknown".into(), at: now(), reason: "never was".into() });
+
+        let mut last = first;
+        let mut changed = |event: MemoryEvent| {
+            store.append(&event).unwrap();
+            let now = corpus_now(&store);
+            assert!(!Arc::ptr_eq(&last, &now), "kept across {event:?}");
+            last = now;
+        };
+        changed(updated(&a, Change { text: Some("The user's editor is Zed.".into()), ..Default::default() }));
+        changed(updated(&a, Change { tags: Some(vec!["tools".into()]), ..Default::default() }));
+        changed(MemoryEvent::Forgotten { id: b.clone(), at: now(), reason: "gone".into() });
+        let c = store.add(NewMemory { text: "The user lives in Lisbon.".into(), ..Default::default() }).unwrap();
+        assert!(!Arc::ptr_eq(&last, &corpus_now(&store)), "a new memory");
+        assert_eq!(store.search("Zed tools", 5, None, &w).unwrap()[0].memory.id, a, "the new words are found");
+        assert_eq!(store.search("Lisbon", 5, None, &w).unwrap()[0].memory.id, c);
+        assert!(store.search("Miso", 5, None, &w).unwrap().is_empty(), "a forgotten memory's words are not");
+    }
+
+    /// A search over the fold's corpus and parsed times gives exactly what `rank` gives for the
+    /// same memories at the same moment: the same hits, scores, factors, and order, with vectors,
+    /// recalls (more than are kept), ties, a time that does not parse, and a limit.
+    #[test]
+    fn a_search_ranks_exactly_as_rank_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.jsonl");
+        let store = MemoryStore::new(path.clone());
+        let at = chrono::Utc::now();
+        let ago = |days: i64| (at - chrono::Duration::days(days)).to_rfc3339();
+        let mut events = Vec::new();
+        for n in 0..30i64 {
+            let vector = vec![(n % 5) as f32, 1.0, (n % 3) as f32];
+            events.push(MemoryEvent::Added {
+                id: format!("m-{n:02}"),
+                at: if n == 7 { "not a time".into() } else { ago(n * 11) },
+                text: format!("The user's meeting with Anna number {} is on day {n}", n % 4),
+                tags: if n % 2 == 0 { vec!["meeting".into()] } else { vec![] },
+                kind: [MemoryKind::Event, MemoryKind::Fact, MemoryKind::Person][n as usize % 3],
+                importance: (n % 10) as f64 / 10.0,
+                provenance: Provenance::default(),
+                emotion: (n % 4 == 0).then_some(Emotion { valence: 0.2, arousal: 0.7 }),
+                sensitive: false,
+                embedding: (n % 3 != 0).then(|| (if n % 6 == 1 { "other" } else { "m" }.into(), vector)),
+            });
+        }
+        for n in 0..(RECALLS_KEPT as i64 + 5) {
+            events.push(MemoryEvent::Recalled { id: "m-04".into(), at: ago(n % 40) });
+        }
+        events.push(MemoryEvent::Recalled { id: "m-09".into(), at: "garbled".into() });
+        events.push(updated("m-12", Change { text: Some("Lunch with Anna".into()), ..Default::default() }));
+        events.push(MemoryEvent::Forgotten { id: "m-13".into(), at: ago(0), reason: "wrong".into() });
+        crate::jsonl::append_all(&path, &events).unwrap();
+
+        let w = RetrievalWeights { floor: 0.0, ..Default::default() };
+        let memories = store.snapshot().unwrap();
+        assert_eq!(memories.iter().find(|m| m.id == "m-04").unwrap().recalls.len(), RECALLS_KEPT);
+        let view = |hits: Vec<Hit>| -> Vec<(String, u64, [u64; 4])> {
+            hits.into_iter()
+                .map(|hit| {
+                    let f = hit.factors;
+                    let bits = [f.relevance, f.importance, f.emotion, f.activation].map(f64::to_bits);
+                    (hit.memory.id, hit.score.to_bits(), bits)
+                })
+                .collect()
+        };
+        let vector = [2.0f32, 1.0, 1.0];
+        for (query, embedding, limit) in [
+            ("meeting with Anna", None, 50),
+            ("meeting with Anna", Some(("m", &vector[..])), 50),
+            ("Anna number 2", Some(("m", &vector[..])), 5),
+            ("lunch", None, 3),
+            ("nothing matches this", None, 10),
+            ("day", Some(("other", &vector[..])), 0),
+        ] {
+            let cached = store.ranked(query, limit, embedding, &w, at).unwrap();
+            let fresh = rank(&memories, query, limit, embedding, &w, at);
+            assert_eq!(view(cached), view(fresh), "{query}");
+        }
+    }
+
+    /// An embedding source for tests: a fixed vector for every text, counted.
+    struct Fixed(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Embed for Fixed {
+        fn active(&self) -> Option<String> {
+            Some("local/fixed".into())
+        }
+
+        async fn embed(&self, inputs: &[String], _: EmbedKind) -> anyhow::Result<(String, Vec<Vec<f32>>)> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(("local/fixed".into(), inputs.iter().map(|_| vec![0.5, 0.5]).collect()))
+        }
+    }
+
+    /// Backfill writes each chunk of vectors as one append (one sync), and embeds every stale
+    /// memory once.
+    #[tokio::test]
+    async fn backfill_appends_each_chunk_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path().join("memories.jsonl"));
+        for n in 0..20 {
+            store.add(NewMemory { text: format!("memory {n}"), ..Default::default() }).unwrap();
+        }
+        let source = Fixed(Default::default());
+        let before = crate::jsonl::tests::commits();
+        assert_eq!(store.backfill(&source, 100).await.unwrap(), 20);
+        assert_eq!(crate::jsonl::tests::commits() - before, 3, "chunks of 8, 8, and 4");
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let memories = store.snapshot().unwrap();
+        assert!(memories.iter().all(|m| m.embedding == Some(("local/fixed".into(), vec![0.5, 0.5]))));
+        assert_eq!(store.backfill(&source, 100).await.unwrap(), 0, "nothing left to embed");
+        assert_eq!(crate::jsonl::tests::commits() - before, 3);
     }
 }

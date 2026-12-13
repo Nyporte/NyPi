@@ -670,7 +670,18 @@ impl SecretScrubber {
     }
 
     /// `value` as JSON text, every string in it scrubbed first (see [`SecretScrubber::scrub_value`]).
+    ///
+    /// With no secret known nothing can be replaced, so the value is written straight out, never
+    /// built as a `serde_json::Value` first: the board sends every answer and event through here.
+    /// The text reads back as the same JSON value either way, with two differences of spelling
+    /// only: an object's keys come in the value's own order rather than sorted (`Value`'s maps are
+    /// ordered by key), and an `f32` is written with its own shortest digits rather than those of
+    /// the `f64` it is widened to inside a `Value`. Errors are the same: both refuse a map key that
+    /// is not a string, number, or bool.
     pub fn scrub_json<T: Serialize + ?Sized>(&self, value: &T) -> serde_json::Result<String> {
+        if self.is_empty() {
+            return serde_json::to_string(value);
+        }
         let mut value = serde_json::to_value(value)?;
         self.scrub_value(&mut value);
         serde_json::to_string(&value)
@@ -1727,5 +1738,85 @@ mod tests {
             (Handle::parse("a/long").unwrap(), Secret::new("abcdefghij")),
         ]);
         assert_eq!(nested.scrub("xabcdefghijx"), "x[REDACTED:cred://a/long]x");
+    }
+
+    /// With no secret known, `scrub_json` writes the value straight out: the same JSON value as
+    /// the path through `serde_json::Value`, the same bytes wherever keys are already in order,
+    /// the same errors, and an `f32` read back as the same `f32`. With a secret, it still scrubs.
+    #[test]
+    fn scrub_json_without_secrets_writes_the_same_json() {
+        use std::collections::{BTreeMap, HashMap};
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum Event {
+            Said { text: String, at: Option<String> },
+            Counted { counts: HashMap<u64, i64>, ratio: f64, small: f32 },
+        }
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            zeta: u64,
+            alpha: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            none: Option<u8>,
+            nested: Vec<Event>,
+            unit: (),
+            tuple: (i8, bool),
+            not_a_number: f64,
+            ordered: BTreeMap<String, Vec<u8>>,
+        }
+        let answer = Answer {
+            zeta: u64::MAX,
+            alpha: "quote \" backslash \\ newline \n tab \t 汉字 \u{1F600} \u{7}",
+            none: None,
+            nested: vec![
+                Event::Said { text: "hello".into(), at: None },
+                Event::Counted { counts: HashMap::from([(7, i64::MIN), (3, 0)]), ratio: 0.1 + 0.2, small: 1.1 },
+            ],
+            unit: (),
+            tuple: (-128, true),
+            not_a_number: f64::NAN,
+            ordered: BTreeMap::from([("b".into(), vec![1]), ("a".into(), vec![])]),
+        };
+        let empty = SecretScrubber::default();
+        /// The path every value took before: built as a `Value`, then written.
+        fn through_value<T: Serialize + ?Sized>(value: &T) -> String {
+            serde_json::to_string(&serde_json::to_value(value).unwrap()).unwrap()
+        }
+        let fast = empty.scrub_json(&answer).unwrap();
+        let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let (fast_value, slow_value) = (read(&fast), read(&through_value(&answer)));
+        // Only the f32's spelling differs: shortest f32 digits against the widened f64's.
+        let small = |value: &serde_json::Value| value["nested"][1]["small"].as_f64().unwrap() as f32;
+        assert_eq!(small(&fast_value), small(&slow_value));
+        assert_eq!(small(&fast_value), 1.1f32);
+        let without_small = |mut value: serde_json::Value| {
+            value["nested"][1].as_object_mut().unwrap().remove("small");
+            value
+        };
+        assert_eq!(without_small(fast_value), without_small(slow_value));
+
+        // Keys already in order, and values that are JSON already, come out byte for byte.
+        for value in [
+            serde_json::json!({ "a": [1, 2.5, null], "b": { "c": "汉字 \" \\", "d": false } }),
+            serde_json::json!("a bare string"),
+            serde_json::json!([]),
+        ] {
+            assert_eq!(empty.scrub_json(&value).unwrap(), through_value(&value));
+        }
+        assert_eq!(empty.scrub_json("unsized str").unwrap(), "\"unsized str\"");
+        let ordered = BTreeMap::from([("x", 1), ("y", 2)]);
+        assert_eq!(empty.scrub_json(&ordered).unwrap(), through_value(&ordered));
+
+        // A map whose keys cannot be JSON keys fails either way.
+        let bad: HashMap<(u8, u8), u8> = HashMap::from([((1, 2), 3)]);
+        assert!(empty.scrub_json(&bad).is_err());
+        assert!(serde_json::to_value(&bad).is_err());
+
+        // A known secret still takes the scrubbing path.
+        let handle = Handle::parse("cred://shop/key").unwrap();
+        let scrubber = SecretScrubber::new([(handle, Secret::new("tok-4f9a-very-secret"))]);
+        let said = Event::Said { text: "the key is tok-4f9a-very-secret".into(), at: None };
+        let scrubbed = scrubber.scrub_json(&said).unwrap();
+        assert!(!scrubbed.contains("tok-4f9a-very-secret") && scrubbed.contains("cred://shop/key"), "{scrubbed}");
     }
 }

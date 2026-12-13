@@ -433,17 +433,41 @@ impl Vault {
     /// A failed enumeration cannot prove a previously indexed note was removed.
     pub fn try_note_files(&self, folder: &str) -> Result<Vec<NoteFile>, VaultError> {
         let mut found = Vec::new();
+        self.walk_notes(
+            folder,
+            |_, _| {},
+            |path, meta| found.push(NoteFile { path: self.relative(path), modified: meta.modified().ok() }),
+        )?;
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(found)
+    }
+
+    /// The one walk of the vault's notes (`try_note_files` and the index's reconcile share it):
+    /// every folder under `folder` is handed to `on_dir` with its metadata taken *before* it is
+    /// read, so a change made while it is read moves its stamp past the one handed over; every
+    /// regular `.md` file to `on_note` with the metadata the listing already took, so a caller
+    /// never needs to stat a note again. Dot entries and symlinks are passed over, and any
+    /// failure ends the walk: a partial listing proves nothing gone.
+    pub(crate) fn walk_notes(
+        &self,
+        folder: &str,
+        mut on_dir: impl FnMut(&Path, &std::fs::Metadata),
+        mut on_note: impl FnMut(&Path, std::fs::Metadata),
+    ) -> Result<(), VaultError> {
         let start = self.resolve(folder)?;
-        let mut pending = vec![start.clone()];
-        while let Some(dir) = pending.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|error| {
-                // A named browse folder may never have been created. A failed traversal remains an error.
-                if !folder.is_empty() && dir == start && crate::home::missing_entry(&dir, &error) {
-                    VaultError::NotFound(format!("no folder at {}", self.relative(&dir)))
-                } else {
-                    io("list", &dir, error)
-                }
-            })?;
+        let failed = |dir: &Path, error: std::io::Error| {
+            // A named browse folder may never have been created. A failed traversal remains an error.
+            if !folder.is_empty() && dir == start && crate::home::missing_entry(dir, &error) {
+                VaultError::NotFound(format!("no folder at {}", self.relative(dir)))
+            } else {
+                io("list", dir, error)
+            }
+        };
+        let first = std::fs::symlink_metadata(&start).map_err(|error| failed(&start, error))?;
+        let mut pending = vec![(start.clone(), first)];
+        while let Some((dir, meta)) = pending.pop() {
+            on_dir(&dir, &meta);
+            let entries = std::fs::read_dir(&dir).map_err(|error| failed(&dir, error))?;
             for entry in entries {
                 let entry = entry.map_err(|e| io("list", &dir, e))?;
                 if entry.file_name().to_string_lossy().starts_with('.') {
@@ -452,14 +476,13 @@ impl Vault {
                 let path = entry.path();
                 let meta = std::fs::symlink_metadata(&path).map_err(|e| io("stat", &path, e))?;
                 if meta.is_dir() {
-                    pending.push(path);
+                    pending.push((path, meta));
                 } else if meta.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-                    found.push(NoteFile { path: self.relative(&path), modified: meta.modified().ok() });
+                    on_note(&path, meta);
                 }
             }
         }
-        found.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(found)
+        Ok(())
     }
 }
 

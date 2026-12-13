@@ -11,6 +11,15 @@
 //! log holds (the next sequence number, an upsert that must see the record it changes) reads and
 //! appends under that lock (`Folded::append_with`). The locks go with their last holder (D124).
 //!
+//! Across processes (the hub, a terminal, a command) an append also holds an exclusive advisory
+//! lock on the log file itself (`flock`, through `std::fs::File::lock`), taken on the very inode
+//! the path names when the lock is granted: a file replaced between the open and the lock is let
+//! go and the path opened again. Under that lock a failed write or sync is undone by cutting the
+//! file back to its length before, which can then never cut off a line another process committed
+//! meanwhile. The order is always `WRITE_LOCKS`, then the file's lock, then a fold's lock, so no
+//! two writers wait on each other in a circle. A disconnected link at the log or along its path is
+//! an error for every writer, never a new empty log (decision D198).
+//!
 //! A log's meaning is the fold of its events, and the hub asks for that many times a minute
 //! (decision D67, part 6). `Folded` keeps the fold in memory and, on each read, takes in only
 //! what was appended to the file since the last one. It follows the file, not this process's
@@ -122,52 +131,188 @@ pub fn append_unsynced(path: &Path, event: &impl serde::Serialize) -> std::io::R
     append_unlocked(path, std::slice::from_ref(event), false)
 }
 
-/// `append_all` for a caller that holds the file's write lock; `synced` waits for the disk.
+/// `append_all` for a caller that holds the file's write lock; `synced` waits for the disk. It
+/// takes the file's cross-process lock itself (the second lock of the order).
 fn append_unlocked<T: serde::Serialize>(path: &Path, events: &[T], synced: bool) -> std::io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
-    let mut line = Vec::new();
+    let lines = encode(events)?;
+    let Some(mut log) = LogHold::take(path, true)? else {
+        // `take` creates a missing log; None here means it was gone again on every try.
+        return Err(io::Error::new(io::ErrorKind::NotFound, "the log vanished while it was being opened"));
+    };
+    log.append(path, lines, synced)
+}
+
+/// Every event as its JSON line, before any file is touched: an event that does not serialize
+/// writes nothing.
+fn encode<T: serde::Serialize>(events: &[T]) -> io::Result<Vec<u8>> {
+    let mut lines = Vec::new();
     for event in events {
-        serde_json::to_writer(&mut line, event).map_err(std::io::Error::other)?;
-        line.push(b'\n');
+        serde_json::to_writer(&mut lines, event).map_err(std::io::Error::other)?;
+        lines.push(b'\n');
     }
-    if let Some(dir) = path.parent() {
+    Ok(lines)
+}
+
+/// How often a log replaced or removed between its open and its lock is opened again before the
+/// append gives up: each retry means another writer changed the path in that instant.
+const LOCK_TRIES: usize = 64;
+
+/// One log held for appending across processes: the open file, under an exclusive advisory
+/// lock, known to still be the file its path names. The lock goes when this is dropped.
+struct LogHold {
+    file: std::fs::File,
+    /// This hold created the file (it was genuinely missing), so a writer that ends up appending
+    /// nothing may take it away again.
+    created: bool,
+}
+
+impl LogHold {
+    /// Open the log at `path` for appending and lock it. A missing log is created (0600, its
+    /// folders 0700) only when `create` and only beneath a reachable folder (D198): a broken link
+    /// at the log or at any folder above it is an error, and nothing is made at its target. None
+    /// when the log is missing and `create` is false.
+    fn take(path: &Path, create: bool) -> io::Result<Option<LogHold>> {
+        for _ in 0..LOCK_TRIES {
+            let (file, created) = match open_existing(path)? {
+                Some(file) => (file, false),
+                None if !create => return Ok(None),
+                None => match create_new(path)? {
+                    Some(file) => (file, true),
+                    // Another writer made it first: open theirs.
+                    None => continue,
+                },
+            };
+            #[cfg(test)]
+            tests::after_open(path);
+            // Blocks while another process (or another open file of this one) appends.
+            file.lock()?;
+            let hold = LogHold { file, created };
+            // The lock is on the inode opened. A writer that renamed a new file over the path or
+            // removed it before the lock was granted left this one orphaned: appending to it would
+            // lose the lines, and cutting it back would guard nothing. Drop it and look again.
+            let ours = hold.file.metadata()?;
+            match std::fs::metadata(path) {
+                Ok(live) if (live.dev(), live.ino()) == (ours.dev(), ours.ino()) => return Ok(Some(hold)),
+                Ok(_) => continue,
+                Err(error) if crate::home::missing_entry(path, &error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("the log was replaced on every attempt to lock it"))
+    }
+
+    /// Append `lines` after whatever the file holds now, closing a torn last line first. Called
+    /// with the file's lock held, so its length cannot change between the look and the write.
+    fn append(&mut self, path: &Path, mut lines: Vec<u8>, synced: bool) -> io::Result<()> {
+        let length = self.file.metadata()?.len();
+        if length > 0 {
+            let mut last = [0u8; 1];
+            self.file.seek(SeekFrom::Start(length - 1))?;
+            self.file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                lines.insert(0, b'\n');
+            }
+        }
+        let first = length == 0;
+        commit(&mut self.file, &lines, length, synced, || match path.parent() {
+            // The first committed entry also needs a durable directory entry.
+            Some(dir) if first && !dir.as_os_str().is_empty() => std::fs::File::open(dir)?.sync_all(),
+            _ => Ok(()),
+        })?;
+        #[cfg(test)]
+        tests::committed();
+        Ok(())
+    }
+
+    /// A log this hold created and nobody appended to goes again, so a decision to append
+    /// nothing leaves the path as it found it. Still under the lock: a writer waiting on this
+    /// inode finds the path gone when it gets the lock, and creates the log anew.
+    fn discard_if_created(self, path: &Path) {
+        if self.created && self.file.metadata().is_ok_and(|meta| meta.len() == 0) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for LogHold {
+    fn drop(&mut self) {
+        // Unlocked explicitly rather than by closing: a child forked meanwhile by another thread
+        // holds a copy of the descriptor until it execs, and closing ours alone would leave the
+        // lock held by that copy.
+        let _ = self.file.unlock();
+    }
+}
+
+/// The log at `path`, opened to read its last byte and to append; None when it is genuinely
+/// missing beneath a reachable folder (`home::missing_entry`).
+fn open_existing(path: &Path) -> io::Result<Option<std::fs::File>> {
+    match OpenOptions::new().read(true).append(true).open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if crate::home::missing_entry(path, &error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Make the log at `path`, which was found missing; None when another writer made it first.
+/// `create_new` never follows a link at `path`, so a link that broke since the look is refused
+/// here too, rather than writing through it.
+fn create_new(path: &Path) -> io::Result<Option<std::fs::File>> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        // A broken link among the folders fails here (it exists, and is no folder).
         crate::home::create_private_dir_all(dir)?;
     }
     // A new log is the user's alone: it holds what they said and what was done for them.
-    let mut file = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(path)?;
-    let length = file.metadata()?.len();
-    if length > 0 {
-        let mut last = [0u8; 1];
-        file.seek(SeekFrom::Start(length - 1))?;
-        file.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            line.insert(0, b'\n');
-        }
+    match OpenOptions::new().read(true).append(true).create_new(true).mode(0o600).open(path) {
+        Ok(file) => Ok(Some(file)),
+        // Made meanwhile by another writer, or a link that broke since the look, which
+        // `open_existing` refuses on the next try.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
     }
-    let mut append = || -> io::Result<()> {
-        file.write_all(&line)?;
-        if synced {
-            file.sync_data()?;
-            if length == 0
-                && let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
-            {
-                // The first committed entry also needs a durable directory entry.
-                std::fs::File::open(dir)?.sync_all()?;
-            }
-        }
-        Ok(())
-    };
-    if let Err(error) = append() {
-        // A failed sync can still leave a whole line visible to a retry in this process.
-        file.set_len(length)?;
-        if synced {
-            file.sync_data()?;
-        }
-        return Err(error);
+}
+
+/// What an append does to the file it holds: a trait so a test can make a write, a sync, or the
+/// rollback itself fail.
+trait Sink {
+    fn put(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+    fn cut_to(&mut self, length: u64) -> io::Result<()>;
+}
+
+impl Sink for std::fs::File {
+    fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_all(bytes)
     }
-    Ok(())
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+
+    fn cut_to(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)
+    }
+}
+
+/// Write `lines` after the `length` bytes the file had, synced when `synced` (then `sync_dir`
+/// too). On failure the file is cut back to `length`, which is safe only because the caller holds
+/// the file's cross-process lock: nothing another writer committed can lie after `length`. A
+/// rollback that fails too leaves at worst a torn tail, which the next append closes with a fresh
+/// line; the error given back is always the one that made the append fail.
+fn commit(
+    sink: &mut impl Sink,
+    lines: &[u8],
+    length: u64,
+    synced: bool,
+    sync_dir: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let written = sink.put(lines).and_then(|()| if synced { sink.sync().and_then(|()| sync_dir()) } else { Ok(()) });
+    let Err(error) = written else { return Ok(()) };
+    // A failed sync can still leave a whole line visible to a retry in this process.
+    let _rolled_back = sink.cut_to(length).and_then(|()| if synced { sink.sync() } else { Ok(()) });
+    Err(error)
 }
 
 /// How much of the end of what was read is remembered, to tell an append from another file.
@@ -403,21 +548,73 @@ impl<S: LogFold> Folded<S> {
             Err(error) if crate::home::missing_entry(&self.path, &error) => canonical(&self.path),
             Err(error) => return Err(error),
         };
+        // The order of every writer: this process's lock, the file's cross-process lock, then the
+        // fold. The fold is brought up to date under the file's lock, so the decision sees every
+        // line any process committed, and no process appends between it and the append below.
         let lock = write_lock(&target);
         let _held = hold(&lock);
-        let (events, out) = {
-            let mut fold = self.fold();
-            fold.refresh(&target)?;
-            decide(&fold.state)
+        // A missing log is created here, before the decision, so there is an inode to lock; it
+        // goes again below when nothing is appended.
+        let Some(mut log) = LogHold::take(&target, true)? else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the log vanished while it was being opened"));
         };
-        append_unlocked(&target, &events, true)?;
+        let decided = {
+            let mut fold = self.fold();
+            fold.refresh(&target).map(|()| decide(&fold.state))
+        };
+        let lines = match decided {
+            Ok((events, out)) if events.is_empty() => {
+                log.discard_if_created(&target);
+                return Ok(out);
+            }
+            Ok((events, out)) => encode(&events).map(|lines| (lines, out)),
+            Err(error) => Err(error),
+        };
+        let (lines, out) = match lines {
+            Ok(ready) => ready,
+            Err(error) => {
+                log.discard_if_created(&target);
+                return Err(error);
+            }
+        };
+        log.append(&target, lines, true)?;
         Ok(out)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What a test wants done to a log's path right after it is opened and before it is locked,
+    /// by the path the writer named: the moment a rival writer could replace or remove it.
+    type AfterOpen = Box<dyn FnOnce() + Send>;
+    static AFTER_OPEN: Mutex<Option<HashMap<PathBuf, AfterOpen>>> = Mutex::new(None);
+
+    pub(super) fn after_open(path: &Path) {
+        let hook = AFTER_OPEN.lock().unwrap().as_mut().and_then(|hooks| hooks.remove(path));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn on_open(path: &Path, hook: impl FnOnce() + Send + 'static) {
+        AFTER_OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), Box::new(hook));
+    }
+
+    thread_local! {
+        /// Appends this thread committed: one per write-and-sync, whatever it held.
+        static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn committed() {
+        COMMITS.with(|commits| commits.set(commits.get() + 1));
+    }
+
+    /// Appends committed by this thread so far (one per `append_all`, however many lines).
+    pub(crate) fn commits() -> usize {
+        COMMITS.with(std::cell::Cell::get)
+    }
 
     /// The lines of a log, with the place each had.
     #[derive(Default)]
@@ -736,5 +933,209 @@ mod tests {
             assert_eq!(own, (0..40).collect::<Vec<u64>>(), "writer {writer}'s lines, whole and in its order");
         }
         assert!(!WRITE_LOCKS.holds(&canonical(&path)), "the file's lock went with its last writer");
+    }
+
+    /// A sink whose write, sync, and rollback each fail on demand, as a full disk or a failing
+    /// device would make them.
+    #[derive(Default)]
+    struct Failing {
+        bytes: Vec<u8>,
+        write_fails: bool,
+        sync_fails: bool,
+        cut_fails: bool,
+    }
+
+    impl Sink for Failing {
+        fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if self.write_fails {
+                // Half of it lands before the error, as a short write does.
+                self.bytes.extend_from_slice(&bytes[..bytes.len() / 2]);
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            if self.sync_fails { Err(io::Error::new(io::ErrorKind::TimedOut, "sync failed")) } else { Ok(()) }
+        }
+
+        fn cut_to(&mut self, length: u64) -> io::Result<()> {
+            if self.cut_fails {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot truncate"));
+            }
+            self.bytes.truncate(length as usize);
+            Ok(())
+        }
+    }
+
+    /// A failed append is cut back to the length before it, and when the rollback (or its sync)
+    /// fails too, the caller still learns what made the append fail (decision D198's journals
+    /// rely on that error to retry).
+    #[test]
+    fn a_failed_append_rolls_back_and_keeps_its_own_error() {
+        let before = b"{\"a\":1}\n".to_vec();
+        let length = before.len() as u64;
+        let no_dir = || Ok(());
+
+        let mut sink = Failing { bytes: before.clone(), write_fails: true, ..Default::default() };
+        let error = commit(&mut sink, b"{\"b\":2}\n", length, true, no_dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(sink.bytes, before, "the half-written line is cut off");
+
+        let mut sink = Failing { bytes: before.clone(), sync_fails: true, ..Default::default() };
+        let error = commit(&mut sink, b"{\"b\":2}\n", length, true, no_dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "the sync's error, not the rollback's sync");
+        assert_eq!(sink.bytes, before);
+
+        let mut sink = Failing { bytes: before.clone(), write_fails: true, cut_fails: true, ..Default::default() };
+        let error = commit(&mut sink, b"{\"b\":2}\n", length, true, no_dir).unwrap_err();
+        assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::StorageFull, "no space left"));
+
+        let mut sink = Failing { bytes: before.clone(), ..Default::default() };
+        let dir_failed = || Err(io::Error::new(io::ErrorKind::Interrupted, "directory sync failed"));
+        let error = commit(&mut sink, b"{\"b\":2}\n", length, true, dir_failed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(sink.bytes, before, "a line whose directory entry may not last is taken back");
+
+        // Unsynced appends never sync, and keep the same rollback.
+        let mut sink = Failing { bytes: before.clone(), sync_fails: true, ..Default::default() };
+        commit(&mut sink, b"{\"b\":2}\n", length, false, || panic!("no directory sync unsynced")).unwrap();
+        assert_eq!(sink.bytes.len(), before.len() + 8);
+    }
+
+    /// Another process's lock on the log (here another open file of it, which `flock` treats the
+    /// same way) holds an append back until it is let go: nothing is cut or interleaved under it.
+    #[test]
+    fn an_append_waits_for_the_lock_another_writer_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        append(&path, &"first").unwrap();
+        let rival = std::fs::OpenOptions::new().read(true).append(true).open(&path).unwrap();
+        rival.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || done.send(append(&path, &"second")).unwrap())
+        };
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "the append went ahead under another writer's lock"
+        );
+        (&rival).write_all(b"\"rival\"\n").unwrap();
+        rival.unlock().unwrap();
+        finished.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+        writer.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"first\"\n\"rival\"\n\"second\"\n");
+    }
+
+    /// A log replaced (renamed over, as a rewrite does) between the open and the lock is not
+    /// appended to: the line goes to the file the path names when the lock is granted.
+    #[test]
+    fn a_log_replaced_before_the_lock_is_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        append(&path, &"old").unwrap();
+        let orphan = std::fs::File::open(&path).unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "\"new\"\n").unwrap();
+        let (from, to) = (replacement.clone(), path.clone());
+        on_open(&path, move || std::fs::rename(from, to).unwrap());
+        append(&path, &"after").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"new\"\n\"after\"\n");
+        let mut old = String::new();
+        (&orphan).read_to_string(&mut old).unwrap();
+        assert_eq!(old, "\"old\"\n", "nothing went to the file that was replaced");
+
+        // Removed instead: the log is made again, and the line is in it.
+        let gone = path.clone();
+        on_open(&path, move || std::fs::remove_file(gone).unwrap());
+        append(&path, &"again").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"again\"\n");
+    }
+
+    /// Decision D198 for direct appends: a broken link at the log, or at a folder above it, is
+    /// an error, and nothing is made where it points.
+    #[test]
+    fn a_direct_append_never_writes_through_a_broken_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.jsonl");
+        let journal = dir.path().join("log.jsonl");
+        symlink(&target, &journal).unwrap();
+        assert!(append(&journal, &"x").is_err());
+        assert!(append_unsynced(&journal, &"x").is_err());
+        assert!(append_all(&journal, &["x", "y"]).is_err());
+        assert!(!target.exists(), "the link's target was made");
+
+        let folder = dir.path().join("unmounted");
+        let link = dir.path().join("records");
+        symlink(&folder, &link).unwrap();
+        assert!(append(&link.join("nested/log.jsonl"), &"x").is_err());
+        assert!(append(&link.join("log.jsonl"), &"x").is_err());
+        assert!(!folder.exists(), "the link's folder was made");
+
+        // Once the target is there, the link is followed as before.
+        std::fs::write(&target, "").unwrap();
+        append(&journal, &"x").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "\"x\"\n");
+    }
+
+    /// A decision to append nothing leaves no log behind where there was none; one that appends
+    /// is one commit, however many lines.
+    #[test]
+    fn a_decision_to_append_nothing_leaves_no_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let folded = Folded::<Lines>::shared(&path);
+        folded.append_with::<u8, ()>(|_| (Vec::new(), ())).unwrap();
+        assert!(!path.exists());
+        let before = commits();
+        folded.append_with(|_| (vec![1, 2, 3], ())).unwrap();
+        assert_eq!(commits() - before, 1);
+        assert_eq!(lines(&folded).len(), 3);
+        folded.append_with::<u8, ()>(|_| (Vec::new(), ())).unwrap();
+        assert_eq!(lines(&folded).len(), 3, "an existing log is left as it is");
+    }
+
+    /// The writer the cross-process test starts in another process: it appends the next number
+    /// of the log `NYPI_JSONL_CHILD` names, as many times as `NYPI_JSONL_COUNT` says. Run alone
+    /// (the variable unset) it does nothing.
+    #[test]
+    fn cross_process_writer() {
+        let Some(path) = std::env::var_os("NYPI_JSONL_CHILD") else { return };
+        let count: usize = std::env::var("NYPI_JSONL_COUNT").unwrap().parse().unwrap();
+        for _ in 0..count {
+            Folded::<Lines>::shared(Path::new(&path)).append_with(|state| (vec![state.0.len()], ())).unwrap();
+        }
+    }
+
+    /// Processes that decide what to append from the log never decide from the same state: each
+    /// holds the file's lock from its read to its append, which `WRITE_LOCKS` alone, being one
+    /// process's, never did.
+    #[test]
+    fn appends_decided_from_the_log_are_serialized_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seq.jsonl");
+        let children: Vec<_> = (0..3)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["jsonl::tests::cross_process_writer", "--exact", "--test-threads=1", "--quiet"])
+                    .env("NYPI_JSONL_CHILD", &path)
+                    .env("NYPI_JSONL_COUNT", "40")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for _ in 0..40 {
+            Folded::<Lines>::shared(&path).append_with(|state| (vec![state.0.len()], ())).unwrap();
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let numbers: Vec<usize> =
+            lines(&Folded::<Lines>::shared(&path)).iter().map(|(_, l)| l.parse().unwrap()).collect();
+        assert_eq!(numbers, (0..160).collect::<Vec<_>>(), "no two processes decided from the same state");
     }
 }

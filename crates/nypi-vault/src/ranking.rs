@@ -241,9 +241,72 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
     if denominator == 0.0 { 0.0 } else { dot / denominator }
 }
 
+/// A query's vector made ready once for a whole ranking (PERF-2): its components widened to
+/// `f64` and its norm worked out a single time, then compared against each stored vector as the
+/// index keeps it (little-endian `f32` bytes) without decoding the vector into a `Vec` of its own.
+///
+/// The arithmetic is exactly `cosine`'s, in the same order (the dot product summed from the
+/// first component, each norm the square root of the summed squares, the query's norm first in
+/// the product), so a ranking by it is bit for bit the ranking by `cosine`; the query is not
+/// divided by its norm up front, since that would round differently.
+pub(crate) struct QueryVector {
+    values: Vec<f64>,
+    norm: f64,
+}
+
+impl QueryVector {
+    pub(crate) fn new(query: &[f32]) -> QueryVector {
+        let values: Vec<f64> = query.iter().map(|x| f64::from(*x)).collect();
+        let norm = values.iter().map(|x| x.powi(2)).sum::<f64>().sqrt();
+        QueryVector { values, norm }
+    }
+
+    /// `cosine(query, stored)` for `stored` given as its little-endian `f32` bytes: 0 when the
+    /// lengths differ, either is empty, or either has no length.
+    pub(crate) fn cosine_le(&self, bytes: &[u8]) -> f64 {
+        if !bytes.len().is_multiple_of(4) || bytes.len() / 4 != self.values.len() || self.values.is_empty() {
+            return 0.0;
+        }
+        // Read twice rather than collected: the bytes are borrowed from SQLite's row.
+        let stored = || bytes.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        let dot: f64 = self.values.iter().zip(stored()).map(|(x, y)| x * y).sum();
+        let norm = stored().map(|y| y.powi(2)).sum::<f64>().sqrt();
+        let denominator = self.norm * norm;
+        if denominator == 0.0 { 0.0 } else { dot / denominator }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query made ready once ranks bit for bit as `cosine` does, from the bytes the index
+    /// keeps, in every case `cosine` treats apart (a length that differs, nothing, no length).
+    #[test]
+    fn a_prepared_query_scores_exactly_as_cosine_does() {
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        for dims in [1, 3, 64, 257] {
+            let query: Vec<f32> = (0..dims).map(|_| next()).collect();
+            let prepared = QueryVector::new(&query);
+            for _ in 0..20 {
+                let stored: Vec<f32> = (0..dims).map(|_| next()).collect();
+                let expected = cosine(&query, &stored);
+                assert_eq!(prepared.cosine_le(&bytes(&stored)).to_bits(), expected.to_bits(), "{dims} dimensions");
+            }
+            assert_eq!(prepared.cosine_le(&bytes(&vec![0.0; dims])), cosine(&query, &vec![0.0; dims]));
+            assert_eq!(prepared.cosine_le(&bytes(&vec![0.5; dims + 1])), 0.0, "another length");
+            assert_eq!(prepared.cosine_le(&[1, 2, 3]), 0.0, "not whole numbers");
+        }
+        assert_eq!(QueryVector::new(&[]).cosine_le(&[]), cosine(&[], &[]));
+        assert_eq!(QueryVector::new(&[0.0, 0.0]).cosine_le(&bytes(&[1.0, 2.0])), 0.0);
+    }
 
     #[test]
     fn tokens_split_words_and_cjk() {

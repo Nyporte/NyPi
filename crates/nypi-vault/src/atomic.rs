@@ -1,10 +1,15 @@
 //! Whole-file writes a reader never sees half of (decision D126): the new content goes to a
-//! temporary file beside the old one, named for this process and this write so two writers never
-//! share one, is synced, and is renamed over it. A writer that reads the file and writes it back
+//! temporary file beside the old one, named for this process, this write, and a random token so
+//! no two writers share one (a stale draft left by a crashed process whose pid came back is never
+//! reused: the name is made again), is synced, and is renamed over it; then the folder is synced,
+//! so the rename itself survives a power cut. A writer that reads the file and writes it back
 //! (`update`) holds the file's write lock (`jsonl::write_lock`) throughout, so two changes made in
 //! one process never start from the same version and lose one. A text whose every change keeps
 //! the version it replaced, with the reason (the user's goals, the agent's self-prompt), is
 //! changed through `replace_with_history` (decision D150).
+//!
+//! Drafts end in `.tmp`: the mesh's state walk skips such names, and its standby upkeep removes
+//! ones an interrupted write left behind.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,12 +19,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Writes of this process, numbering its temporary files.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// A temporary name beside `path` that no other write uses: hidden, with the process and the
-/// write's number in it.
+/// How many draft names a write tries before giving up: each name is random, so a second try is
+/// already a collision with a stale draft that happened to draw the same token.
+const DRAFT_TRIES: usize = 16;
+
+/// A temporary name beside `path` that no other write uses: hidden, with the process, the write's
+/// number, and a random token in it. The pid and number alone repeat once a crashed process's pid
+/// is given to a new one, whose first write would then meet the old draft.
 fn draft_of(path: &Path) -> PathBuf {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    path.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()))
+    let token = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    path.with_file_name(format!(".{name}.{}-{n}-{token}.tmp", std::process::id()))
 }
 
 /// Write `bytes` as the whole of `path`, readable by others as a new file would be.
@@ -39,17 +50,56 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let draft = draft_of(path);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&draft)?;
+    write_through_drafts(path, bytes, mode, || draft_of(path))
+}
+
+/// `write_with_mode`, with the draft names given by `next_draft` (a test names colliding ones).
+fn write_through_drafts(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    mut next_draft: impl FnMut() -> PathBuf,
+) -> std::io::Result<()> {
+    let (draft, mut file) = create_draft(mode, &mut next_draft)?;
+    let renamed = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&draft, path)
     })();
-    if written.is_err() {
+    if let Err(error) = renamed {
+        // Only a draft that was never renamed is ours to take away.
         let _ = std::fs::remove_file(&draft);
+        return Err(error);
     }
-    written
+    // The rename is a change of the folder: until the folder is synced a power cut may bring back
+    // the old file, or no file where none was. An error here is the write's: the new bytes are in
+    // place, but not yet known to last.
+    sync_dir(path)
+}
+
+/// A new draft file, made with `create_new` so a name already on disk (a stale draft) is never
+/// written through, only passed over for the next.
+fn create_draft(mode: u32, next_draft: &mut impl FnMut() -> PathBuf) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last = None;
+    for _ in 0..DRAFT_TRIES {
+        let draft = next_draft();
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&draft) {
+            Ok(file) => return Ok((draft, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no draft name was free")))
+}
+
+/// Sync the folder `path` is in, so its entry (made or replaced by a rename) is on disk.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    tests::dir_synced(dir);
+    Ok(())
 }
 
 /// Read `path` (None when there is none), let `change` decide its new content (None leaves it
@@ -115,6 +165,72 @@ pub fn replace_with_history<T, E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The folders this thread synced after a rename, in order.
+        static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn dir_synced(dir: &Path) {
+        SYNCED.with(|synced| synced.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    fn synced() -> Vec<PathBuf> {
+        SYNCED.with(|synced| synced.take())
+    }
+
+    /// Every write syncs the folder its file is in once the rename is done, so the new entry
+    /// survives a power cut; a relative name syncs the current folder.
+    #[test]
+    fn a_write_syncs_its_folder_after_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        synced();
+        let path = dir.path().join("a/b/settings.json");
+        write_private(&path, b"{}").unwrap();
+        write(&path, b"{}").unwrap();
+        assert_eq!(synced(), [path.parent().unwrap(), path.parent().unwrap()]);
+        assert_eq!(sync_dir(Path::new("relative-name")).map(|()| synced()).unwrap(), [PathBuf::from(".")]);
+    }
+
+    /// A draft name already on disk (a crashed process's, whose pid came back) is passed over
+    /// for a new one and left as it is; drafts are unique and end in `.tmp`.
+    #[test]
+    fn a_stale_draft_is_passed_over_never_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.md");
+        let stale = dir.path().join(format!(".goals.md.{}-0.tmp", std::process::id()));
+        std::fs::write(&stale, b"a crashed write").unwrap();
+        let mut names = vec![dir.path().join(".goals.md.fresh.tmp"), stale.clone()];
+        write_through_drafts(&path, b"new", 0o600, || names.pop().unwrap()).unwrap();
+        assert!(names.is_empty(), "the stale name was tried, then the next");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"a crashed write", "the stale draft is left as it was");
+        assert!(!dir.path().join(".goals.md.fresh.tmp").exists(), "the draft became the file");
+
+        // Every name taken: the write fails and the file stands.
+        let error = write_through_drafts(&path, b"newer", 0o600, || stale.clone()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+        let (one, two) = (draft_of(&path), draft_of(&path));
+        assert_ne!(one, two);
+        for draft in [one, two] {
+            let name = draft.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(".goals.md.") && name.ends_with(".tmp"), "{name}");
+        }
+    }
+
+    /// A rename that fails takes its draft away and leaves the file as it was.
+    #[test]
+    fn a_failed_rename_leaves_no_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("folder");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        assert!(write(&path, b"over a non-empty folder").is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["folder"], "no draft stays");
+    }
 
     #[test]
     fn writes_are_whole_and_leave_no_draft_behind() {

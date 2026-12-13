@@ -214,8 +214,17 @@ pub fn rate(relayed: bool, kbps: u64) -> u64 {
 /// On a personal node: keep this machine's standby copy as the hub sends it, until the link
 /// ends.
 pub async fn keep_copy(paths: &Paths, mut linked: crate::pairing::Linked) -> std::io::Result<()> {
-    let standby = crate::state::Standby::at(paths);
-    say(&mut linked.write, &Said::Have { manifest: standby.manifest()?, direct: Vec::new() }).await?;
+    // Drafts swept and orphans reconciled before the copy is advertised, under the copy lock.
+    let have = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let _held = copy_lock(&paths)?;
+            crate::state::Standby::at(&paths).advertised()
+        })
+        .await?
+        .map_err(std::io::Error::other)?
+    };
+    say(&mut linked.write, &Said::Have { manifest: have, direct: Vec::new() }).await?;
     loop {
         let (epoch, count, digest) = match hear(&mut linked.read).await? {
             Said::Batch { epoch, count, digest, release: None } => (epoch, count, digest),
@@ -226,10 +235,14 @@ pub async fn keep_copy(paths: &Paths, mut linked: crate::pairing::Linked) -> std
         let paths = paths.clone();
         let reply = tokio::task::spawn_blocking(move || {
             let _held = copy_lock(&paths)?;
-            if Pending::load(&paths)?.is_some() || Instance::load(&paths).is_none_or(|i| i.is_hub()) {
+            let standby = crate::state::Standby::at(&paths);
+            // A planned move, or an install that began from this copy, holds it as it is.
+            if Pending::load(&paths)?.is_some()
+                || standby.installing()?
+                || Instance::load(&paths).is_none_or(|i| i.is_hub())
+            {
                 anyhow::bail!("the copy is held for promotion");
             }
-            let standby = crate::state::Standby::at(&paths);
             Ok(match standby.apply(epoch, Batch { digest, pieces }) {
                 Ok(manifest) => Said::Applied { manifest },
                 Err(reason) => {
@@ -245,12 +258,37 @@ pub async fn keep_copy(paths: &Paths, mut linked: crate::pairing::Linked) -> std
 }
 
 /// The node service and the user's move command share one standby directory.
+///
+/// Lock order (P0-2): `run/standby.lock` (this) before `run/instance.lock` (`role_lock`), as
+/// `state::promote` takes them. Nothing here takes the copy lock while holding the role lock,
+/// and every holder keeps it only for local disk work (a batch's apply, one settle step, an
+/// install), never across the network or a sleep, so recovery is never starved by a silent hub.
 type CopyLock = std::sync::Arc<nypi_vault::round_lock::RoundLock>;
 
 fn copy_lock(paths: &Paths) -> anyhow::Result<CopyLock> {
     nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/standby.lock"))
         .map(std::sync::Arc::new)
         .ok_or_else(|| anyhow::anyhow!("another operation holds the standby copy"))
+}
+
+/// How long the user's move command waits for the copy lock. Since every holder keeps it only
+/// for a short local step, a longer wait means a stuck process, and the command says so.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How often it looks again: the holder may be another process (the node service).
+const LOCK_POLL: Duration = Duration::from_millis(200);
+/// How long one recorded route is given to answer a release query.
+const ASK_WAIT: Duration = Duration::from_secs(20);
+
+/// The copy lock for the user's move command, waiting out another holder's short step.
+async fn copy_lock_waiting(paths: &Paths) -> anyhow::Result<CopyLock> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match copy_lock(paths) {
+            Ok(held) => return Ok(held),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => tokio::time::sleep(LOCK_POLL).await,
+        }
+    }
 }
 
 /// A verified final batch survives a broken link or a restarted target. Keep the route that
@@ -261,6 +299,17 @@ struct Pending {
     hub: String,
     ways: Vec<Way>,
     confirmed: bool,
+}
+
+/// What one round of release queries heard of the retiring machine.
+enum Heard {
+    /// A pinned link at the retiring epoch or later answered the query.
+    Answer(Said),
+    /// A pinned link opened, but no answer came: a hub in the middle of deciding a move closes
+    /// such a link without one. Something holding the hub key is there.
+    Silent,
+    /// No recorded route opened a pinned link.
+    Unreachable,
 }
 
 impl Pending {
@@ -279,112 +328,280 @@ impl Pending {
         Ok(())
     }
 
-    fn check(&self, paths: &Paths) -> anyhow::Result<()> {
-        let own = Instance::load(paths).ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
-        anyhow::ensure!(
-            !own.is_hub()
-                && own.trust == crate::pairing::Trust::Personal
-                && own.hub_fingerprint == self.hub
-                && own.epoch <= self.release.target_epoch
-                && self.release.retiring_epoch.checked_add(1) == Some(self.release.target_epoch)
-                && own.instance_id == self.release.target_instance
-                && nypi_node::identity::Identity::load_or_create(&paths.device_key())?.fingerprint()
-                    == self.release.target_peer,
-            "release does not name this personal node and epoch"
-        );
+    /// Forget the planned move; the copy stays, and takes batches again.
+    fn remove(paths: &Paths) -> anyhow::Result<()> {
+        match std::fs::remove_file(paths.standby().join("pending.json")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        std::fs::File::open(paths.standby())?.sync_all()?;
         Ok(())
     }
 
-    /// Only a pinned reply for this exact transaction can resolve a prepared move.
-    async fn finish(
-        mut self,
-        paths: &Paths,
-        settings: &MeshSettings,
-        mut reply: Option<Said>,
-        held: CopyLock,
-    ) -> anyhow::Result<Instance> {
-        // A crash after the final role rename can leave a spent copy beside the active home.
-        if self.confirmed
-            && let Some(own) = Instance::load_checked(paths)?.filter(|i| {
-                i.is_hub()
-                    && i.epoch == self.release.target_epoch
-                    && i.instance_id == self.release.target_instance
-                    && i.hub_fingerprint == self.hub
-            })
-        {
-            std::fs::File::open(&paths.home)?.sync_all()?;
-            crate::state::Standby::at(paths).forget();
-            return Ok(own);
-        }
-        self.check(paths)?;
-        while !self.confirmed {
-            match reply.take() {
-                Some(Said::Released { release }) if release == self.release => {
-                    self.confirmed = true;
-                    self.save(paths)?;
-                    break;
-                }
-                Some(Said::Abandoned { reason }) => {
-                    std::fs::remove_file(paths.standby().join("pending.json"))?;
-                    anyhow::bail!("move abandoned: {reason}");
-                }
-                Some(_) => anyhow::bail!("unexpected answer to the release query"),
-                None => {}
+    /// Forget a planned move that can no longer make this node the hub, with the install journal
+    /// its promotion may have begun (`Standby::abandon_install`). The journal goes first: a crash
+    /// between the two leaves the superseded record, which the next caller clears again, never
+    /// a journal with no move to tell it apart from an interrupted `--force`. The caller holds
+    /// the copy lock.
+    fn supersede(paths: &Paths) -> anyhow::Result<()> {
+        crate::state::Standby::at(paths).abandon_install()?;
+        Self::remove(paths)
+    }
+
+    /// Whether this release can still make `own` the hub: it names this personal node (its key,
+    /// instance, and the hub it trusts) and an epoch the node has not passed. A node at exactly
+    /// the target epoch still qualifies: the retiring hub may tell its nodes the new hub's epoch
+    /// before it goes, and the release is what makes this machine that hub. Past it, or on
+    /// another hub, some other machine holds the role and finishing would make two hubs.
+    fn names_this_node(&self, paths: &Paths, own: &Instance) -> anyhow::Result<bool> {
+        Ok(!own.is_hub()
+            && own.trust == crate::pairing::Trust::Personal
+            && own.hub_fingerprint == self.hub
+            && own.epoch <= self.release.target_epoch
+            && self.release.retiring_epoch.checked_add(1) == Some(self.release.target_epoch)
+            && own.instance_id == self.release.target_instance
+            && nypi_node::identity::Identity::load_or_create(&paths.device_key())?.fingerprint()
+                == self.release.target_peer)
+    }
+
+    fn check(&self, paths: &Paths) -> anyhow::Result<()> {
+        let own = Instance::load(paths).ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
+        anyhow::ensure!(self.names_this_node(paths, &own)?, "release does not name this personal node and epoch");
+        Ok(())
+    }
+
+    /// Ask every recorded route once whether the retiring machine released this exact
+    /// transaction, holding no lock: the network may take as long as `wait` per route, and
+    /// recovery (`force`, another `take_over`) must never wait on it. Only a pinned reply counts.
+    async fn ask(&self, paths: &Paths, wait: Duration) -> Heard {
+        let mut heard = Heard::Unreachable;
+        for way in &self.ways {
+            let mut linked = false;
+            let query = async {
+                let ways = std::slice::from_ref(way);
+                let mut link = crate::pairing::link(paths, &self.hub, ways, Purpose::Move, self.release.retiring_epoch)
+                    .await
+                    .ok()?;
+                linked = true;
+                say(&mut link.write, &Said::Confirm { release: self.release.clone() }).await.ok()?;
+                hear(&mut link.read).await.ok()
+            };
+            if let Ok(Some(answer)) = tokio::time::timeout(wait, query).await {
+                return Heard::Answer(answer);
             }
-            for way in &self.ways {
-                let query = async {
-                    let mut link = crate::pairing::link(
-                        paths,
-                        &self.hub,
-                        std::slice::from_ref(way),
-                        Purpose::Move,
-                        self.release.retiring_epoch,
-                    )
-                    .await?;
-                    say(&mut link.write, &Said::Confirm { release: self.release.clone() }).await?;
-                    Ok::<_, anyhow::Error>(hear(&mut link.read).await?)
-                };
-                if let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(20), query).await {
-                    reply = Some(answer);
-                    break;
-                }
-            }
-            if reply.is_none() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            if linked {
+                heard = Heard::Silent;
             }
         }
-        let (paths, settings) = (paths.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || {
-            // A cancelled caller cannot unlock the copy while its blocking install still runs.
-            let _held = held;
-            crate::state::promote(&paths, &settings, self.release.target_epoch, &self.release.digest)
-        })
-        .await?
+        heard
     }
 }
 
-/// A restarted node continues a prepared move before accepting another standby batch.
-pub(crate) async fn resume_pending(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<()> {
-    if Pending::load(paths)?.is_some() {
-        let held = copy_lock(paths)?;
-        if let Some(pending) = Pending::load(paths)? {
-            pending.finish(paths, settings, None, held).await?;
+/// What a planned move or a standby copy that can no longer be used came to (`clear_superseded`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Superseded {
+    /// Nothing to clear.
+    Nothing,
+    /// This machine is the hub: its standby folder (the copy, a planned move, an install
+    /// journal) was what a promotion, or a crash just after its role change, left. It is gone.
+    Copy,
+    /// This node can no longer finish the move it recorded (another hub holds the role, its epoch
+    /// passed the target, it trusts another hub): the record is gone; the copy stays and syncs.
+    Pending,
+    /// Another operation holds the standby copy; nothing was looked at. Try again later.
+    Busy,
+}
+
+/// Clear what a finished or overtaken move left (P0-2): on a hub, the whole standby folder (a
+/// crash between `instance.json` saying `hub` and the copy's removal leaves one, with its
+/// `pending.json`); on a node, a `pending.json` that can no longer name this machine the hub.
+/// The hub's startup may call it; the node service, `take_over`, and `force` do.
+pub fn clear_superseded(paths: &Paths) -> anyhow::Result<Superseded> {
+    let Ok(_held) = copy_lock(paths) else { return Ok(Superseded::Busy) };
+    clear_superseded_held(paths)
+}
+
+/// `clear_superseded`, under the copy lock the caller holds. It reads `instance.json` without
+/// the role lock: the file is written whole by a rename, the one role change that could race
+/// with this (`promote`) needs the copy lock held here, and the others (an address or epoch
+/// heard, a hub stepping down) leave a hub's standby folder as stale as before.
+fn clear_superseded_held(paths: &Paths) -> anyhow::Result<Superseded> {
+    let Some(own) = Instance::load_checked(paths)? else { return Ok(Superseded::Nothing) };
+    if own.is_hub() {
+        match paths.standby().symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Superseded::Nothing),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        // The role record is durable before its source goes, as in `promote`.
+        std::fs::File::open(&paths.home)?.sync_all()?;
+        crate::state::Standby::at(paths).forget()?;
+        std::fs::File::open(&paths.home)?.sync_all()?;
+        return Ok(Superseded::Copy);
+    }
+    match Pending::load(paths)? {
+        Some(pending) if !pending.names_this_node(paths, &own)? => {
+            Pending::supersede(paths)?;
+            Ok(Superseded::Pending)
+        }
+        _ => Ok(Superseded::Nothing),
+    }
+}
+
+/// What one locked step of finishing a prepared move came to.
+enum Settled {
+    /// This machine is the hub.
+    Promoted(Instance),
+    /// The release is unanswered; the move's record as it stands on disk.
+    Waiting(Pending),
+    /// No move awaits here any more: it was superseded, or another process settled it.
+    Cleared,
+}
+
+/// The local half of finishing a prepared move, under the copy lock `held` (moved into the
+/// blocking task, so a cancelled caller cannot unlock the copy while its install still runs).
+async fn settle(
+    paths: &Paths,
+    settings: &MeshSettings,
+    release: &Release,
+    reply: Option<Said>,
+    held: CopyLock,
+) -> anyhow::Result<Settled> {
+    let (paths, settings, release) = (paths.clone(), settings.clone(), release.clone());
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        settle_held(&paths, &settings, &release, reply)
+    })
+    .await?
+}
+
+/// Read the record again (another process may have settled it since it was last read), take
+/// `reply` for this exact transaction, and install once the release is confirmed.
+fn settle_held(
+    paths: &Paths,
+    settings: &MeshSettings,
+    release: &Release,
+    reply: Option<Said>,
+) -> anyhow::Result<Settled> {
+    // A hub's leftover copy, or a record this node can no longer finish, goes first.
+    if clear_superseded_held(paths)? == Superseded::Pending {
+        return Ok(Settled::Cleared);
+    }
+    let own = Instance::load_checked(paths)?.ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
+    if own.is_hub() {
+        return Ok(Settled::Promoted(own));
+    }
+    let Some(mut pending) = Pending::load(paths)? else { return Ok(Settled::Cleared) };
+    anyhow::ensure!(pending.release == *release, "another planned move awaits its release here");
+    // A confirmed release is the retiring machine's committed word: nothing heard later undoes it.
+    if !pending.confirmed {
+        match reply {
+            Some(Said::Released { release }) if release == pending.release => {
+                pending.confirmed = true;
+                pending.save(paths)?;
+            }
+            Some(Said::Abandoned { reason }) => {
+                Pending::remove(paths)?;
+                anyhow::bail!("move abandoned: {reason}");
+            }
+            Some(_) => anyhow::bail!("unexpected answer to the release query"),
+            None => {}
         }
     }
-    Ok(())
+    if !pending.confirmed {
+        return Ok(Settled::Waiting(pending));
+    }
+    crate::state::promote(paths, settings, pending.release.target_epoch, &pending.release.digest).map(Settled::Promoted)
+}
+
+/// Only a pinned reply for this exact transaction can resolve a prepared move. The user's
+/// command waits for it, round after round, but holds the copy lock only for each local step:
+/// the node service and `--force` can act between rounds.
+async fn finish(
+    paths: &Paths,
+    settings: &MeshSettings,
+    release: Release,
+    mut reply: Option<Said>,
+    held: Option<CopyLock>,
+) -> anyhow::Result<Instance> {
+    let mut held = held;
+    loop {
+        let lock = match held.take() {
+            Some(lock) => lock,
+            None => copy_lock_waiting(paths).await?,
+        };
+        let pending = match settle(paths, settings, &release, reply.take(), lock).await? {
+            Settled::Promoted(own) => return Ok(own),
+            Settled::Cleared => anyhow::bail!("the planned move can no longer finish here: no release awaits"),
+            Settled::Waiting(pending) => pending,
+        };
+        match pending.ask(paths, ASK_WAIT).await {
+            Heard::Answer(answer) => reply = Some(answer),
+            Heard::Silent | Heard::Unreachable => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// What the node service's look at a prepared move came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resumed {
+    /// No move is planned here: the copy may take batches.
+    Clear,
+    /// A planned move still awaits its release, or another process is settling it: no batch
+    /// may change the copy meanwhile.
+    Waiting,
+    /// This machine is the hub now.
+    Promoted,
+}
+
+/// A restarted node continues a prepared move before accepting another standby batch.
+pub(crate) async fn resume_pending(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<Resumed> {
+    resume_pending_within(paths, settings, ASK_WAIT).await
+}
+
+/// One bounded round (P0-1): settle what disk alone decides, ask each recorded route once with
+/// no lock held, and settle the answer. It never loops or sleeps; the service calls it again on
+/// its own schedule. A copy lock held elsewhere means another process is settling the move, and
+/// this round leaves it to that one.
+async fn resume_pending_within(paths: &Paths, settings: &MeshSettings, wait: Duration) -> anyhow::Result<Resumed> {
+    let Some(pending) = Pending::load(paths)? else { return Ok(Resumed::Clear) };
+    let resumed = |settled: Settled| match settled {
+        Settled::Promoted(_) => Resumed::Promoted,
+        Settled::Cleared => Resumed::Clear,
+        Settled::Waiting(_) => Resumed::Waiting,
+    };
+    let Ok(held) = copy_lock(paths) else { return Ok(Resumed::Waiting) };
+    let pending = match settle(paths, settings, &pending.release, None, held).await? {
+        Settled::Waiting(pending) => pending,
+        settled => return Ok(resumed(settled)),
+    };
+    let Heard::Answer(answer) = pending.ask(paths, wait).await else { return Ok(Resumed::Waiting) };
+    // The answer is asked for again next round when another process holds the copy now.
+    let Ok(held) = copy_lock(paths) else { return Ok(Resumed::Waiting) };
+    Ok(resumed(settle(paths, settings, &pending.release, Some(answer), held).await?))
 }
 
 /// Request the last difference. Only a verified copy acknowledged with Prepared may cause
 /// the hub to retire. Once prepared, silence triggers a query rather than authorizing promotion.
+/// The copy lock is held from the copy's advertisement until the move is recorded, so no
+/// standby batch changes the copy the final batch is made against; from then on `finish` takes
+/// it only for its local steps.
 pub async fn take_over(
     paths: &Paths,
     settings: &MeshSettings,
     reach: &crate::reach::Reach,
     direct: Vec<String>,
 ) -> anyhow::Result<Instance> {
-    let held = copy_lock(paths)?;
+    let held = copy_lock_waiting(paths).await?;
     if let Some(pending) = Pending::load(paths)? {
-        return pending.finish(paths, settings, None, held).await;
+        let own = Instance::load_checked(paths)?.ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
+        // A hub here is a promotion that finished (perhaps up to a crash before its copy went):
+        // `finish` clears the remnant and reports it. A record this node can no longer finish is
+        // cleared, and a new move begins.
+        if own.is_hub() || pending.names_this_node(paths, &own)? {
+            return finish(paths, settings, pending.release, None, Some(held)).await;
+        }
+        Pending::supersede(paths)?;
     }
     let instance = Instance::load(paths).ok_or_else(|| anyhow::anyhow!("missing node instance"))?;
     anyhow::ensure!(
@@ -392,8 +609,15 @@ pub async fn take_over(
         "a move requires a personal node"
     );
     let mut linked = crate::reach::connect(paths, settings, Purpose::Move, reach).await?;
-    let standby = crate::state::Standby::at(paths);
-    say(&mut linked.write, &Said::Have { manifest: standby.manifest()?, direct }).await?;
+    let have = {
+        let (paths, held) = (paths.clone(), held.clone());
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            crate::state::Standby::at(&paths).advertised()
+        })
+        .await??
+    };
+    say(&mut linked.write, &Said::Have { manifest: have, direct }).await?;
     let (epoch, count, digest, release) = match hear(&mut linked.read).await? {
         Said::Batch { epoch, count, digest, release: Some(release) } => (epoch, count, digest, release),
         Said::Abandoned { reason } => anyhow::bail!("move abandoned: {reason}"),
@@ -413,6 +637,7 @@ pub async fn take_over(
     );
     let pieces = read_batch(&mut linked.read, count).await?;
     let applying = held.clone();
+    let standby = crate::state::Standby::at(paths);
     let verified = tokio::task::spawn_blocking(move || {
         let _held = applying;
         let checked = standby
@@ -430,6 +655,9 @@ pub async fn take_over(
         return Err(error);
     }
     pending.save(paths)?;
+    // Recorded: from here the copy is held by `pending.json` itself (no batch is applied while
+    // it exists), and the lock goes before the network is waited on.
+    drop(held);
     let sent = say(&mut linked.write, &Said::Prepared { release: pending.release.clone() }).await;
     let answer = if sent.is_ok() {
         tokio::time::timeout(Duration::from_secs(30), hear(&mut linked.read)).await.ok().and_then(Result::ok)
@@ -437,7 +665,7 @@ pub async fn take_over(
         None
     };
     drop(linked);
-    pending.finish(paths, settings, answer, held).await
+    finish(paths, settings, pending.release, answer, None).await
 }
 
 /// A receipt may leave the machine only after the node role and its matching commit record
@@ -466,7 +694,24 @@ pub fn saw_hub(paths: &Paths) {
 
 /// Why `nypi hub here --force` may not take over now, or None when it may: this machine is a
 /// personal node with a standby copy, and its hub has not answered for `hub.forceAfterSeconds`.
+///
+/// A planned move changes what "answers" means (P0-1). A committed (confirmed) release needs no
+/// network at all: the retiring hub stepped down for this machine, and `force` only finishes the
+/// install. An unconfirmed one may or may not have been committed, and a retired machine answers
+/// no probe, only its target's release query on the routes the move recorded: those are asked
+/// too, and any pinned answer, or a pinned link that stays silent, refuses, since that machine
+/// can still settle the move and a takeover now could make two hubs. Only when none of them
+/// answers does genuine disaster recovery go ahead.
 pub async fn force_refused(paths: &Paths, settings: &MeshSettings, reach: &crate::reach::Reach) -> Option<String> {
+    force_refused_within(paths, settings, reach, ASK_WAIT).await
+}
+
+async fn force_refused_within(
+    paths: &Paths,
+    settings: &MeshSettings,
+    reach: &crate::reach::Reach,
+    wait: Duration,
+) -> Option<String> {
     let Some(instance) = crate::instance::Instance::load(paths).filter(|instance| !instance.is_hub()) else {
         return Some("this machine is not a node of a hub".into());
     };
@@ -476,11 +721,26 @@ pub async fn force_refused(paths: &Paths, settings: &MeshSettings, reach: &crate
     if !crate::state::Standby::at(paths).exists() {
         return Some("this machine has no standby copy of the hub's state".into());
     }
-    let wait = settings.force_after_seconds as i64;
+    // A record this node can no longer finish is superseded: `force` clears it and goes on.
+    let pending = match Pending::load(paths) {
+        Ok(Some(pending)) => match pending.names_this_node(paths, &instance) {
+            Ok(true) => Some(pending),
+            Ok(false) => None,
+            Err(error) => return Some(format!("the planned move cannot be checked: {error:#}")),
+        },
+        Ok(None) => None,
+        Err(error) => return Some(format!("the planned move's record does not read: {error:#}")),
+    };
+    if pending.as_ref().is_some_and(|pending| pending.confirmed) {
+        return None;
+    }
+    let wait_seconds = settings.force_after_seconds as i64;
     if let Some(seen) = hub_seen(paths)
-        && (chrono::Utc::now() - seen).num_seconds() < wait
+        && (chrono::Utc::now() - seen).num_seconds() < wait_seconds
     {
-        return Some(format!("the hub answered less than {wait} seconds ago: nypi hub here moves it without --force"));
+        return Some(format!(
+            "the hub answered less than {wait_seconds} seconds ago: nypi hub here moves it without --force"
+        ));
     }
     let answers = crate::reach::best_direct(paths, &instance, reach).await.is_some() || {
         match settings.entry.clone() {
@@ -492,23 +752,44 @@ pub async fn force_refused(paths: &Paths, settings: &MeshSettings, reach: &crate
             None => false,
         }
     };
-    answers.then(|| "the hub answers: nypi hub here moves it without --force".into())
+    if answers {
+        return Some("the hub answers: nypi hub here moves it without --force".into());
+    }
+    if let Some(pending) = pending
+        && !matches!(pending.ask(paths, wait).await, Heard::Unreachable)
+    {
+        return Some(
+            "the retiring hub answers about the planned move: nypi hub here finishes it without --force".into(),
+        );
+    }
+    None
 }
 
 /// `nypi hub here --force`: make the standby copy the live home at the epoch after the one this
 /// machine knows. Anything the old hub did after the copy is not here. `settings` are this
-/// machine's own, whose env files follow the hub's.
+/// machine's own, whose env files follow the hub's. The command asks `force_refused` first.
+///
+/// With a planned move recorded (P0-1): a confirmed release is finished as it was committed, at
+/// its own target epoch and digest, minting nothing. An unconfirmed one, whose routes
+/// `force_refused` found silent, is taken over at the epoch after both the one known and the
+/// retiring one, which is the release's own target unless a newer epoch was heard: should the
+/// retiring hub have committed after all, its release and this takeover name the same hub at
+/// the same epoch, and should it not have, it is below this one and steps down when it returns.
+/// The copy is the final batch, verified against the release's digest when it was prepared,
+/// and `promote` verifies it again.
 pub fn force(paths: &Paths, settings: &MeshSettings) -> anyhow::Result<crate::instance::Instance> {
-    let known = crate::instance::Instance::load(paths).map_or(1, |instance| instance.epoch.max(1));
     let _held = copy_lock(paths)?;
-    anyhow::ensure!(Pending::load(paths)?.is_none(), "a planned handover awaits its committed release");
-    let digest = crate::state::Standby::at(paths).manifest()?.digest;
-    crate::state::promote(
-        paths,
-        settings,
-        known.checked_add(1).ok_or_else(|| anyhow::anyhow!("epoch exhausted"))?,
-        &digest,
-    )
+    // A finished promotion's remnant, or a record this node can no longer finish, goes first.
+    clear_superseded_held(paths)?;
+    let own = crate::instance::Instance::load(paths);
+    anyhow::ensure!(own.as_ref().is_none_or(|own| !own.is_hub()), "this machine is the hub already");
+    let known = own.map_or(1, |instance| instance.epoch.max(1));
+    let (epoch, digest) = match Pending::load(paths)? {
+        Some(pending) if pending.confirmed => (Some(pending.release.target_epoch), pending.release.digest),
+        Some(pending) => (known.max(pending.release.retiring_epoch).checked_add(1), pending.release.digest),
+        None => (known.checked_add(1), crate::state::Standby::at(paths).manifest()?.digest),
+    };
+    crate::state::promote(paths, settings, epoch.ok_or_else(|| anyhow::anyhow!("epoch exhausted"))?, &digest)
 }
 
 /// How old this machine's standby copy is, for `nypi status`.
@@ -520,6 +801,302 @@ pub fn copy_age(paths: &Paths) -> Option<chrono::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::instance::Mode;
+    use crate::pairing::{Answer, Trust};
+    use crate::state::{Manifest, Standby};
+    use nypi_node::identity::Identity;
+
+    /// A move from epoch 1 to 2, prepared on a node: the retiring hub's home (with its key), the
+    /// node's home, whose verified copy is the final batch and whose `pending.json` names `ways`.
+    struct Prepared {
+        _homes: (tempfile::TempDir, tempfile::TempDir),
+        hub: Paths,
+        node: Paths,
+        release: Release,
+    }
+
+    fn prepared(ways: Vec<Way>, confirmed: bool) -> Prepared {
+        let (hub_home, node_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hub = Paths { home: hub_home.path().to_path_buf() };
+        let node = Paths { home: node_home.path().to_path_buf() };
+        let key = Identity::load_or_create(&hub.hub_key()).unwrap().fingerprint();
+        std::fs::write(hub.home.join("goals.md"), "the hub's goals").unwrap();
+        Instance {
+            mode: Mode::Node,
+            name: "laptop".into(),
+            instance_id: "i-laptop".into(),
+            epoch: 1,
+            hub_fingerprint: key.clone(),
+            trust: Trust::Personal,
+            ..Default::default()
+        }
+        .save(&node)
+        .unwrap();
+        let standby = Standby::at(&node);
+        let batch = crate::state::difference(&hub, &MeshSettings::default(), &Manifest::default()).unwrap();
+        let manifest = standby.apply(1, batch).unwrap();
+        let release = Release {
+            id: crate::instance::new_id(),
+            retiring_epoch: 1,
+            target_epoch: 2,
+            target_peer: Identity::load_or_create(&node.device_key()).unwrap().fingerprint(),
+            target_instance: "i-laptop".into(),
+            digest: manifest.digest,
+        };
+        Pending { release: release.clone(), hub: key, ways, confirmed }.save(&node).unwrap();
+        Prepared { _homes: (hub_home, node_home), hub, node, release }
+    }
+
+    /// An address nothing listens on: a connection there is refused at once.
+    async fn nobody() -> Way {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        Way::Direct(address)
+    }
+
+    /// The retiring machine on loopback, with the hub's key: it welcomes a move link at the
+    /// retiring epoch and answers each release query with `reply`, or, with None, closes
+    /// without a word, as a hub in the middle of a move does. How many queries it was asked.
+    async fn retiring(hub: &Paths, reply: Option<Said>) -> (Way, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let acceptor = Identity::load_or_create(&hub.hub_key()).unwrap().acceptor().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let way = Way::Direct(listener.local_addr().unwrap().to_string());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, reply, counted) = (acceptor.clone(), reply.clone(), counted.clone());
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(tcp).await else { return };
+                    let (read, mut write) = tokio::io::split(stream);
+                    let mut read = tokio::io::BufReader::new(read);
+                    let Ok(Some(_hello)) = nypi_node::lines::read_line(&mut read, 1 << 16).await else { return };
+                    let welcome = Answer::Welcome {
+                        name: String::new(),
+                        trust: Trust::Personal,
+                        epoch: 1,
+                        direct: vec![],
+                        proof: None,
+                    };
+                    let line = format!("{}\n", serde_json::to_string(&welcome).unwrap());
+                    if write.write_all(line.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let Ok(Said::Confirm { .. }) = hear(&mut read).await else { return };
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(reply) = reply {
+                        let _ = say(&mut write, &reply).await;
+                    }
+                    let _ = write.shutdown().await;
+                });
+            }
+        });
+        (way, asked)
+    }
+
+    fn forcing() -> MeshSettings {
+        MeshSettings { force_after_seconds: 0, ..Default::default() }
+    }
+
+    /// The node service's round asks a silent route without the copy lock (P0-1): while its
+    /// query hangs on the network, `--force` takes the lock and recovers, and the round still
+    /// ends after one bounded wait.
+    #[tokio::test]
+    async fn a_silent_retiring_hub_never_holds_the_copy() {
+        // A route that takes the connection and never speaks.
+        let hole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let moving = prepared(vec![Way::Direct(hole.local_addr().unwrap().to_string())], false);
+        let (accepted, taken) = tokio::sync::oneshot::channel();
+        let holding = tokio::spawn(async move {
+            let (tcp, _) = hole.accept().await.unwrap();
+            let _ = accepted.send(());
+            std::future::pending::<()>().await;
+            drop(tcp);
+        });
+        let node = moving.node.clone();
+        let resuming =
+            tokio::spawn(async move { resume_pending_within(&node, &forcing(), Duration::from_secs(2)).await });
+        taken.await.unwrap();
+        let forced = force(&moving.node, &forcing()).unwrap();
+        assert_eq!((forced.mode, forced.epoch), (Mode::Hub, moving.release.target_epoch));
+        assert_eq!(std::fs::read_to_string(moving.node.home.join("goals.md")).unwrap(), "the hub's goals");
+        assert!(!moving.node.standby().exists(), "the copy and its planned move are spent");
+        assert_eq!(resuming.await.unwrap().unwrap(), Resumed::Waiting, "one bounded round, then the service's turn");
+        holding.abort();
+    }
+
+    /// Disaster recovery with a move prepared but never confirmed (P0-1): when no route the move
+    /// recorded answers, `--force` is allowed and takes over at the release's target epoch from
+    /// the verified final batch, instead of refusing for good.
+    #[tokio::test]
+    async fn force_recovers_a_move_whose_retiring_hub_is_gone() {
+        let moving = prepared(vec![nobody().await, nobody().await], false);
+        let reach = crate::reach::Reach::on(None);
+        assert_eq!(force_refused_within(&moving.node, &forcing(), &reach, Duration::from_secs(2)).await, None);
+        let forced = force(&moving.node, &forcing()).unwrap();
+        assert_eq!((forced.mode, forced.epoch), (Mode::Hub, 2));
+        assert!(!moving.node.standby().exists());
+        assert_eq!(std::fs::read_to_string(moving.node.home.join("goals.md")).unwrap(), "the hub's goals");
+    }
+
+    /// While the retiring machine answers on a route the move recorded, even by closing a pinned
+    /// link without a word, `--force` is refused: it can still settle the move, and taking over
+    /// could make two hubs. The node service settles what it answers: a release promotes, an
+    /// abandon clears the record and the copy takes batches again.
+    #[tokio::test]
+    async fn a_retiring_hub_that_answers_settles_the_move_and_refuses_force() {
+        let reach = crate::reach::Reach::on(None);
+        let wait = Duration::from_secs(5);
+
+        let moving = prepared(Vec::new(), false);
+        let (silent, asked) = retiring(&moving.hub, None).await;
+        let mut pending = Pending::load(&moving.node).unwrap().unwrap();
+        pending.ways = vec![nobody().await, silent];
+        pending.save(&moving.node).unwrap();
+        let refused = force_refused_within(&moving.node, &forcing(), &reach, wait).await;
+        assert!(refused.is_some_and(|why| why.contains("retiring hub answers")));
+        assert_eq!(resume_pending_within(&moving.node, &forcing(), wait).await.unwrap(), Resumed::Waiting);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "asked over the pinned link each time");
+
+        let release = Said::Released { release: moving.release.clone() };
+        let (way, _) = retiring(&moving.hub, Some(release)).await;
+        pending.ways = vec![way];
+        pending.save(&moving.node).unwrap();
+        assert!(force_refused_within(&moving.node, &forcing(), &reach, wait).await.is_some());
+        assert!(!Instance::load(&moving.node).unwrap().is_hub(), "refusing changes nothing");
+        assert_eq!(resume_pending_within(&moving.node, &forcing(), wait).await.unwrap(), Resumed::Promoted);
+        let own = Instance::load(&moving.node).unwrap();
+        assert_eq!((own.mode, own.epoch), (Mode::Hub, 2));
+        assert!(!moving.node.standby().exists());
+
+        let moving = prepared(Vec::new(), false);
+        let (way, _) = retiring(&moving.hub, Some(Said::Abandoned { reason: "a test".into() })).await;
+        let mut pending = Pending::load(&moving.node).unwrap().unwrap();
+        pending.ways = vec![way];
+        pending.save(&moving.node).unwrap();
+        let abandoned = resume_pending_within(&moving.node, &forcing(), wait).await.unwrap_err();
+        assert!(abandoned.to_string().contains("move abandoned"), "{abandoned}");
+        assert!(Pending::load(&moving.node).unwrap().is_none());
+        assert!(Standby::at(&moving.node).exists(), "the copy stays");
+        assert_eq!(resume_pending_within(&moving.node, &forcing(), wait).await.unwrap(), Resumed::Clear);
+    }
+
+    /// A confirmed release needs no network (P0-1): the retiring hub committed it, so `--force`
+    /// is allowed even right after the hub was last heard, and finishes the move at the
+    /// release's own epoch, minting nothing.
+    #[tokio::test]
+    async fn a_confirmed_release_is_finished_by_force_without_asking() {
+        let moving = prepared(vec![nobody().await], true);
+        saw_hub(&moving.node);
+        let patient = MeshSettings { force_after_seconds: 3600, ..Default::default() };
+        let reach = crate::reach::Reach::on(None);
+        assert_eq!(force_refused_within(&moving.node, &patient, &reach, Duration::from_secs(2)).await, None);
+        let forced = force(&moving.node, &patient).unwrap();
+        assert_eq!((forced.mode, forced.epoch), (Mode::Hub, 2));
+        assert!(!moving.node.standby().exists());
+    }
+
+    /// What a finished or overtaken move leaves is cleared (P0-2): a hub's standby folder,
+    /// as a crash between the role change and the copy's removal leaves it; a record of a move
+    /// a node has passed. A node at exactly the target epoch keeps its record, and a held copy
+    /// is not looked at.
+    #[tokio::test]
+    async fn what_a_finished_or_overtaken_move_leaves_is_cleared() {
+        let moving = prepared(vec![nobody().await], true);
+        let node = &moving.node;
+        let mut own = Instance::load(node).unwrap();
+        own.epoch = 2;
+        own.save(node).unwrap();
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Nothing, "the hub may announce the target's epoch");
+        assert!(Pending::load(node).unwrap().is_some());
+
+        let held = copy_lock(node).unwrap();
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Busy);
+        drop(held);
+
+        own.epoch = 3;
+        own.save(node).unwrap();
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Pending);
+        assert!(Pending::load(node).unwrap().is_none());
+        assert!(Standby::at(node).exists(), "the copy stays, and syncs again");
+        assert_eq!(resume_pending(node, &forcing()).await.unwrap(), Resumed::Clear);
+
+        // A crash after `instance.json` said `hub` and before the copy went: the user's command
+        // reports the hub it is, and the remnant goes.
+        let moving = prepared(vec![nobody().await], true);
+        let node = &moving.node;
+        let mut own = Instance::load(node).unwrap();
+        (own.mode, own.epoch) = (Mode::Hub, 2);
+        own.save(node).unwrap();
+        let reach = crate::reach::Reach::on(None);
+        let done = take_over(node, &forcing(), &reach, Vec::new()).await.unwrap();
+        assert_eq!((done.mode, done.epoch), (Mode::Hub, 2));
+        assert!(!node.standby().exists());
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Nothing);
+
+        let moving = prepared(vec![nobody().await], false);
+        let mut own = Instance::load(&moving.node).unwrap();
+        own.mode = Mode::Hub;
+        own.save(&moving.node).unwrap();
+        assert_eq!(clear_superseded(&moving.node).unwrap(), Superseded::Copy);
+        assert!(!moving.node.standby().exists());
+    }
+
+    /// A promotion that wrote its install journal, then crashed before the role change, and was
+    /// overtaken (P0-2): clearing its planned move takes the journal too, by `clear_superseded`
+    /// and by `take_over` alike, so the copy takes batches again and a later promotion plans
+    /// afresh. A journal with no planned move beside it (an interrupted `--force`) stays.
+    #[tokio::test]
+    async fn an_overtaken_move_takes_its_install_journal_with_it() {
+        let begun = |node: &Paths| {
+            let journal = serde_json::json!({
+                "backup": format!("node-{}", uuid::Uuid::new_v4()),
+                "machine": {},
+                "env_files": [],
+                "moved_aside": true,
+            });
+            std::fs::write(node.standby().join("install.json"), journal.to_string()).unwrap();
+            let mut own = Instance::load(node).unwrap();
+            own.epoch = 3;
+            own.save(node).unwrap();
+        };
+
+        let moving = prepared(vec![nobody().await], true);
+        let node = &moving.node;
+        begun(node);
+        let standby = Standby::at(node);
+        assert!(standby.installing().unwrap());
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Pending);
+        assert!(Pending::load(node).unwrap().is_none());
+        assert!(!standby.installing().unwrap(), "the overtaken move's journal went with it");
+        assert!(standby.exists(), "the copy stays");
+        std::fs::write(moving.hub.home.join("goals.md"), "the hub's later goals").unwrap();
+        let have = standby.advertised().unwrap();
+        let batch = crate::state::difference(&moving.hub, &MeshSettings::default(), &have).unwrap();
+        let applied = standby.apply(3, batch).expect("the copy takes batches again");
+        standby.verify(&applied.digest).unwrap();
+        assert_eq!(resume_pending(node, &forcing()).await.unwrap(), Resumed::Clear);
+
+        // `take_over` clears the overtaken record and its journal before it begins a new move
+        // (which fails here: no route to the hub is known).
+        let moving = prepared(vec![nobody().await], true);
+        let node = &moving.node;
+        begun(node);
+        let reach = crate::reach::Reach::on(None);
+        assert!(take_over(node, &forcing(), &reach, Vec::new()).await.is_err());
+        assert!(Pending::load(node).unwrap().is_none());
+        assert!(!Standby::at(node).installing().unwrap());
+
+        // An interrupted `--force` left a journal and no planned move: it is kept for the retry.
+        let moving = prepared(vec![nobody().await], true);
+        let node = &moving.node;
+        begun(node);
+        Pending::remove(node).unwrap();
+        assert_eq!(clear_superseded(node).unwrap(), Superseded::Nothing);
+        assert!(Standby::at(node).installing().unwrap());
+    }
 
     /// A direct link: every `standbyMinutes`, or a minute after a decision; a relayed one: every
     /// 30 minutes whatever is decided, at half the relay's rate.

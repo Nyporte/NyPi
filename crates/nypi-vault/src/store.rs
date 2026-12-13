@@ -90,18 +90,28 @@ impl VaultStore {
     /// Move a workspace to the archive and let the index follow.
     pub fn archive(&self, workspace: &str, month: &str) -> Result<String, VaultError> {
         let archived = self.vault.archive(workspace, month)?;
-        let _ = self.indexed(|index| index.refresh(&self.vault));
+        // A whole folder moved by our own hand: walk now rather than trust the last walk's stamps.
+        let _ = self.indexed(|index| index.rescan(&self.vault));
         Ok(archived)
     }
 
     /// Look at the files again (something other than these tools may have written a note: the
     /// harness, an inbound message) and embed what has no vector yet, at most `limit` chunks.
     pub async fn catch_up(&self, limit: usize) -> usize {
+        self.embed_pending(limit, true).await
+    }
+
+    /// Embed what has no vector yet, at most `limit` chunks, after looking at the files again
+    /// when `refresh` (a search that has just refreshed hands over `false`, so one search walks
+    /// the vault once, not twice). Each batch of vectors lands in one transaction.
+    async fn embed_pending(&self, limit: usize, refresh: bool) -> usize {
         let todo = self
             .indexed(|index| {
-                index.refresh(&self.vault)?;
+                if refresh {
+                    index.refresh(&self.vault)?;
+                }
                 match self.embeddings.as_ref().and_then(|e| e.active()) {
-                    Some(model) => index.unembedded(&model, limit),
+                    Some(model) => index.unembedded_current(&self.vault, &model, limit),
                     None => Ok(Vec::new()),
                 }
             })
@@ -112,12 +122,9 @@ impl VaultStore {
             let texts: Vec<String> = batch.iter().map(|pending| pending.text.clone()).collect();
             // An embedding source that fails leaves the search to words; it is not the search's error.
             let Ok((model, vectors)) = embeddings.embed(&texts, EmbedKind::Document).await else { break };
-            let _ = self.indexed(|index| {
-                for (pending, vector) in batch.iter().zip(vectors) {
-                    done += usize::from(index.set_vector(pending, &model, &vector)?);
-                }
-                Ok(())
-            });
+            let pairs: Vec<(_, &[f32])> =
+                batch.iter().zip(&vectors).map(|(pending, vector)| (pending, vector.as_slice())).collect();
+            done += self.indexed(|index| index.set_vectors_current(&self.vault, &model, &pairs)).unwrap_or(0);
         }
         done
     }
@@ -134,6 +141,8 @@ impl VaultStore {
     /// query's embedding: chat's lookups wait less (decision D114).
     pub async fn search_within(self: &Arc<Self>, query: &str, limit: usize, wait: Duration) -> Vec<VaultHit> {
         let wait = wait.min(QUERY_EMBED_TIMEOUT);
+        // The one walk of this search (or none, when the last clean walk still vouches for the
+        // tree); the catch-up started next relies on it rather than walking again.
         if self.indexed(|index| index.refresh(&self.vault)).is_err() {
             return Vec::new();
         }
@@ -150,14 +159,14 @@ impl VaultStore {
     }
 
     /// Embed what has no vector yet, at most `EMBED_PER_SEARCH` chunks, unless that is already
-    /// under way.
+    /// under way. Only a search starts it, just after its own refresh, so it does not refresh.
     fn catch_up_in_background(self: &Arc<Self>) {
         if self.embeddings.is_none() || self.catching_up.swap(true, Ordering::SeqCst) {
             return;
         }
         let store = self.clone();
         tokio::spawn(async move {
-            store.catch_up(EMBED_PER_SEARCH).await;
+            store.embed_pending(EMBED_PER_SEARCH, false).await;
             store.catching_up.store(false, Ordering::SeqCst);
         });
     }
@@ -182,7 +191,7 @@ impl VaultStore {
 
     /// One chunk of a note by its heading (as written, or as its slug), or None.
     pub fn section(&self, path: &str, heading: &str) -> Option<String> {
-        self.indexed(|index| index.section(path, heading)).ok().flatten()
+        self.indexed(|index| index.section_current(&self.vault, path, heading)).ok().flatten()
     }
 }
 
@@ -276,6 +285,72 @@ mod tests {
         assert!(matches!(taken, Err(VaultError::Refused(_))), "{taken:?}");
         assert!(store.read("10-workspaces/t/report.round-0.md").unwrap().contains("nine"));
         assert!(store.rename("10-workspaces/t/report.md", "../report.md").is_err());
+    }
+
+    /// An embedding source that answers at once, one vector per text.
+    struct Ready;
+
+    #[async_trait::async_trait]
+    impl Embed for Ready {
+        fn active(&self) -> Option<String> {
+            Some("ready".into())
+        }
+
+        async fn embed(&self, inputs: &[String], _: EmbedKind) -> anyhow::Result<(String, Vec<Vec<f32>>)> {
+            Ok(("ready".into(), inputs.iter().map(|_| vec![1.0, 0.0]).collect()))
+        }
+    }
+
+    async fn caught_up(store: &Arc<VaultStore>) {
+        for _ in 0..500 {
+            if !store.catching_up.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the catch-up never ended");
+    }
+
+    /// One search asks the index for one refresh: the catch-up it starts in the background
+    /// relies on it rather than refreshing again, and lands its share of vectors in batches.
+    #[tokio::test]
+    async fn a_search_refreshes_once_and_its_catch_up_lands_its_vectors() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("30-entities")).unwrap();
+        for n in 0..(EMBED_BATCH + 5) {
+            std::fs::write(root.path().join(format!("30-entities/n{n}.md")), format!("# N{n}\nA heron, {n}.\n"))
+                .unwrap();
+        }
+        let store = VaultStore::open(root.path(), Some(Arc::new(Ready))).unwrap();
+        let before = store.indexed(|index| Ok(index.counts())).unwrap();
+        assert!(!store.search("heron", 5).await.is_empty());
+        caught_up(&store).await;
+        let after = store.indexed(|index| Ok(index.counts())).unwrap();
+        assert_eq!(after.1 - before.1, 1, "one refresh for the search and its catch-up");
+        assert!(after.0 - before.0 <= 1, "at most one walk");
+        let left = store.indexed(|index| index.unembedded("ready", 1000)).unwrap().len();
+        assert_eq!(left, EMBED_BATCH + 5 - EMBED_PER_SEARCH, "a search's catch-up embeds its share, in batches");
+    }
+
+    /// The store follows an index file replaced on disk by another process (D165) on every way
+    /// it uses it, without dropping its connection for an error first.
+    #[tokio::test]
+    async fn the_store_follows_an_index_replaced_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(root.path(), Some(Arc::new(Ready))).unwrap();
+        store.write("30-entities/atlas.md", "# Atlas\nThe site.\n\n## Deploy\nRun it.\n", WriteMode::Replace).unwrap();
+        let replace = || {
+            let swap = root.path().join(".swap");
+            std::fs::write(&swap, b"").unwrap();
+            std::fs::rename(&swap, root.path().join(crate::index::INDEX_FILE)).unwrap();
+        };
+        replace();
+        assert!(store.section("30-entities/atlas.md", "Deploy").unwrap().contains("Run it"));
+        replace();
+        assert_eq!(store.catch_up(10).await, 2);
+        replace();
+        assert_eq!(store.search("atlas", 5).await[0].path, "30-entities/atlas.md");
+        assert!(store.index.lock().unwrap().is_some(), "followed, never dropped");
     }
 
     /// A search answers by words within the query's few seconds when the embedding source

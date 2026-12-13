@@ -344,10 +344,16 @@ pub async fn serve_node(
 /// Keep the standby copy's link up, taking it up again when it is lost.
 async fn keep_standby(paths: Paths, reach: Reach, settings: ReadSettings) {
     loop {
-        if let Err(error) = crate::standby::resume_pending(&paths, &settings()).await {
-            eprintln!("standby recovery: {error}");
-        } else if let Ok(linked) = connect(&paths, &settings(), Purpose::Standby, &reach).await {
-            let _ = crate::standby::keep_copy(&paths, linked).await;
+        // One bounded round of a planned move's recovery (it holds the copy lock only for local
+        // steps); batches are taken only when no move is planned.
+        match crate::standby::resume_pending(&paths, &settings()).await {
+            Err(error) => eprintln!("standby recovery: {error}"),
+            Ok(crate::standby::Resumed::Clear) => {
+                if let Ok(linked) = connect(&paths, &settings(), Purpose::Standby, &reach).await {
+                    let _ = crate::standby::keep_copy(&paths, linked).await;
+                }
+            }
+            Ok(crate::standby::Resumed::Waiting | crate::standby::Resumed::Promoted) => {}
         }
         tokio::time::sleep(jittered(Duration::from_secs(30))).await;
     }

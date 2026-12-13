@@ -428,6 +428,12 @@ impl ChangedDirs {
         self.0.extend(file.ancestors().skip(1).take_while(|dir| dir.starts_with(root)).map(Path::to_owned));
     }
 
+    /// A folder removed since it was recorded is not synced itself: its parent, recorded with
+    /// it, keeps the removal.
+    fn removed(&mut self, dir: &Path) {
+        self.0.remove(dir);
+    }
+
     fn sync(self) -> io::Result<()> {
         for dir in self.0.into_iter().rev() {
             std::fs::File::open(dir)?.sync_all()?;
@@ -436,13 +442,29 @@ impl ChangedDirs {
     }
 }
 
+/// Whether a name is a draft an interrupted whole-file write left behind: `nypi_vault::atomic`
+/// writes `.<name>.<unique>.tmp` beside its target and renames it into place, so a crash before
+/// the rename leaves one. The hub's own walk never carries such a name.
+fn draft(name: &str) -> bool {
+    name.ends_with(".tmp")
+}
+
+/// Whether `rmdir` failed only because the folder still holds something.
+fn still_holds(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::DirectoryNotEmpty
+        || matches!(error.raw_os_error(), Some(code) if code == libc::ENOTEMPTY || code == libc::EEXIST)
+}
+
 /// Local remnants, including links in an old node home, cannot redirect an install or append.
 fn check_destination(root: &Path, file: &Path) -> io::Result<()> {
     for path in file.ancestors().take_while(|at| at.starts_with(root) && *at != root) {
         match path.symlink_metadata() {
             Ok(meta) if meta.is_symlink() => return Err(io::Error::other("state destination contains a symlink")),
             Ok(_) => {}
+            // Not there, or not there yet: an ancestor is still a file that this batch deletes
+            // before it writes (`foo` -> `foo/bar`). That ancestor is looked at in its own turn.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
             Err(error) => return Err(error),
         }
     }
@@ -478,8 +500,10 @@ impl Standby {
 
     /// Rebuild the inventory from disk, including the key and the env mapping. A stored
     /// manifest by itself says nothing about a file lost or modified since the last batch.
+    /// Drafts of interrupted writes are swept first (`sweep`): the caller holds the copy lock.
     pub fn verify(&self, expected: &str) -> anyhow::Result<Manifest> {
         let manifest = self.manifest()?;
+        self.sweep(&manifest)?;
         anyhow::ensure!(
             expected == manifest.digest && expected == manifest_digest(&manifest.files),
             "standby manifest digest mismatch"
@@ -490,8 +514,11 @@ impl Standby {
 
     /// A failed receive may have left some valid bytes on disk. Advertise those as the next
     /// incremental base. Only a batch from the hub can restore their qualification for promotion.
+    /// A copy whose `home/` was never made (its first batch refused) holds no file, which is no
+    /// error. The caller holds the copy lock.
     pub(crate) fn reconcile(&self) -> anyhow::Result<()> {
         let mut manifest = self.manifest()?;
+        self.sweep(&manifest)?;
         let files = self.disk_files()?;
         if files != manifest.files {
             manifest.files = files;
@@ -501,10 +528,129 @@ impl Standby {
         Ok(())
     }
 
-    fn disk_files(&self) -> anyhow::Result<BTreeMap<String, FileState>> {
-        anyhow::ensure!(self.home().symlink_metadata()?.is_dir(), "invalid standby home");
+    /// What the copy is to be advertised as (`have`), under the copy lock. Drafts are swept, and
+    /// when the names or sizes on disk differ from the manifest (a batch that crashed after
+    /// writing some files and before its manifest, an orphan that no `Delete` would ever name)
+    /// the manifest is rebuilt from disk, its digest cleared, so the hub's next batch deletes
+    /// what it does not have and replaces what differs. Otherwise such a file would stay, and
+    /// fail every later verification, a `--force` takeover's included. Names and sizes are
+    /// compared without reading any file; a same-size change is told by its SHA-256 the next
+    /// time the hub compares, as before.
+    pub(crate) fn advertised(&self) -> anyhow::Result<Manifest> {
+        let manifest = self.manifest()?;
+        self.sweep(&manifest)?;
+        if self.drifted(&manifest)? {
+            self.reconcile()?;
+            return Ok(self.manifest()?);
+        }
+        Ok(manifest)
+    }
+
+    /// Whether a move's install began and has not ended: its journal is in the copy, and the copy
+    /// is the source it installs from, so no batch may change it.
+    pub(crate) fn installing(&self) -> io::Result<bool> {
+        self.root.join("install.json").try_exists()
+    }
+
+    /// Drop the install journal of a move that was superseded before it finished, so the copy
+    /// takes batches again and a later promotion plans afresh: an old journal saying its originals
+    /// were moved aside would have the next one install over this node's current files. Only the
+    /// caller that clears that move's `pending.json` may call it (under the copy lock); a journal
+    /// with no planned move beside it is an interrupted `--force`, retried from it as it stands.
+    pub(crate) fn abandon_install(&self) -> io::Result<()> {
+        match std::fs::remove_file(self.root.join("install.json")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(()) => std::fs::File::open(&self.root)?.sync_all(),
+        }
+    }
+
+    /// Remove the drafts interrupted whole-file writes left in the copy: `*.tmp` files in the
+    /// standby folder, and in `home/` those the manifest does not name (an env file outside the
+    /// hub's home may be carried as `env/<name>.tmp`, and stays). Fail-closed: a draft name on
+    /// anything but a regular file, and anything in `home/` that is neither a folder nor a
+    /// regular file, is an error, never followed or passed over (as `walk` treats it). The
+    /// caller holds the copy lock, so no write of this machine's is under way.
+    pub(crate) fn sweep(&self, manifest: &Manifest) -> anyhow::Result<usize> {
+        match self.root.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => anyhow::bail!("invalid standby folder: {}", self.root.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+        let mut dirs = ChangedDirs::default();
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_name().to_str().is_some_and(draft) {
+                continue;
+            }
+            let path = entry.path();
+            anyhow::ensure!(
+                entry.file_type()?.is_file(),
+                "unexpected non-file in the standby copy: {}",
+                path.display()
+            );
+            std::fs::remove_file(&path)?;
+            dirs.record(&self.root, &path);
+            removed += 1;
+        }
+        if let Some(home) = self.existing_home()? {
+            removed += self.sweep_under(&home, &home, manifest, &mut dirs)?;
+        }
+        // A removal that a crash undid is only a draft again; syncing keeps the next look exact.
+        dirs.sync()?;
+        Ok(removed)
+    }
+
+    fn sweep_under(
+        &self,
+        home: &Path,
+        at: &Path,
+        manifest: &Manifest,
+        dirs: &mut ChangedDirs,
+    ) -> anyhow::Result<usize> {
+        let mut removed = 0;
+        for entry in std::fs::read_dir(at)? {
+            let entry = entry?;
+            let path = entry.path();
+            // `file_type` does not follow a symlink: one is reported as what it is.
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                removed += self.sweep_under(home, &path, manifest, dirs)?;
+            } else if kind.is_file() {
+                let name =
+                    entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF-8 standby filename"))?;
+                let relative = path.strip_prefix(home)?.to_str().context("non-UTF-8 standby path")?;
+                if draft(&name) && !manifest.files.contains_key(relative) {
+                    std::fs::remove_file(&path)?;
+                    dirs.record(&self.root, &path);
+                    removed += 1;
+                }
+            } else {
+                anyhow::bail!("unexpected non-file in the standby copy: {}", path.display());
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The copy's `home/` when there is one; an error when that name is not a plain folder.
+    fn existing_home(&self) -> anyhow::Result<Option<PathBuf>> {
+        let home = self.home();
+        match home.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => Ok(Some(home)),
+            Ok(_) => anyhow::bail!("invalid standby home"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every file the copy holds, by its path in the manifest, without reading any.
+    fn disk_entries(&self) -> anyhow::Result<Vec<Carried>> {
         let mut list = Vec::new();
-        walk(&self.home(), &self.home(), false, &mut list)?;
+        if let Some(home) = self.existing_home()? {
+            walk(&home, &home, false, &mut list)?;
+        }
         for path in [MASTER_KEY, ENV_MAP] {
             let source = self.file(path).unwrap();
             match source.symlink_metadata() {
@@ -514,9 +660,30 @@ impl Standby {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut files = BTreeMap::new();
-        for file in list {
+        for file in &list {
             anyhow::ensure!(self.file(&file.path).is_some(), "machine-local path in standby");
+        }
+        Ok(list)
+    }
+
+    /// Whether the files on disk differ from `manifest` by name or size.
+    fn drifted(&self, manifest: &Manifest) -> anyhow::Result<bool> {
+        let entries = self.disk_entries()?;
+        if entries.len() != manifest.files.len() {
+            return Ok(true);
+        }
+        for file in entries {
+            let Some(held) = manifest.files.get(&file.path) else { return Ok(true) };
+            if file.source.symlink_metadata()?.len() != held.size {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn disk_files(&self) -> anyhow::Result<BTreeMap<String, FileState>> {
+        let mut files = BTreeMap::new();
+        for file in self.disk_entries()? {
             let bytes = std::fs::read(file.source)?;
             files.insert(file.path, FileState { size: bytes.len() as u64, sha: sha(&bytes) });
         }
@@ -575,29 +742,35 @@ impl Standby {
         manifest.digest = batch.digest;
         nypi_vault::home::create_private_dir_all(&self.home()).map_err(|e| e.to_string())?;
         let mut dirs = ChangedDirs::default();
-        for (file, change) in ready {
-            match change {
-                None => match std::fs::remove_file(&file) {
-                    Ok(()) => dirs.record(&self.root, &file),
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-                    _ => {}
-                },
-                Some((bytes, append)) => {
-                    dirs.record(&self.root, &file);
-                    if let Some(dir) = file.parent() {
-                        nypi_vault::home::create_private_dir_all(dir).map_err(|e| e.to_string())?;
-                    }
-                    if append {
-                        let mut handle =
-                            std::fs::OpenOptions::new().append(true).open(&file).map_err(|e| e.to_string())?;
-                        handle.write_all(&bytes).map_err(|e| e.to_string())?;
-                        // The manifest written next says the copy has these bytes: they are on
-                        // disk before it does.
-                        handle.sync_data().map_err(|e| e.to_string())?;
-                    } else {
-                        nypi_vault::atomic::write_private(&file, &bytes).map_err(|e| e.to_string())?;
-                    }
-                }
+        // Deletions go first, then the folders they leave empty, and only then the writes: a
+        // path that turns from a file into a folder (`foo` -> `foo/bar`) or back (`foo/bar`
+        // gone, `foo` a file) finds its place free, where arrival order (deletions last) would
+        // fail on ENOTDIR or EISDIR every time and hold the copy, or a move, there for good.
+        let (deleted, written): (Vec<_>, Vec<_>) = ready.into_iter().partition(|(_, change)| change.is_none());
+        for (file, _) in &deleted {
+            match std::fs::remove_file(file) {
+                Ok(()) => dirs.record(&self.root, file),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        for (file, _) in &deleted {
+            self.prune(file, &mut dirs).map_err(|e| e.to_string())?;
+        }
+        for (file, change) in written {
+            let Some((bytes, append)) = change else { continue };
+            dirs.record(&self.root, &file);
+            if let Some(dir) = file.parent() {
+                nypi_vault::home::create_private_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            if append {
+                let mut handle = std::fs::OpenOptions::new().append(true).open(&file).map_err(|e| e.to_string())?;
+                handle.write_all(&bytes).map_err(|e| e.to_string())?;
+                // The manifest written next says the copy has these bytes: they are on
+                // disk before it does.
+                handle.sync_data().map_err(|e| e.to_string())?;
+            } else {
+                nypi_vault::atomic::write_private(&file, &bytes).map_err(|e| e.to_string())?;
             }
         }
         dirs.sync().map_err(|e| e.to_string())?;
@@ -607,9 +780,36 @@ impl Standby {
         Ok(manifest)
     }
 
-    /// The verified copy has become the live home.
-    pub(crate) fn forget(&self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+    /// Remove the folders under `home/` that `file`'s deletion left empty, deepest first, up to
+    /// the first that still holds something. `home/` itself stays. Only empty folders go
+    /// (`rmdir`), so nothing a later write or another file needs is lost, and a symlink, which
+    /// `check_destination` already refused on the way here, is never followed.
+    fn prune(&self, file: &Path, dirs: &mut ChangedDirs) -> io::Result<()> {
+        let home = self.home();
+        for dir in file.ancestors().skip(1).take_while(|dir| dir.starts_with(&home) && *dir != home) {
+            match std::fs::remove_dir(dir) {
+                Ok(()) => {
+                    // The parent keeps the removal; the folder itself is no longer there to sync.
+                    dirs.removed(dir);
+                    dirs.record(&self.root, dir);
+                }
+                // Already gone with a sibling's deletion: its parent may be empty now too.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if still_holds(&error) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// The verified copy has become the live home, or it was spent: the whole standby folder
+    /// goes, its planned move and install journal with it. `remove_dir_all` removes a symlink
+    /// itself, never what it points to.
+    pub(crate) fn forget(&self) -> io::Result<()> {
+        match std::fs::remove_dir_all(&self.root) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -808,7 +1008,9 @@ pub(crate) fn promote(
     );
     instance.save(paths)?;
     std::fs::File::open(&paths.home)?.sync_all()?;
-    standby.forget();
+    // The machine is the hub from here on. A copy that cannot be removed now is a remnant that
+    // `standby::clear_superseded` removes later; it never makes the promotion fail after the fact.
+    let _ = standby.forget();
     Ok(instance)
 }
 
@@ -865,6 +1067,158 @@ mod tests {
         let have = standby.manifest().map_err(|e| e.to_string())?;
         let batch = difference(paths, &no_env(), &have).map_err(|e| format!("{e:#}"))?;
         standby.apply(epoch, batch)
+    }
+
+    /// The whole source as `(path, bytes)`, against `have`, as `difference` would send it
+    /// (deletions last): for paths a home's walk would not carry, such as a draft's name.
+    fn batch_of(have: &Manifest, files: &[(&str, &[u8])]) -> Batch {
+        let mut present = BTreeMap::new();
+        let mut pieces = Vec::new();
+        for (path, bytes) in files {
+            let state = FileState { size: bytes.len() as u64, sha: sha(bytes) };
+            present.insert(path.to_string(), state.clone());
+            if have.files.get(*path) != Some(&state) {
+                let entry = Entry {
+                    path: path.to_string(),
+                    change: Change::Whole,
+                    size: state.size,
+                    sha: state.sha,
+                    bytes: state.size,
+                };
+                pieces.push(Piece { entry, bytes: bytes.to_vec() });
+            }
+        }
+        for path in have.files.keys().filter(|path| !present.contains_key(*path)) {
+            let entry = Entry { path: path.clone(), change: Change::Delete, size: 0, sha: String::new(), bytes: 0 };
+            pieces.push(Piece { entry, bytes: Vec::new() });
+        }
+        Batch { digest: manifest_digest(&present), pieces }
+    }
+
+    /// A path that turns from a file into a folder and back (P2-6): deletions, and the folders
+    /// they leave empty, go before any write, so neither ENOTDIR nor EISDIR holds the copy, and
+    /// the copy verifies after every batch.
+    #[test]
+    fn a_file_becomes_a_folder_and_a_folder_a_file() {
+        let (_source, source) = hub_home();
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        write(&source, "notes", "a file");
+        write(&source, "deep/a/b/c.md", "deep");
+        let manifest = send(&source, &standby, 1).unwrap();
+        standby.verify(&manifest.digest).unwrap();
+
+        std::fs::remove_file(source.home.join("notes")).unwrap();
+        write(&source, "notes/today.md", "now a folder");
+        std::fs::remove_dir_all(source.home.join("deep")).unwrap();
+        write(&source, "deep", "now a file");
+        let manifest = send(&source, &standby, 2).unwrap();
+        standby.verify(&manifest.digest).unwrap();
+        assert_eq!(std::fs::read_to_string(standby.home().join("notes/today.md")).unwrap(), "now a folder");
+        assert_eq!(std::fs::read_to_string(standby.home().join("deep")).unwrap(), "now a file");
+
+        std::fs::remove_dir_all(source.home.join("notes")).unwrap();
+        write(&source, "notes", "a file again");
+        std::fs::remove_file(source.home.join("deep")).unwrap();
+        write(&source, "deep/x/y.md", "a folder again");
+        let manifest = send(&source, &standby, 3).unwrap();
+        standby.verify(&manifest.digest).unwrap();
+        assert_eq!(std::fs::read_to_string(standby.home().join("notes")).unwrap(), "a file again");
+
+        // A folder goes with its last file, and so does every folder above it left empty.
+        std::fs::remove_dir_all(source.home.join("deep")).unwrap();
+        let manifest = send(&source, &standby, 4).unwrap();
+        standby.verify(&manifest.digest).unwrap();
+        assert!(!standby.home().join("deep").exists());
+        assert!(standby.home().is_dir(), "the copy's home itself stays");
+    }
+
+    /// A first batch refused before the copy had a `home/` (P1-19): reconciling finds no file,
+    /// which is no error, and the copy advertises nothing.
+    #[test]
+    fn a_copy_without_a_home_reconciles_to_nothing() {
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        std::fs::create_dir_all(node.standby()).unwrap();
+        let mut batch = batch_of(&Manifest::default(), &[("goals.md", b"goals")]);
+        batch.digest = "not the source's digest".into();
+        assert!(standby.apply(1, batch).is_err());
+        assert!(!standby.home().exists());
+        standby.reconcile().unwrap();
+        assert!(standby.manifest().unwrap().files.is_empty());
+        assert!(standby.advertised().unwrap().files.is_empty());
+    }
+
+    /// Drafts of interrupted writes are swept before a copy is advertised or verified, a draft
+    /// the manifest names stays, and an orphan a crashed batch left is advertised, so the hub's
+    /// next batch deletes it and the copy verifies again (P1-19).
+    #[test]
+    fn drafts_are_swept_and_orphans_reconciled() {
+        let (_source, source) = hub_home();
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        write(&source, "goals.md", "goals");
+        write(&source, "vault/a.md", "a");
+        let manifest = send(&source, &standby, 1).unwrap();
+        std::fs::write(standby.home().join("vault/.a.md.123-4-abc.tmp"), b"half").unwrap();
+        std::fs::write(standby.root.join(".manifest.json.123-5-abc.tmp"), b"{").unwrap();
+        std::fs::write(standby.root.join(".pending.json.123-6-abc.tmp"), b"{").unwrap();
+        standby.verify(&manifest.digest).unwrap();
+        assert!(!standby.home().join("vault/.a.md.123-4-abc.tmp").exists());
+        assert!(!standby.root.join(".manifest.json.123-5-abc.tmp").exists());
+        assert!(!standby.root.join(".pending.json.123-6-abc.tmp").exists());
+        assert_eq!(standby.advertised().unwrap(), manifest, "a clean copy is advertised as its manifest says");
+
+        std::fs::write(standby.home().join("vault/orphan.md"), b"left by a crashed batch").unwrap();
+        assert!(standby.verify(&manifest.digest).is_err(), "an orphan fails verification");
+        let have = standby.advertised().unwrap();
+        assert!(have.files.contains_key("vault/orphan.md") && have.digest.is_empty(), "{have:?}");
+        let batch = difference(&source, &no_env(), &have).unwrap();
+        assert!(
+            batch
+                .pieces
+                .iter()
+                .any(|piece| piece.entry.path == "vault/orphan.md" && piece.entry.change == Change::Delete)
+        );
+        let manifest = standby.apply(2, batch).unwrap();
+        standby.verify(&manifest.digest).unwrap();
+
+        // A carried file whose name ends as a draft's is the copy's, and stays.
+        let (_kept, kept) = hub_home();
+        let standby = Standby::at(&kept);
+        let manifest = standby.apply(1, batch_of(&Manifest::default(), &[("env/work.tmp", b"TOKEN=1")])).unwrap();
+        assert_eq!(standby.advertised().unwrap(), manifest);
+        standby.verify(&manifest.digest).unwrap();
+        assert!(standby.home().join("env/work.tmp").is_file());
+    }
+
+    /// A draft's name on a symlink or a FIFO, in the copy or beside its manifest, fails closed:
+    /// never followed, never passed over, never removed (P1-19).
+    #[test]
+    fn a_draft_name_on_anything_but_a_file_fails_closed() {
+        let (_source, source) = hub_home();
+        let (_node, node) = hub_home();
+        let standby = Standby::at(&node);
+        write(&source, "goals.md", "goals");
+        let manifest = send(&source, &standby, 1).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("kept");
+        std::fs::write(&target, b"not the copy's").unwrap();
+        for link in [standby.home().join(".goals.md.1-1-abc.tmp"), standby.root.join(".pending.json.1-2-abc.tmp")] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(standby.advertised().is_err());
+            assert!(standby.verify(&manifest.digest).is_err());
+            assert!(standby.reconcile().is_err());
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "the link is left as it is");
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"not the copy's");
+        let fifo = standby.home().join("pipe.tmp");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(standby.advertised().is_err());
+        assert!(fifo.symlink_metadata().is_ok());
+        std::fs::remove_file(&fifo).unwrap();
+        standby.verify(&manifest.digest).unwrap();
     }
 
     /// What is carried and what is not (decision D95).
