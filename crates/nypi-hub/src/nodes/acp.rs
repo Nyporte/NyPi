@@ -15,6 +15,8 @@ use super::{Nodes, RemoteNode};
 
 /// One ACP session, as the hub's side holds it: whichever link its device is on.
 pub(super) struct RemoteAcp {
+    /// Bind retries and observations to the machine that accepted this session.
+    pub(super) peer_key: Option<String>,
     pub(super) device: String,
     received: u64,
     pub(super) sent: u64,
@@ -34,6 +36,7 @@ const ACP_OPEN_WAIT: Duration = Duration::from_secs(90);
 /// it stopped waiting), it takes the session off the register and closes its harness over the
 /// link the device is on now, so no harness is left running for a session nobody holds.
 struct Opening {
+    peer_key: Option<String>,
     nodes: Arc<Nodes>,
     device: String,
     id: String,
@@ -51,7 +54,7 @@ impl Drop for Opening {
         // Only over a link it is on now: one that comes back later has its harness closed when
         // the unknown session speaks (`deliver_acp`).
         if self.asked
-            && let Some(node) = self.nodes.get(&self.device)
+            && let Some(node) = self.nodes.get(&self.device).filter(|node| node.peer_key == self.peer_key)
         {
             let _ = node.to_node.send(ToNode::AcpClose { id: self.id.clone() });
         }
@@ -70,7 +73,13 @@ impl RemoteNode {
             let _ = self.to_node.send(ToNode::AcpClose { id });
         };
         let event = match event.acp_id() {
-            Some(id) if sessions.get(id).is_some_and(|session| session.device != me) => return,
+            Some(id)
+                if sessions
+                    .get(id)
+                    .is_some_and(|session| session.device != me || session.peer_key != self.peer_key) =>
+            {
+                return;
+            }
             _ => event,
         };
         match event {
@@ -133,13 +142,24 @@ impl Nodes {
     pub async fn open_acp_on(
         self: &Arc<Self>,
         device: &str,
+        expected_peer: Option<&str>,
         request: nypi_node::AcpOpenRequest,
     ) -> Result<nypi_node::NodeAcpSession, String> {
+        let host = self
+            .get(device)
+            .filter(|node| !node.gone.is_cancelled())
+            .ok_or_else(|| format!("{device} is not connected"))?;
+        // Compare the exact link about to receive the folder and task, including when a round reopens its harness.
+        if host.peer_key.as_deref() != expected_peer {
+            return Err(format!("{device} is connected under a different pairing"));
+        }
+        let peer_key = host.peer_key.clone();
         let id = request.session_id.clone();
         let (lines_in, rx_lines) = mpsc::unbounded_channel();
         let (fabric_in, rx_fabric) = mpsc::unbounded_channel();
         let (opened, answer) = tokio::sync::oneshot::channel();
         let entry = RemoteAcp {
+            peer_key: peer_key.clone(),
             legacy: false,
             sent: 0,
             received: 0,
@@ -149,8 +169,14 @@ impl Nodes {
             fabric: fabric_in,
         };
         self.acp.lock().unwrap().insert(id.clone(), entry);
-        let mut opening =
-            Opening { nodes: self.clone(), device: device.to_string(), id: id.clone(), asked: false, opened: false };
+        let mut opening = Opening {
+            peer_key: peer_key.clone(),
+            nodes: self.clone(),
+            device: device.to_string(),
+            id: id.clone(),
+            asked: false,
+            opened: false,
+        };
         let open = ToNode::AcpOpen {
             replay: true,
             id: id.clone(),
@@ -160,11 +186,7 @@ impl Nodes {
             fabric_server_name: request.fabric_server_name,
             fabric_transport: request.fabric_transport,
         };
-        let sent = match self.get(device).filter(|node| !node.gone.is_cancelled()) {
-            Some(node) => node.to_node.send(open).is_ok(),
-            None => false,
-        };
-        if !sent {
+        if host.gone.is_cancelled() || host.to_node.send(open).is_err() {
             return Err(format!("{device} is not connected"));
         }
         opening.asked = true;
@@ -185,6 +207,7 @@ impl Nodes {
         let (tx_lines, mut outgoing) = mpsc::unbounded_channel::<String>();
         let (tx_fabric, mut answers) = mpsc::unbounded_channel::<nypi_node::FabricReply>();
         let (nodes, name, sid) = (self.clone(), device.to_string(), id.clone());
+        let carrying_key = peer_key.clone();
         let carrying = tokio::spawn(async move {
             loop {
                 let message = tokio::select! {
@@ -197,6 +220,7 @@ impl Nodes {
                                 if !connected.get(&name).is_some_and(|current| Arc::ptr_eq(current, &link)) { continue; }
                                 let mut sessions = nodes.acp.lock().unwrap();
                                 let Some(session) = sessions.get_mut(&sid) else { return };
+                                if session.peer_key != link.peer_key { return; }
                                 session.sent += 1;
                                 let _ = link.to_node.send(ToNode::AcpSend { id: sid.clone(), sequence:session.sent, line });
                                 break;
@@ -209,7 +233,11 @@ impl Nodes {
                         ToNode::FabricResponse { session_id: sid.clone(), req_id, result, error }
                     }
                 };
-                nodes.tell(&name, message).await;
+                let Some(link) = nodes.link_within(&name, nodes.grace()).await else { return };
+                if link.peer_key != carrying_key {
+                    return;
+                }
+                let _ = link.to_node.send(message);
             }
         });
         // A link that ends is not the session's end: the device's next link takes it up, unless
@@ -234,18 +262,22 @@ impl Nodes {
             }
         });
         let (nodes, name, sid) = (self.clone(), device.to_string(), id);
+        let closing_key = peer_key.clone();
         let close = Box::new(move || {
             carrying.abort();
             watching.abort();
             nodes.acp.lock().unwrap().remove(&sid);
             // Over the link the device is on now, if it is on one.
-            if let Some(node) = nodes.get(&name) {
+            if let Some(node) = nodes.get(&name).filter(|node| node.peer_key == closing_key) {
                 let _ = node.to_node.send(ToNode::AcpClose { id: sid });
             }
         });
         Ok(nypi_node::NodeAcpSession::new(
             mcp_server,
-            nypi_node::AcpInput::Registered(rx_lines),
+            match peer_key {
+                Some(key) => nypi_node::AcpInput::Paired { key, input: rx_lines },
+                None => nypi_node::AcpInput::Registered(rx_lines),
+            },
             tx_lines,
             rx_fabric,
             tx_fabric,

@@ -194,6 +194,72 @@ func checkProcessRecords() throws {
 }
 try checkProcessRecords()
 
+/// A scan and a system refusal cannot publish a successful receipt, including for older hubs.
+func checkDesktopReceipts() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: root) }
+    let home = NyPiHome(root: root)
+    try manager.createDirectory(at: home.appNotices, withIntermediateDirectories: true)
+    let modern = home.appNotices.appendingPathComponent("a.request")
+    let legacy = home.appNotices.appendingPathComponent("b.json")
+    let receipt = modern.deletingPathExtension().appendingPathExtension("accepted")
+    let data = Data(#"{"text":"Desktop reminder"}"#.utf8)
+    try data.write(to: modern)
+    try data.write(to: legacy)
+    let notices = home.pendingNotices()
+    check(notices.map(\.name) == ["a", "b"] && home.pendingNotices().count == 2, "scanning keeps both requests pending")
+
+    // This unbundled executable has no notification center and sends no real banners.
+    let notifier = Notifier()
+    notifier.show(notices, finish: home.finishNotice)
+    check(!manager.fileExists(atPath: receipt.path) && !manager.fileExists(atPath: modern.path), "refusal leaves no receipt")
+    check(manager.fileExists(atPath: legacy.path), "legacy refusal remains owed until the hub reclaims it")
+    try data.write(to: modern)
+    for notice in home.pendingNotices() { home.finishNotice(notice, accepted: true) }
+    check(manager.fileExists(atPath: receipt.path) && home.pendingNotices().isEmpty, "acceptance publishes only the new receipt")
+    check(!manager.fileExists(atPath: legacy.path), "legacy acceptance removes its request")
+}
+try checkDesktopReceipts()
+
+/// Drive the stream handler used when the board reconnects. Refusal stays retryable, while
+/// pending, accepted and foreground requests are coalesced across snapshots and launches.
+func checkInboxSubmissions() {
+    let suite = "nypi-test-" + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    var attempts: [String] = []
+    var callbacks: [String: (Bool) -> Void] = [:]
+    let submit: Notifier.Submit = { request, done in
+        attempts.append(request.identifier)
+        callbacks[request.identifier] = done
+    }
+    let approval = ["kind": "approval", "key": "a", "id": "a", "tool": "read", "summary": "file", "reason": "review"]
+    let join = ["kind": "join", "key": "j", "id": "j", "code": "local", "name": "node", "asker": "node", "from": "local"]
+    let snapshot = ["inbox": [approval, join]]
+    let app = Notifier(defaults: prefs, submit: submit)
+    _ = app.now(snapshot)
+    _ = app.now(snapshot)
+    check(attempts == ["a", "j"] && prefs.stringArray(forKey: "notifiedInbox") == nil, "submitting is not a receipt")
+    callbacks.removeValue(forKey: "a")?(false)
+    callbacks.removeValue(forKey: "j")?(true)
+    _ = app.now(snapshot)
+    check(attempts == ["a", "j", "a"] && prefs.stringArray(forKey: "notifiedInbox") == ["j"], "only the refusal is offered again")
+    callbacks.removeValue(forKey: "a")?(true)
+    let relaunched = Notifier(defaults: prefs, submit: submit)
+    _ = relaunched.now(snapshot)
+    var visible = approval
+    visible["id"] = "b"
+    visible["key"] = "b"
+    relaunched.userIsLooking = { true }
+    _ = relaunched.now(["inbox": [visible]])
+    relaunched.userIsLooking = { false }
+    _ = relaunched.now(["inbox": [visible]])
+    check(attempts == ["a", "j", "a"] && Set(prefs.stringArray(forKey: "notifiedInbox") ?? []) == ["a", "j", "b"],
+          "relaunch and foreground snapshots preserve accepted and visible keys")
+}
+checkInboxSubmissions()
+
 if failures.isEmpty {
     print("NyPi.app reads and writes the board's wire types as the golden fixture has them.")
 } else {

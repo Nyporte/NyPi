@@ -313,8 +313,6 @@ describe("what came of an action, in words", () => {
           return [outcome.name];
         case "modelSaved":
           return [outcome.model ?? ""];
-        case "runnerSaved":
-          return [outcome.agent ?? ""];
         case "unknownModel":
           return [outcome.model];
         case "unknownThinking":

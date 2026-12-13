@@ -161,9 +161,10 @@ enum Channel {
 impl Channel {
     fn describe(&self) -> String {
         match self {
-            Channel::Telegram { access, .. } => {
-                format!("Telegram ({} paired chat(s))", Access::load(access).allowed_chat_ids.len())
-            }
+            Channel::Telegram { access, .. } => match Access::load(access) {
+                Ok(current) => format!("Telegram ({} paired chat(s))", current.allowed_chat_ids.len()),
+                Err(error) => format!("Telegram: {error}"),
+            },
             Channel::Desktop => "desktop notification".into(),
             Channel::Webhook { url, format, .. } => {
                 let parsed = reqwest::Url::parse(url).ok();
@@ -321,12 +322,16 @@ impl Notifier {
         };
         if telegram && settings.notify.telegram {
             let access = paths.telegram_access();
-            let paired = !Access::load(&access).allowed_chat_ids.is_empty();
             match TelegramApi::from_settings(paths, settings) {
-                Ok(Some(api)) if paired => notifier.channels.push(Channel::Telegram { api, access }),
-                Ok(Some(_)) => notifier
-                    .problems
-                    .push("Telegram: no chat is paired yet (nypi status shows the pairing code)".into()),
+                Ok(Some(api)) => match Access::load(&access) {
+                    Ok(current) if !current.allowed_chat_ids.is_empty() => {
+                        notifier.channels.push(Channel::Telegram { api, access })
+                    }
+                    Ok(_) => notifier
+                        .problems
+                        .push("Telegram: no chat is paired yet (nypi status shows the pairing code)".into()),
+                    Err(error) => notifier.problems.push(format!("Telegram: {error}")),
+                },
                 Ok(None) => notifier
                     .problems
                     .push("Telegram: no bot token (TELEGRAM_BOT_TOKEN, or channels.telegram.botTokenSecret)".into()),
@@ -458,8 +463,9 @@ impl Notifier {
                 }
             }
         }
-        if sent.delivered.is_empty() && sent.wechat_push.is_none() && primary_enabled && !push_only {
-            // A bound channel can reopen after a long absence, even if it is the only outlet.
+        if primary_enabled && sent.wechat_push.is_none() {
+            // A closed ClawBot window can reopen. An ordinary receipt cannot satisfy WeChat,
+            // including on a retry after another outlet has already accepted this notice.
             sent.wechat_push = Some(PushReceipt::Pending);
             sent.failed.push("WeChat could not deliver the notice".into());
         }
@@ -471,17 +477,14 @@ impl Notifier {
         match channel {
             Channel::Telegram { api, access } => {
                 // One chat taking it is a delivery; the error is the last chat's that did not.
-                let (mut reached, mut problem) = (false, None);
-                for chat in Access::load(access).allowed_chat_ids {
-                    match api.try_send_text(chat, &format!("[{}] {text}", self.label)).await {
-                        Ok(()) => reached = true,
-                        Err(error) => problem = Some(error),
+                let mut outcome = Err(anyhow::anyhow!("no Telegram chat is paired"));
+                for chat in Access::load(access)?.allowed_chat_ids {
+                    let reply = api.try_send_text(chat, &format!("[{}] {text}", self.label)).await;
+                    if outcome.is_err() {
+                        outcome = reply;
                     }
                 }
-                match problem {
-                    Some(error) if !reached => Err(error),
-                    _ => Ok(()),
-                }
+                outcome
             }
             Channel::Desktop => desktop(&self.home, &title, text).await,
             Channel::Webhook { url, format, headers } => {
@@ -577,11 +580,9 @@ enum DesktopRoute {
     Script,
 }
 
-/// Give a notice to NyPi.app and say whether it took it. `run/app.json` is written once, at the
-/// app's start, so it says which process the app is, not that it still answers: one that hangs, or
-/// whose record outlived it and names another program by now, would keep the notice forever. Only
-/// the notice's file being gone is the app's word; one not taken within `limits` (a running app's,
-/// a started one's) is taken back, to be said another way, once.
+/// Hand the notice to NyPi.app and wait for macOS to accept its submission. The app atomically
+/// renames the request to a receipt on acceptance. Rejection, timeout or cancellation leaves
+/// the other desktop route available, even when the app's process is alive.
 async fn shown_by_app(
     home: &Path,
     title: &str,
@@ -603,24 +604,31 @@ async fn shown_by_app(
             limits.1
         }
     };
+    let receipt = handed.with_extension("accepted");
     let taken = async {
-        while handed.exists() {
+        while handed.try_exists()? {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        receipt.try_exists()
     };
-    if tokio::time::timeout(limit, taken).await.is_ok() {
-        return Ok(true);
+    match tokio::time::timeout(limit, taken).await {
+        Ok(accepted) => Ok(accepted?),
+        // The timeout races with an atomic rename: exactly one side can take the request.
+        Err(_) => match std::fs::remove_file(&handed) {
+            Ok(()) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(receipt.try_exists()?),
+            Err(error) => Err(error.into()),
+        },
     }
-    // Removing it fails when the app took it at the last moment.
-    Ok(std::fs::remove_file(&handed).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
 }
 
-/// A handed notice's file, removed if it is still there.
+/// Reclaim the pending request and its receipt, including when the sender is cancelled.
 struct TakenBack<'a>(&'a Path);
 
 impl Drop for TakenBack<'_> {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("accepted"));
     }
 }
 
@@ -652,7 +660,7 @@ pub fn installed_app() -> Option<PathBuf> {
 }
 
 /// Leave a notice for NyPi.app in `run/app-notices/`: one owner-only file, written whole and
-/// renamed, which the app shows and removes.
+/// renamed. Older apps ignore the versioned request and the hub can use its ordinary fallback.
 fn hand_to_app(home: &Path, title: &str, text: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -660,7 +668,7 @@ fn hand_to_app(home: &Path, title: &str, text: &str) -> std::io::Result<PathBuf>
     std::fs::create_dir_all(&folder)?;
     let name = format!("{}-{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple());
     let draft = folder.join(format!("{name}.tmp"));
-    let file = folder.join(format!("{name}.json"));
+    let file = folder.join(format!("{name}.request"));
     let body = json!({ "title": title, "text": text, "at": chrono::Utc::now().to_rfc3339() });
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft)?;
     out.write_all(body.to_string().as_bytes())?;
@@ -790,14 +798,23 @@ async fn deliver_recorded(paths: &Paths, outbox: &Outbox, notifier: &Notifier, i
     let Some(_round) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/outbox-send.lock")) else {
         return Sent::default();
     };
-    let Some(notice) = outbox.notice(id).filter(|n| n.retry_due(chrono::Utc::now())) else {
-        return Sent::default();
+    let notice = match outbox.due_notice(id, chrono::Utc::now()) {
+        Ok(Some(notice)) => notice,
+        Ok(None) => return Sent::default(),
+        Err(error) => {
+            return Sent { failed: vec![format!("outbox receipt could not be read: {error}")], ..Sent::default() };
+        }
     };
     let pending = notice.wechat_push == Some(PushReceipt::Pending);
     let heard = !notice.delivered.is_empty() || notice.seen_by.is_some();
-    let sent = notifier.deliver(&notice.text, pending && heard).await;
+    let mut sent = notifier.deliver(&notice.text, pending && heard).await;
     let push = sent.wechat_push.or_else(|| pending.then_some(PushReceipt::Removed));
-    let _ = outbox.record_attempt(id, sent.delivered.clone(), sent.failed.clone(), push);
+    if let Err(error) = outbox.record_attempt(id, sent.delivered.clone(), sent.failed.clone(), push) {
+        // An outlet may already have accepted it. Keep that outcome and surface the missing receipt.
+        let problem = format!("outbox delivery receipt could not be written: {error}");
+        crate::daemon::log(&problem);
+        sent.failed.push(problem);
+    }
     sent
 }
 
@@ -816,30 +833,71 @@ pub async fn flush(paths: &Paths, notifier: Option<&Notifier>) -> usize {
     reached
 }
 
-/// The notices the user has not heard, marked as shown by `front_end`: what a front end prints
-/// when it opens, so being away never means not being told.
-pub fn missed(paths: &Paths, front_end: &str) -> Vec<nypi_core::outbox::Notice> {
-    let outbox = Outbox::new(paths.outbox());
-    let open: Vec<_> = outbox.open().into_iter().filter(|n| n.delivered.is_empty() && n.seen_by.is_none()).collect();
-    for notice in &open {
-        let _ = outbox.mark_seen(&notice.id, front_end);
+/// One terminal's offers, oldest first. Only its current offer can be acknowledged.
+#[derive(Default)]
+pub(super) struct MissedNotices {
+    queue: std::collections::VecDeque<nypi_hub_proto::MissedNotice>,
+}
+
+impl MissedNotices {
+    /// Load the hub's outstanding notices when requested; an additional request cannot change an outstanding offer.
+    pub(super) fn read(&mut self, paths: &Paths) -> std::io::Result<Option<nypi_hub_proto::MissedNotice>> {
+        if !self.queue.is_empty() {
+            return Ok(None);
+        }
+        self.queue = Outbox::new(paths.outbox())
+            .try_load()?
+            .into_iter()
+            .filter(|n| n.delivered.is_empty() && n.seen_by.is_none())
+            .map(|n| nypi_hub_proto::MissedNotice { id: n.id, at: n.at, source: n.source, text: n.text })
+            .collect();
+        Ok(self.queue.front().cloned())
     }
-    open
+
+    /// Commit the receipt before advancing. A stale id or a dropped connection leaves the next notice open.
+    pub(super) fn displayed(
+        &mut self,
+        paths: &Paths,
+        id: &str,
+    ) -> std::io::Result<Option<nypi_hub_proto::MissedNotice>> {
+        if self.queue.front().is_none_or(|offered| offered.id != id) {
+            return Ok(None);
+        }
+        Outbox::new(paths.outbox()).mark_seen(id, "terminal")?;
+        self.queue.pop_front();
+        Ok(self.queue.front().cloned())
+    }
 }
 
 /// One line for a missed notice: when it was raised, and what it says.
-pub fn missed_line(notice: &nypi_core::outbox::Notice) -> String {
+pub fn missed_line(notice: &nypi_hub_proto::MissedNotice) -> String {
     let when = chrono::DateTime::parse_from_rfc3339(&notice.at)
         .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
         .unwrap_or_else(|_| "?".into());
     format!("While you were away ({when}, {}): {}", notice.source, notice.text)
 }
 
+tokio::task_local! {
+    // The ids belong only to this command's response on this connection.
+    static PENDING_DISPLAY: std::cell::RefCell<Vec<String>>;
+}
+
+/// Keep notice receipts with a carried command until its terminal confirms display.
+pub(crate) async fn awaiting_display<F: std::future::Future>(answer: F) -> (F::Output, Vec<String>) {
+    PENDING_DISPLAY
+        .scope(Default::default(), async {
+            let result = answer.await;
+            (result, PENDING_DISPLAY.with(|pending| pending.take()))
+        })
+        .await
+}
+
 /// `nypi notices`: what NyPi tried to tell the user, and whether it arrived. Listing the open
 /// ones in a terminal shows them, so they are marked seen.
 pub fn list(paths: &Paths, all: bool) -> anyhow::Result<i32> {
     let outbox = Outbox::new(paths.outbox());
-    let notices = outbox.load();
+    // An unreadable journal is actionable; only a successfully read empty one means no notices.
+    let notices = outbox.try_load()?;
     let shown: Vec<_> = notices.iter().filter(|n| all || n.is_open()).collect();
     if shown.is_empty() {
         let scope = if all { "" } else { " undelivered" };
@@ -851,13 +909,20 @@ pub fn list(paths: &Paths, all: bool) -> anyhow::Result<i32> {
     }
     for notice in shown.iter().rev().take(50).rev() {
         let when = notice.at.get(..16).unwrap_or_default().replace('T', " ");
-        crate::outln!("{}  {when} UTC  {:<9}  {}", notice.id, notice.source, notice.state());
-        crate::outln!("    {}", notice.text.split_whitespace().collect::<Vec<_>>().join(" "));
+        // Confirm the complete notice reached this output before recording that it was shown.
+        use std::fmt::Write as _;
+        let mut text = format!("{}  {when} UTC  {:<9}  {}\n", notice.id, notice.source, notice.state());
+        writeln!(text, "    {}", notice.text.split_whitespace().collect::<Vec<_>>().join(" "))?;
         for failure in &notice.failed {
-            crate::outln!("    failed: {failure}");
+            writeln!(text, "    failed: {failure}")?;
         }
-        if notice.is_open() {
-            let _ = outbox.mark_seen(&notice.id, "nypi notices");
+        crate::output::try_write(&text, false, false)?;
+        if notice.is_open()
+            && notice.seen_by.is_none()
+            && PENDING_DISPLAY.try_with(|pending| pending.borrow_mut().push(notice.id.clone())).is_err()
+        {
+            // A local command has just flushed its output. A carried command waits for its receiver.
+            outbox.mark_seen(&notice.id, "nypi notices")?;
         }
     }
     Ok(0)
@@ -1117,10 +1182,13 @@ mod tests {
         post(&paths, None, notice("⏰ stretch", Some("terminal"))).await;
         assert!(outbox.open().is_empty());
         post(&paths, None, notice("Failed: the nightly import", None)).await;
-        let away = missed(&paths, "terminal");
-        assert_eq!(away.len(), 1);
-        assert!(missed_line(&away[0]).starts_with("While you were away ("), "{}", missed_line(&away[0]));
-        assert!(missed(&paths, "terminal").is_empty(), "shown once");
+        let mut pending = MissedNotices::default();
+        let away = pending.read(&paths).unwrap().unwrap();
+        assert!(missed_line(&away).starts_with("While you were away ("), "{}", missed_line(&away));
+        assert!(pending.displayed(&paths, "another-notice").unwrap().is_none());
+        assert!(outbox.notice(&away.id).unwrap().seen_by.is_none());
+        assert!(pending.displayed(&paths, &away.id).unwrap().is_none());
+        assert!(pending.read(&paths).unwrap().is_none(), "shown once");
     }
 
     /// Decision D103: a desktop notice goes to NyPi.app when it runs, starts it when it is only
@@ -1143,7 +1211,7 @@ mod tests {
 
         let file = hand_to_app(&paths.home, "NyPi · Lucia · site", "Done: the deploy finished.").unwrap();
         assert_eq!(file.parent().unwrap(), paths.app_notices());
-        assert_eq!(file.extension().unwrap(), "json");
+        assert_eq!(file.extension().unwrap(), "request");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         let handed: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1179,13 +1247,22 @@ mod tests {
         assert!(!shown_by_app(home, "t", "x", app(), limits, fails).await.unwrap());
         assert_eq!(waiting(), 0);
         let folder = paths.app_notices();
-        let starts = async |_: &Path, _: &Path| -> anyhow::Result<()> {
+        // A reader that discarded the request has no receipt for the sender.
+        let rejects = async |_: &Path, _: &Path| -> anyhow::Result<()> {
             for file in std::fs::read_dir(&folder)?.flatten() {
                 std::fs::remove_file(file.path())?;
             }
             Ok(())
         };
-        assert!(shown_by_app(home, "t", "x", app(), limits, starts).await.unwrap());
+        assert!(!shown_by_app(home, "t", "x", app(), limits, rejects).await.unwrap());
+        let accepts = async |_: &Path, _: &Path| -> anyhow::Result<()> {
+            for file in std::fs::read_dir(&folder)?.flatten() {
+                std::fs::rename(file.path(), file.path().with_extension("accepted"))?;
+            }
+            Ok(())
+        };
+        assert!(shown_by_app(home, "t", "x", app(), limits, accepts).await.unwrap());
+        assert_eq!(waiting(), 0, "the sender collected its receipt");
 
         // Cut off while it waits (the sender's own limit), it leaves nothing to be shown later.
         let slow = (Duration::from_secs(60), Duration::from_secs(60));
@@ -1247,6 +1324,78 @@ mod channel_tests {
         async fn deliver_notice(&self, _: &str) -> bool {
             self.0.load(std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// A primary-only WeChat binding keeps its own acknowledgement across ordinary deliveries.
+    #[tokio::test]
+    async fn a_desktop_receipt_keeps_an_unavailable_primary_wechat_owed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().into() };
+        let mut settings = Settings::default();
+        settings.channels.wechat.enabled = true;
+        settings.notify.channels = vec![NotifyChannel::Desktop];
+        let primary = Arc::new(Primary(AtomicBool::new(false)));
+        let outlets = Outlets::default();
+        outlets.set(Channels::of(vec![primary.clone()]));
+        let notifier = Notifier::build(&settings, &paths, dir.path(), false).with_outlets(&outlets);
+        let outbox = Outbox::new(paths.outbox());
+        let id = outbox.queue(AlertLevel::Notice, "run", "report", None).unwrap();
+
+        // The desktop test outlet accepts. A fresh outbox reader must still see the WeChat debt.
+        let sent = deliver_recorded(&paths, &outbox, &notifier, &id).await;
+        assert_eq!(sent.delivered, ["desktop notification"]);
+        let receipt = Outbox::new(paths.outbox()).notice(&id).unwrap();
+        assert_eq!(receipt.wechat_push, Some(PushReceipt::Pending));
+        assert!(receipt.is_open());
+        // A retry while the window is closed remains pending. Only ClawBot receives the retry.
+        assert_eq!(notifier.deliver("report", true).await.wechat_push, Some(PushReceipt::Pending));
+        primary.0.store(true, Ordering::SeqCst);
+        let sent = notifier.deliver("report", true).await;
+        assert_eq!(sent.delivered, ["wechat"]);
+        outbox.record_attempt(&id, sent.delivered, sent.failed, sent.wechat_push).unwrap();
+        assert!(outbox.open().is_empty());
+    }
+
+    /// A stale outbox snapshot cannot authorize another external delivery.
+    #[tokio::test]
+    async fn an_unreadable_receipt_defers_dispatch_and_listing_reports_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().into() };
+        let outbox = Outbox::new(paths.outbox());
+        let id = outbox.queue(AlertLevel::Notice, "test", "message", None).unwrap();
+        assert!(outbox.notice(&id).is_some());
+        // A prior open snapshot cannot prove that another process has not delivered it since.
+        let saved = paths.home.join("saved.jsonl");
+        std::fs::rename(outbox.path(), &saved).unwrap();
+        std::fs::create_dir(outbox.path()).unwrap();
+        let mut notifier = Notifier::of_outlets(&paths, Outlets::default());
+        notifier.channels.push(Channel::Desktop);
+        let sent = deliver_recorded(&paths, &outbox, &notifier, &id).await;
+        assert!(sent.delivered.is_empty());
+        assert_eq!(sent.failed.len(), 1);
+        assert!(list(&paths, true).is_err());
+        std::fs::remove_dir(outbox.path()).unwrap();
+        std::fs::rename(saved, outbox.path()).unwrap();
+        assert_eq!(deliver_recorded(&paths, &outbox, &notifier, &id).await.delivered, ["desktop notification"]);
+    }
+
+    /// The send-only outlet re-reads pairing at dispatch, including after the last chat unpairs.
+    #[tokio::test]
+    async fn an_empty_telegram_recipient_list_does_not_close_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { home: dir.path().into() };
+        let mut notifier = Notifier::of_outlets(&paths, Outlets::default());
+        notifier.channels.push(Channel::Telegram {
+            api: TelegramApi::new("https://api.example.com", "unused"),
+            access: paths.telegram_access(),
+        });
+        let outbox = Outbox::new(paths.outbox());
+        let id = outbox.queue(AlertLevel::Notice, "run", "report", None).unwrap();
+        let sent = deliver_recorded(&paths, &outbox, &notifier, &id).await;
+        assert!(sent.delivered.is_empty());
+        assert_eq!(sent.failed.len(), 1);
+        assert!(outbox.notice(&id).unwrap().is_open());
     }
 
     #[tokio::test]

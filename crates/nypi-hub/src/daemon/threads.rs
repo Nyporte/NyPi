@@ -22,7 +22,7 @@ pub(crate) enum Role {
 pub(crate) struct Thread {
     pub(super) hub: Arc<Hub>,
     /// The only strong sender of the thread's input: taking it away closes the input.
-    pub(super) commands: Mutex<Option<mpsc::UnboundedSender<Request>>>,
+    pub(super) commands: Mutex<Option<mpsc::UnboundedSender<crate::shell::Input>>>,
     /// When an interface last attached or sent something.
     pub(super) used: Mutex<Instant>,
     /// The protocol loop; it hands back what its last reflections had to say.
@@ -39,7 +39,7 @@ impl Thread {
     /// The records of a job, which nobody can attach to later, wait for `release`, so whoever
     /// started it sees them from the first.
     /// `outlets` are the channels of the hub it is part of, which its notices are offered first.
-    pub(crate) fn start(runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
+    pub(crate) fn start(mut runtime: Runtime, role: Role, outlets: &Outlets) -> Thread {
         let (job, channel) = match role {
             Role::Conversation => (false, "hub"),
             Role::Job { origin } => (true, origin),
@@ -47,15 +47,11 @@ impl Thread {
         // Every conversation has chat in front (decision D152), on the model named for it or the
         // one the work runs on (`chat::start`). A job is not a conversation: the worker alone.
         let conversation = !job;
-        let chat = conversation.then(|| nypi_core::chat::model_for(&runtime).reference());
         let notifier = Notifier::of_hub(&runtime, outlets);
         let notifies = notifier.channels();
         let about = Hello {
             pid: Some(std::process::id()),
             agent: Some(runtime.settings.agent_name.clone()),
-            model: Some(runtime.model().reference()),
-            thinking: Some(runtime.agent.config.thinking.as_str().to_string()),
-            chat,
             // The folder the conversation works in, and the device it is on when that is not this one.
             cwd: Some(match runtime.device() {
                 Some(_) => runtime.place().folder().to_string(),
@@ -64,16 +60,15 @@ impl Thread {
             device: runtime.device().map(str::to_string),
             session: Some(runtime.session_id()),
             session_file: Some(runtime.session_path().display().to_string()),
-            has_key: runtime.has_api_key(),
             notifies: (!notifies.is_empty()).then_some(notifies),
             ..Hello::default()
         };
-        let hub = Hub::new(about, runtime.inspector(), job);
+        let hub = Hub::new(about, &mut runtime, job);
         // The board's chat screen shows the conversation, not a job.
         if conversation && let Some(link) = runtime.board_link() {
             let _ = hub.board_viewed.set(link.viewers());
         }
-        let (commands, inbox) = mpsc::unbounded_channel::<Request>();
+        let (commands, inbox) = mpsc::unbounded_channel::<crate::shell::Input>();
         let teller = Teller {
             paths: runtime.paths.clone(),
             notifier,
@@ -141,7 +136,7 @@ impl Thread {
 
     /// Give the runtime a command, typed as it is (decision D155). False when the thread is closed.
     pub(crate) fn send(&self, request: Request) -> bool {
-        self.commands.lock().unwrap().as_ref().is_some_and(|commands| commands.send(request).is_ok())
+        self.commands.lock().unwrap().as_ref().is_some_and(|commands| commands.send(request.into()).is_ok())
     }
 
     pub(crate) fn port(&self) -> Port {

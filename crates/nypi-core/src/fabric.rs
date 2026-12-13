@@ -67,6 +67,8 @@ pub fn fabric_call(name: &str, input: &Value, server: &str) -> Option<(String, V
 
 /// What the session offers and how it reaches it.
 pub struct FabricSetup<'a> {
+    /// The same native admission as the worker's own ACP permissions.
+    pub native_admitted: bool,
     pub settings: FabricSettings,
     /// The runtime's tools, of which the fabric offers some.
     pub tools: &'a [Arc<dyn Tool>],
@@ -83,6 +85,8 @@ pub struct FabricSetup<'a> {
 }
 
 pub struct FabricSession {
+    native_admitted: bool,
+    pub(crate) dispatched: std::sync::atomic::AtomicBool,
     /// By the name the agent calls: the runtime's tool, and whether it takes a device.
     tools: BTreeMap<String, (Arc<dyn Tool>, bool)>,
     devices: bool,
@@ -126,6 +130,8 @@ impl FabricSession {
             tools.insert(format!("{PREFIX}http_request"), (tool, false));
         }
         FabricSession {
+            native_admitted: setup.native_admitted,
+            dispatched: Default::default(),
             tools,
             devices,
             place: setup.place,
@@ -143,7 +149,12 @@ impl FabricSession {
     /// Who asks, now: the task is the runtime's current one.
     fn origin(&self) -> ApprovalOrigin {
         let task_id = self.task.lock().unwrap().as_ref().map(|task| task.0.clone()).unwrap_or_default();
-        ApprovalOrigin::Acp { agent: self.agent.clone(), task_id, device: self.device.clone() }
+        ApprovalOrigin::Acp {
+            native_admitted: self.native_admitted,
+            agent: self.agent.clone(),
+            task_id,
+            device: self.device.clone(),
+        }
     }
 
     /// A turn of the agent begins: its calls are withdrawn by `cancel_turn`.
@@ -206,6 +217,7 @@ impl FabricSession {
         match method {
             "tools/list" => Ok(json!({ "tools": self.list() })),
             "tools/call" => {
+                self.dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
                 let name = params["name"].as_str().unwrap_or_default();
                 let arguments = match params.get("arguments") {
                     Some(Value::Object(map)) => Value::Object(map.clone()),

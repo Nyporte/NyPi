@@ -257,7 +257,7 @@ impl IngestWebhookChannel {
     /// Serve on `listener` until `shutdown`. Each connection is held here (decision D130), so
     /// none outlives the channel: they end with it.
     pub async fn serve_on(self: Arc<Self>, listener: tokio::net::TcpListener, port: Port, shutdown: CancellationToken) {
-        port.joined(NAME);
+        let _registration = port.joined(NAME, false);
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let room = connections.len() < MAX_CONNECTIONS;
@@ -457,8 +457,11 @@ mod tests {
         let asked = format!("{:?}", handed.messages);
         assert!(asked.contains(&note) && asked.contains("not a message from the user"), "{asked}");
         assert!(!asked.contains(secret) && !format!("{:?}", handed.system_prompt).contains(secret));
+        assert!(primary.thread().port().hello().channels.iter().any(|name| name == NAME));
         shutdown.cancel();
         serving.await.unwrap();
+        // This hub still serves its conversation after the listener closes.
+        assert!(primary.thread().port().hello().channels.is_empty());
     }
 
     #[test]

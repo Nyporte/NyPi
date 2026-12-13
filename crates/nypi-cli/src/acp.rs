@@ -9,11 +9,9 @@ use nypi_core::config::{Paths, Settings, WorkerRunner};
 pub fn list(paths: &Paths, cwd: &Path) -> anyhow::Result<()> {
     let settings = Settings::load(paths, cwd)?;
     let tasks = &settings.tasks;
-    let default = match &tasks.default_runner {
-        WorkerRunner::Acp(agent) => agent.clone(),
-        other => other.name().to_string(),
-    };
-    println!("Tasks go to: {default} (tasks.defaultRunner)");
+    // Show the same resolved order the task pool uses, including older single-runner settings.
+    let order = tasks.order(&WorkerRunner::Auto).expect("auto selects the full order");
+    println!("Tasks go to: {}", order.iter().map(WorkerRunner::name).collect::<Vec<_>>().join(" → "));
     for name in tasks.acp_agent_names() {
         let Some(agent) = tasks.acp_agent(&name) else { continue };
         let found = nypi_core::acp_worker::resolve_binary(&agent.binary)
@@ -63,7 +61,7 @@ pub fn list(paths: &Paths, cwd: &Path) -> anyhow::Result<()> {
 
 pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool) -> anyhow::Result<()> {
     let settings = Settings::load(paths, cwd)?;
-    let name = agent.unwrap_or_else(|| match &settings.tasks.default_runner {
+    let name = agent.unwrap_or_else(|| match &settings.tasks.default_executor() {
         WorkerRunner::Acp(agent) => agent.clone(),
         _ => "agy".into(),
     });
@@ -79,13 +77,19 @@ pub async fn check(paths: &Paths, cwd: &Path, agent: Option<String>, full: bool)
         }
     };
     let failed = report.lines.iter().filter(|line| !line.ok).count();
-    nypi_core::acp_worker::HarnessCheck::record(paths, name.clone(), failed == 0, report.signed_in)?;
+    nypi_core::acp_worker::HarnessCheck::observed(
+        paths,
+        name.clone(),
+        failed == 0,
+        report.signed_in,
+        report.unavailable,
+    )?;
     let scrubber = nypi_core::shared::live_scrubber(&paths.home);
     for line in report.lines {
         println!("  {} {}", if line.ok { "ok  " } else { "FAIL" }, scrubber.scrub(&line.text));
     }
     if failed > 0 {
-        anyhow::bail!("{failed} check(s) failed: see tasks.{name} in settings, or run tasks on runner native");
+        anyhow::bail!("{failed} check(s) failed for {name}; see the harness status and executor order in Settings");
     }
     println!("{name} works as NyPi uses it.");
     Ok(())

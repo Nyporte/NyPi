@@ -117,12 +117,21 @@ export const golden = {
       "level": "low"
     },
     {
-      "action": "setPrincipalRunner",
-      "runner": "agy"
+      "action": "setRunnerOrder",
+      "expectedOrder": [
+        "agy"
+      ],
+      "order": [
+        "codex",
+        "agy"
+      ],
+      "role": "worker"
     },
     {
-      "action": "setPrincipalFallback",
-      "enabled": true
+      "action": "setRunnerModel",
+      "model": "model-c",
+      "role": "principal",
+      "runner": "agy"
     },
     {
       "action": "savePrompt",
@@ -369,6 +378,7 @@ export const golden = {
         "folder": "~/site"
       },
       "input": {
+        "pending": true,
         "replyTo": "turn-2"
       },
       "inputTokens": 300,
@@ -554,11 +564,35 @@ export const golden = {
     "medium",
     "long"
   ] satisfies wire.GoalTerm[],
+  HarnessModels: [
+    {
+      "account": {
+        "primaryUsedPercent": 100,
+        "secondaryUsedPercent": 12,
+        "signedIn": true,
+        "unavailable": "quota"
+      },
+      "models": [
+        "model-c"
+      ],
+      "state": "ready"
+    },
+    {
+      "detail": "offline",
+      "state": "unavailable",
+      "unavailable": "signedOut"
+    }
+  ] satisfies wire.HarnessModels[],
   HarnessReadiness: [
     "disabled",
     "missing",
     "installed"
   ] satisfies wire.HarnessReadiness[],
+  HarnessUnavailable: [
+    "quota",
+    "rateLimited",
+    "signedOut"
+  ] satisfies wire.HarnessUnavailable[],
   InboxItem: [
     {
       "agent": "lucia",
@@ -631,7 +665,7 @@ export const golden = {
           },
           "principal": {
             "active": null,
-            "costToday": 0.0,
+            "costToday": null,
             "decisionsToday": 0,
             "live": null,
             "model": "",
@@ -1044,6 +1078,13 @@ export const golden = {
     "android",
     "iphone"
   ] satisfies wire.MachineKind[],
+  ModelService: [
+    "reflection",
+    "portrait",
+    "observer",
+    "guardian",
+    "compaction"
+  ] satisfies wire.ModelService[],
   ModelSlot: [
     "chat",
     "lookup",
@@ -1168,7 +1209,6 @@ export const golden = {
               "profile": {
                 "checkedAt": "2026-11-30T08:00:00Z",
                 "enabled": true,
-                "fallback": true,
                 "installed": true,
                 "model": null,
                 "passed": true,
@@ -1419,7 +1459,10 @@ export const golden = {
       "code": "cleared"
     },
     {
-      "code": "clearedUnsaved"
+      "code": "dismissalFailed"
+    },
+    {
+      "code": "decisionClosed"
     },
     {
       "code": "sent"
@@ -1449,18 +1492,6 @@ export const golden = {
       "slot": "principal"
     },
     {
-      "agent": "agy",
-      "code": "runnerSaved"
-    },
-    {
-      "agent": null,
-      "code": "runnerSaved"
-    },
-    {
-      "code": "fallbackSaved",
-      "enabled": true
-    },
-    {
       "code": "reviewSaved",
       "enabled": false
     },
@@ -1478,6 +1509,15 @@ export const golden = {
     },
     {
       "code": "tooLong"
+    },
+    {
+      "code": "executorSaved"
+    },
+    {
+      "code": "invalidRunnerOrder"
+    },
+    {
+      "code": "runnerOrderChanged"
     },
     {
       "code": "notAnAction"
@@ -1578,12 +1618,17 @@ export const golden = {
         "chat"
       ],
       "chatModel": "example/chat",
-      "principalAgent": "agy",
-      "principalFallback": true,
+      "principalOrder": [
+        "agy",
+        "native"
+      ],
       "wechatBound": true,
       "wechatLastInbound": "2026-11-30T09:00:00Z",
       "wechatPush": true,
-      "workerRunner": "codex"
+      "workerOrder": [
+        "codex",
+        "agy"
+      ]
     }
   ] satisfies wire.Overview[],
   Plane: [
@@ -1613,10 +1658,26 @@ export const golden = {
     "continuing",
     "other"
   ] satisfies wire.RunEnd[],
+  RunnerCatalog: [
+    {
+      "agents": {
+        "agy": {
+          "models": [
+            "model-c"
+          ],
+          "state": "ready"
+        }
+      }
+    }
+  ] satisfies wire.RunnerCatalog[],
   RunnerProblem: [
     "notSetUp",
     "off"
   ] satisfies wire.RunnerProblem[],
+  RunnerRole: [
+    "principal",
+    "worker"
+  ] satisfies wire.RunnerRole[],
   ScheduleAction: [
     "notify",
     "prompt"
@@ -1674,11 +1735,8 @@ export const golden = {
       ],
       "globalReview": {
         "enabled": true,
-        "lastAt": "2026-11-30T09:20:00Z",
-        "lastOutcome": "note",
         "periodicMinutes": 60,
-        "quietMinutes": 10,
-        "reviewsToday": 3
+        "quietMinutes": 10
       },
       "harnesses": [
         {
@@ -1714,33 +1772,12 @@ export const golden = {
         }
       ],
       "principal": {
-        "agent": "other",
-        "agentModel": "model-c",
-        "choices": [
-          {
-            "agent": "agy",
-            "available": true,
-            "runner": "agy"
-          },
-          {
-            "agent": "other",
-            "available": false,
-            "runner": "other"
-          },
-          {
-            "available": true,
-            "runner": "native"
-          },
-          {
-            "agent": "other",
-            "available": false,
-            "runner": "auto"
-          }
-        ],
-        "fallbackToNative": true,
-        "nativeModel": "provider/model-a",
-        "problem": "off",
-        "runner": "auto"
+        "models": {
+          "agy": "model-c"
+        },
+        "order": [
+          "agy"
+        ]
       },
       "prompts": [
         {
@@ -1760,15 +1797,23 @@ export const golden = {
           "reads": "Every task",
           "text": "Work."
         }
-      ]
+      ],
+      "worker": {
+        "models": {
+          "codex": null
+        },
+        "order": [
+          "codex",
+          "agy"
+        ]
+      }
     },
     {
       "catalog": [],
       "globalReview": {
         "enabled": false,
         "periodicMinutes": 60,
-        "quietMinutes": 10,
-        "reviewsToday": 0
+        "quietMinutes": 10
       },
       "harnesses": [
         {
@@ -1784,16 +1829,23 @@ export const golden = {
       "levels": [],
       "models": [],
       "principal": {
-        "choices": [
-          {
-            "available": true,
-            "runner": "native"
-          }
-        ],
-        "fallbackToNative": false,
-        "runner": "native"
+        "models": {
+          "agy": "model-c"
+        },
+        "order": [
+          "agy"
+        ]
       },
-      "prompts": []
+      "prompts": [],
+      "worker": {
+        "models": {
+          "codex": null
+        },
+        "order": [
+          "codex",
+          "agy"
+        ]
+      }
     }
   ] satisfies wire.SettingsView[],
   SpanKind: [

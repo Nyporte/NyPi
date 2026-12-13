@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::history::*;
-use super::log::{SignalFired, TurnRecord, new_turn_id};
+use super::log::{SignalFired, TurnRecord, UserInput, new_turn_id};
 use super::marker::{HandoffAction, MarkerFilter, strip_reply};
 use super::render::*;
 use super::state::{Said, Stop};
@@ -49,8 +49,8 @@ pub(super) struct Spoken<'a> {
 
 /// How telling the user a stimulus ended.
 pub(super) enum Conveyed {
-    /// The user was told.
-    Told,
+    /// The listener received the reply. Clear its durable queue entry once its turn is on disk.
+    Told { recorded: bool },
     /// Nothing was said: the conversation told them already, or the user aborted it. The pulse
     /// of the turn.
     Quiet(PulseId),
@@ -268,6 +268,9 @@ impl Module {
         if let Some(warning) = self.chat_live.follow(&mut agent.config, &self.paths.auth()) {
             self.inspector.alert(crate::inspector::Alert::new(crate::inspector::AlertLevel::Warning, warning));
         }
+        if let Some(view) = &self.thread_models {
+            view.observe_chat(agent.config.model.reference());
+        }
         agent.config.system_prompt = self.system_prompt();
     }
 
@@ -477,7 +480,9 @@ impl Module {
             let trigger = Trigger::user_signal(text, "normal", conversation, String::new(), focus.clone())
                 .with_attachments(attachments.clone())
                 .with_trace(&turn_id);
-            let (signals, error) = match self.signal(trigger, &pulse) {
+            let handoff = self.signal(trigger, &pulse);
+            let input = self.decision_input(unaccepted(&handoff));
+            let (signals, error) = match handoff {
                 Ok(signal) => (vec![signal], error),
                 Err(why) => (vec![], format!("{error}. Principal handoff failed: {why}")),
             };
@@ -503,6 +508,7 @@ impl Module {
                     user_attachments: attachments.to_vec(),
                     recalled_memories: recalled,
                     signals_fired: signals,
+                    input,
                     reply_text: format!("(the chat model failed: {error})"),
                     ttft_ms,
                     ..Default::default()
@@ -558,6 +564,7 @@ impl Module {
             PulsePayload::Reply { text: reply.clone() },
         );
         let lookup = action == HandoffAction::Lookup;
+        let input = self.decision_input(lookup || unaccepted(&fired));
         if lookup {
             self.live.promise_lookup();
             self.pending_lookup = Some(LookupRequest {
@@ -588,6 +595,7 @@ impl Module {
                 trace_id: Some(turn_id.clone()),
                 turn_id,
                 origin: "userSay".into(),
+                input,
                 focus,
                 user_text: Some(text.to_string()),
                 user_attachments: attachments.to_vec(),
@@ -638,6 +646,7 @@ impl Module {
                 user_text: Some(text.to_string()),
                 user_attachments: attachments.to_vec(),
                 recalled_memories: recalled,
+                input: self.decision_input(true),
                 reply_text: "(stopped by the user)".into(),
                 ttft_ms,
                 ..Default::default()
@@ -647,10 +656,28 @@ impl Module {
         );
     }
 
+    /// Only an addressed answer can leave a decision pending while a lookup or delivery is unfinished.
+    fn decision_input(&self, pending: bool) -> Option<UserInput> {
+        self.live.reply_to().map(|id| UserInput { reply_to: Some(id), pending })
+    }
+
     /// Hand the user's request to the Principal as a new activation of its own.
     fn signal(&self, trigger: Trigger, pulse: &PulseId) -> std::io::Result<SignalFired> {
-        let trigger = trigger.with_reply_to(self.live.reply_to());
-        let activation = crate::principal::new_activation_id();
+        let target = self.live.reply_to();
+        let activation = if let Some(id) = target.as_deref() {
+            // Older hubs used random activation ids. Honor a recorded success from either format.
+            if let Some((trace, receipt)) = super::turn_log(&self.paths).read(|log| log.decision_receipt(id))? {
+                return if trigger.trace_id() == Some(trace.as_str()) {
+                    Ok(receipt)
+                } else {
+                    Err(crate::principal::decision_answered())
+                };
+            }
+            crate::principal::decision_activation_id(id)
+        } else {
+            crate::principal::new_activation_id()
+        };
+        let trigger = trigger.with_reply_to(target);
         let topic = trigger.topic();
         let urgency = match &trigger {
             Trigger::UserSignal { urgency, .. } => urgency.clone(),
@@ -712,7 +739,8 @@ impl Module {
             self.settle(request.pulse.clone(), request.parent_turn_id.clone());
             return;
         }
-        let record = |reply_text: String, signals_fired: Vec<SignalFired>| TurnRecord {
+        let record = |reply_text: String, signals_fired: Vec<SignalFired>, input: Option<UserInput>| TurnRecord {
+            input,
             turn_id: shown.turn_id.clone(),
             origin: "chatLookup".into(),
             parent_turn_id: Some(request.parent_turn_id.clone()),
@@ -738,12 +766,13 @@ impl Module {
             )
             .with_attachments(request.attachments.clone());
             let fired = self.signal(trigger.with_trace(&request.parent_turn_id), &request.pulse);
+            let input = self.decision_input(unaccepted(&fired));
             let (signals, error) = match fired {
                 Ok(signal) => (vec![signal], error),
                 Err(why) => (vec![], format!("{error}. Principal handoff failed: {why}")),
             };
             let delegated = !signals.is_empty();
-            self.log_turn(record(format!("(the lookup failed: {error})"), signals), &added, &seen);
+            self.log_turn(record(format!("(the lookup failed: {error})"), signals, input), &added, &seen);
             let trace_id = Some(request.parent_turn_id.clone());
             let _ = self.out.send(ModuleEvent::ChatFailed { error, delegated, trace_id });
             return;
@@ -753,13 +782,6 @@ impl Module {
         if !reply.trim().is_empty() {
             append_to_last_reply(&mut chat.messages, reply.trim());
             changed = true;
-        }
-        if let Some(marker) = action.principal_marker() {
-            append_marker(&mut chat.messages, marker);
-            changed = true;
-        }
-        if changed {
-            self.keep(&chat.messages);
         }
         self.bus.publish(
             PulseSource::module(CHAT_MODULE),
@@ -780,6 +802,17 @@ impl Module {
         } else {
             Ok(None)
         };
+        let input = self.decision_input(unaccepted(&fired));
+        // The conversation teaches later turns only the handoffs the Principal accepted.
+        if fired.is_ok()
+            && let Some(marker) = action.principal_marker()
+        {
+            append_marker(&mut chat.messages, marker);
+            changed = true;
+        }
+        if changed {
+            self.keep(&chat.messages);
+        }
         let fired = match fired {
             Ok(signal) => {
                 self.replied(
@@ -799,7 +832,7 @@ impl Module {
                 Vec::new()
             }
         };
-        self.log_turn(record(reply, fired), &added, &seen);
+        self.log_turn(record(reply, fired, input), &added, &seen);
     }
 
     /// Tell the user what the Principal asked (decision D84), in chat's own words. The reply
@@ -810,22 +843,48 @@ impl Module {
     pub(super) async fn convey(
         &mut self,
         agent: &mut Agent,
-        stimulus: Stimulus,
+        waiting: &super::stimuli::Waiting,
         cancel: CancellationToken,
     ) -> Conveyed {
+        let stimulus = &waiting.stimulus;
+        // The queue entry survives restart, including a crash after the turn was recorded.
+        let turn_id = format!("c-{}", waiting.id);
         let cause = self.bus.publish(
             PulseSource::module(crate::principal::PRINCIPAL_MODULE),
             None,
             PulsePayload::Delegated { delivery: Delivery::Prompt, text: stimulus.headline.clone() },
         );
+        let readable = match super::turn_log(&self.paths).read(|log| log.recorded_stimulus(&turn_id)) {
+            Ok(Some(super::log::RecordedStimulus::Quiet)) => return Conveyed::Quiet(cause),
+            Ok(Some(super::log::RecordedStimulus::Tell(text))) => {
+                let reply = self.scrubber.scrub(&text);
+                let events = as_events(&assistant_note(agent, &reply));
+                return self.tell_stimulus(stimulus, cause, reply, events, true);
+            }
+            Err(error) => {
+                // Keep the pending entry. The user can still hear the Principal without a new model request.
+                self.inspector.alert(crate::inspector::Alert::new(
+                    crate::inspector::AlertLevel::Warning,
+                    format!("Could not read the Chat turn log: {error}"),
+                ));
+                false
+            }
+            Ok(None) => true,
+        };
         self.prepare(agent);
         let before = agent.messages.clone();
-        let mut note = stimulus_message(&self.base_prompt.book, &self.base_prompt.agent_name, &stimulus);
+        let mut note = stimulus_message(&self.base_prompt.book, &self.base_prompt.agent_name, stimulus);
         attach_status(&mut note, self.runtime_status());
-        let shown = Shown { gate: Some(Arc::default()), ..Shown::new(crate::flight::FlightOrigin::PrincipalStimulus) }
-            .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
+        let shown =
+            Shown { turn_id, gate: Some(Arc::default()), ..Shown::new(crate::flight::FlightOrigin::PrincipalStimulus) }
+                .of(Some(stimulus.activation.clone()), stimulus.trace_id.clone());
         let scope = nypi_agent::RunScope { cancel, focus: None };
-        let (mut added, seen) = self.run_turn(agent, vec![note.clone()], scope, &cause, &shown).await;
+        let (mut added, seen) = if readable {
+            self.run_turn(agent, vec![note.clone()], scope, &cause, &shown).await
+        } else {
+            // A plain delivery uses the usual history, stream, and settlement paths.
+            (Vec::new(), Vec::new())
+        };
         // A marker means nothing here: what the Principal sent is the Principal's already.
         strip_reply(&mut added);
         strip_reply(&mut agent.messages);
@@ -855,7 +914,7 @@ impl Module {
         if stopped == Some(Stop::Abort) || ended_aborted(&added) {
             agent.messages = before;
             take_back();
-            self.log_turn(record("(stopped by the user)".into(), false), &added, &seen);
+            self.log_turn(record("(stopped by the user)".into(), true), &added, &seen);
             return Conveyed::Quiet(cause);
         }
         let last = added.iter().rev().find_map(|message| match message {
@@ -866,7 +925,7 @@ impl Module {
         let error = failed.map(|reply| reply.error_message.clone().unwrap_or_else(|| "unknown error".into()));
         let reply = last.filter(|_| failed.is_none()).map(|reply| reply.text()).unwrap_or_default();
         let skip = reply.trim().trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("SKIP");
-        let plainly = reply.trim().is_empty() || (skip && must_be_told(&stimulus));
+        let plainly = reply.trim().is_empty() || (skip && must_be_told(stimulus));
         // A phrasing that failed leaves nothing behind (decision D104): what the user is told
         // in its place is what chat remembers saying, so it knows what they answer to.
         let (reply, events) = if plainly {
@@ -878,7 +937,7 @@ impl Module {
                     format!("The chat model failed ({error}); what it had to tell you is in the Principal's words"),
                 ));
             }
-            let text = self.scrubber.scrub(&stimulus_text(&stimulus));
+            let text = self.scrubber.scrub(&stimulus_text(stimulus));
             let told = assistant_note(agent, &text);
             agent.messages.extend([note, told.clone()]);
             (text, as_events(&told))
@@ -892,10 +951,22 @@ impl Module {
         trim_history(&mut agent.messages, self.history);
         self.keep(&agent.messages);
         let skipped = skip && !plainly;
-        self.log_turn(record(reply.clone(), skipped), &added, &seen);
+        let recorded = readable && self.log_turn(record(reply.clone(), skipped), &added, &seen);
         if skipped {
             return Conveyed::Quiet(cause);
         }
+        self.tell_stimulus(stimulus, cause, reply, events, recorded)
+    }
+
+    /// A recovered final reply follows the same live route as the original delivery.
+    fn tell_stimulus(
+        &self,
+        stimulus: &Stimulus,
+        cause: PulseId,
+        reply: String,
+        events: Vec<AgentEvent>,
+        recorded: bool,
+    ) -> Conveyed {
         for event in events {
             self.inspector.record_module_event(CHAT_MODULE, &event, Some(&cause));
             let _ = self.out.send(ModuleEvent::Chat { event, trace_id: stimulus.trace_id.clone() });
@@ -919,7 +990,7 @@ impl Module {
             self.out.send(said).is_ok()
         });
         // Nobody takes what chat says any more: it was not told, and waits for the next start.
-        if sent { Conveyed::Told } else { Conveyed::Left }
+        if sent { Conveyed::Told { recorded } } else { Conveyed::Left }
     }
 
     /// The reply `text` to the user's own turn of `trace` is out: whether it handed something up,
@@ -941,17 +1012,31 @@ impl Module {
     }
 
     /// Append a turn's record to `chat/turns.jsonl`, its steps read from `seen`, scrubbed.
-    fn log_turn(&self, mut record: TurnRecord, added: &[Message], seen: &[AgentEvent]) {
+    fn log_turn(&self, mut record: TurnRecord, added: &[Message], seen: &[AgentEvent]) -> bool {
         if record.origin == "userSay" {
-            record.input = Some(super::log::UserInput { reply_to: self.live.reply_to() });
+            // Even an ordinary new user turn is distinguished from older, untargeted records.
+            record.input.get_or_insert_with(UserInput::default);
         }
         if record.turn_id.is_empty() {
             record.turn_id = new_turn_id();
         }
         record.at = chrono::Utc::now().to_rfc3339();
         record.take_steps(added, seen);
-        super::log::append(&self.paths, &self.scrubber, &record);
+        if let Err(error) = super::log::append(&self.paths, &self.scrubber, &record) {
+            self.inspector.alert(crate::inspector::Alert::new(
+                crate::inspector::AlertLevel::Warning,
+                format!("Could not record the Chat turn: {error}"),
+            ));
+            return false;
+        }
+        true
     }
+}
+
+/// An I/O or transport failure leaves the submitted answer unaccepted. A competing
+/// answer already acknowledged by the Principal settles the question across restarts.
+fn unaccepted<T>(result: &std::io::Result<T>) -> bool {
+    result.as_ref().is_err_and(|err| !err.get_ref().is_some_and(|e| e.is::<crate::principal::DecisionAnswered>()))
 }
 
 /// Whether a turn's run ended stopped: its last reply was aborted.

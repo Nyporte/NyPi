@@ -14,6 +14,57 @@ fn bound(paths: &Paths) -> State {
     .unwrap()
 }
 
+/// A command queued in a hub that dies before it reads anything must be deliverable after restart.
+#[tokio::test]
+async fn a_wechat_input_queued_at_shutdown_stays_deliverable_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    bound(&paths);
+    let retry = Settings::default().retry;
+    let batch = json!({"get_updates_buf":"page-1","msgs":[{"from_user_id":"owner","to_user_id":"bot","message_type":1,
+        "message_id":42,"context_token":"test-context","create_time_ms":Utc::now().timestamp_millis(),
+        "item_list":[{"type":1,"text_item":{"text":"Check the draft"}}]}]});
+    let faux = FauxProvider::new(vec![FauxResponse::text("Received the draft.")]);
+    let hub = crate::daemon::tests::primary(crate::daemon::tests::runtime(home.path(), work.path(), &faux));
+    let (port, sender, mut queue) = crate::daemon::tests::paused_input(hub.thread().port());
+    let before = Wechat::open(&paths, &retry).unwrap();
+    let offered = batch.clone();
+    let handling = tokio::spawn(async move { before.batch(&port, &mut ExchangeTracker::new(), offered).await });
+    // Observe submission without running it. Closing this process leaves only the files on disk.
+    let command = tokio::time::timeout(Duration::from_secs(4), queue.recv()).await.unwrap().unwrap();
+    assert!(matches!(command.request.command, nypi_hub_proto::Command::Prompt(_)));
+    drop(command);
+    drop(queue);
+    drop(sender);
+    // The failed receipt leaves both persistent acknowledgements for redelivery.
+    assert!(tokio::time::timeout(Duration::from_secs(4), handling).await.unwrap().unwrap().is_err());
+    let saved = State::load(&paths).unwrap().unwrap();
+    assert!(saved.processed.is_empty());
+    assert!(saved.cursor.is_empty());
+    drop(hub);
+    assert!(faux.requests().is_empty());
+    let again = Wechat::open(&paths, &retry).unwrap();
+    let hub = crate::daemon::tests::primary(crate::daemon::tests::runtime(home.path(), work.path(), &faux));
+    let port = hub.thread().port();
+    let mut records = port.records();
+    let mut tracker = ExchangeTracker::new();
+    again.batch(&port, &mut tracker, batch).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(out) = records.recv().await {
+            if !tracker.observe(&out.record).of.is_empty()
+                && lines(&out.record).contains(&"Received the draft.".to_string())
+            {
+                return;
+            }
+        }
+        panic!("the hub left before accepting the redelivered message");
+    })
+    .await
+    .expect("the persisted cursor discarded a message that no hub had taken");
+    assert_eq!(faux.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn only_the_bound_user_advances_the_window_and_the_hub_replies_in_the_same_exchange() {
     let home = tempfile::tempdir().unwrap();

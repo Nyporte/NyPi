@@ -7,7 +7,7 @@ import { Empty, ErrorNote, SectionTitle, Skeleton } from "@/components/ui";
 import { ago, cost } from "@/lib/format";
 import { formatBytes } from "@/lib/userAttachments";
 import { useApi } from "@/lib/useApi";
-import { DEVICE_ADMISSION, MACHINE_KIND, DEVICE_ROLE, FLEET_APPROVAL, PLANE, STATUS, stepWords } from "@/lib/words";
+import { HARNESS_UNAVAILABLE, DEVICE_ADMISSION, MACHINE_KIND, DEVICE_ROLE, FLEET_APPROVAL, PLANE, STATUS, runnerOrderText, stepWords } from "@/lib/words";
 import { useBoard } from "@/store";
 
 /** A cancellation names the exact blocked record that was drawn. */
@@ -45,8 +45,8 @@ function Machine({ d, tasks, schedules, children }: { d: DeviceCard; tasks: Task
         <strong className="text-sm text-ink">{a.name}</strong> · {p ? (p.installed ? "已安装" : "未安装") : (a.available ? "可启动" : "不可用")}
         {a.sessions != null && <span> · {a.sessions} 个会话</span>}
         {p && <><span> · {p.enabled ? "已启用" : "已关闭"}</span>
-          <p>任务模型 {p.model ?? "由 Agent 选择"} · 思考强度 {p.thinking ?? "由 Agent 选择"} · API 回退{p.fallback ? "开启" : "关闭"}</p>
-          <p>{p.checkedAt ? `上次自检${p.passed ? "通过" : "失败"} · ${ago(p.checkedAt)} · ${p.signedIn == null ? "登录状态未知" : p.signedIn ? "当时已登录" : "需要登录"}` : "尚无自检记录，登录状态未知"}</p></>}
+          <p>任务模型 {p.model ?? "由 Agent 选择"} · 思考强度 {p.thinking ?? "由 Agent 选择"}</p>
+          <p>{p.unavailable && <strong>{HARNESS_UNAVAILABLE[p.unavailable]} · </strong>}{p.checkedAt ? `上次验证${p.passed ? "通过" : "失败"} · ${ago(p.checkedAt)} · ${p.signedIn == null ? "登录状态未知" : p.signedIn ? "当时已登录" : "需要登录"}` : "尚无验证记录，登录状态未知"}</p></>}
       </li>;
     })}</ul></section>}
     {children}
@@ -79,7 +79,7 @@ export function Devices() {
     {!!joins.length && <JoinRequests items={joins}/>}
     {!!alerts.length && <section><SectionTitle>当前警报</SectionTitle><AlertRows items={alerts} anchor={a => a.key} lit={null} onDismiss={key => act({action:"acknowledge",key})}/></section>}
     {o && <div className="grid gap-3 md:grid-cols-2">
-      <section className="rounded-lg border bg-raised p-5"><h3 className="text-xs text-ink-3">今日 API 花费</h3><p className="figure">{cost(o.apiCostToday)}</p>
+      <section className="rounded-lg border bg-raised p-5"><h3 className="text-xs text-ink-3">今日 API 费用估算</h3><p className="figure">{cost(o.apiCostToday)}</p>
         <p className="text-xs text-ink-2">今日有 API 调用的平面 · {o.apiPlanesToday.map(x => PLANE[x]).join("、") || "暂无记录"}</p></section>
       <section className="rounded-lg border bg-raised p-5"><h3 className="text-xs text-ink-3">微信 ClawBot</h3><p className="mt-1 font-medium">{o.wechatBound ? "已绑定" : "未登录"}</p>
         <p className="text-xs text-ink-2">{o.wechatPush ? "可尝试主动推送" : "主动推送不可用"}{o.wechatLastInbound && ` · 最近来信 ${ago(o.wechatLastInbound)}`}</p></section>
@@ -91,10 +91,11 @@ export function Devices() {
         return <Machine key={`${d.role}:${d.name}`} d={d} tasks={tasks.filter(t => belongs(d, t.place.device))}
           schedules={scheduled.filter(s => belongs(d, s.device))}>
           {local && <section className="space-y-1 border-t pt-3 text-sm">
-            <p>Principal · {p.live?.model || p.model || "模型未知"}{!p.live && o && (o.principalAgent ? "（默认编码 Agent）" : "（默认 API）")}</p>
+            <p>{p.live?.model ? "Principal 当前模型" : "Principal 默认模型"} · {p.live?.model || p.model || "模型未知"}</p>
             {p.active && <Link className="text-xs text-accent" to={`/activation/${encodeURIComponent(p.active.id)}`}>当前激活 {p.active.id}</Link>}
-            {o && <><p>Chat · {now.planes.chat.live?.model || o.chatModel || "默认模型"}（API）</p><p>Worker 默认 · {o.workerRunner === "native" ? "内置 API" : o.workerRunner}</p>
-              <p className="text-xs text-ink-3">Principal API 回退 · {o.principalFallback ? "开启" : "关闭"}</p></>}
+            {o && <><p>Chat · {now.planes.chat.live?.model || o.chatModel || "默认模型"}（API）</p>
+              <p>Principal 执行顺序 · {runnerOrderText(o.principalOrder)}</p>
+              <p>Worker 执行顺序 · {runnerOrderText(o.workerOrder)}</p></>}
             {now.processes.map(process => <p className="text-xs text-ink-2" key={process.id}>{process.frontEnd} · PID {process.pid} · {stepWords(process.step)} {process.task?.goal}</p>)}
           </section>}
         </Machine>;

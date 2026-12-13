@@ -202,7 +202,7 @@ impl App {
         self.out.clear();
     }
 
-    /// A command on its way to the thread: an answer takes its question off the screen at once.
+    /// A submitted answer frees the editor while the hub determines its outcome.
     pub fn send(&mut self, command: Request) {
         if matches!(command.command, Command::Prompt(_)) {
             self.hint = None;
@@ -359,6 +359,7 @@ impl App {
             // Nobody's words (a sourced prompt) are said by a note, and not shown again when its
             // message comes by; a join request is answered here as anywhere (decision D93).
             FromHub::TaskReviewed(_)
+            | FromHub::MissedNotice(_)
             | FromHub::ApprovalRequest(_)
             | FromHub::Response(_)
             | FromHub::Reflection { .. }
@@ -659,15 +660,33 @@ mod tests {
         assert_eq!((shown.id.as_str(), shown.waiting), ("approval-1", 2));
         app.take(&json!({ "type": "approval_resolved", "id": "approval-1", "approved": true }));
         assert_eq!(app.approval.as_ref().unwrap().id, "approval-2");
-        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval granted elsewhere"));
-        // One answered here is taken off before the record comes back, and is not announced.
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval approval-1 granted")
+        );
+        // A locally answered question is also announced exactly once, with the hub's verdict.
         app.send(Request::new(
             None,
             Command::ApprovalResponse { id: "approval-2".into(), approved: false, reason: None },
         ));
         let before = app.entries.len();
         app.take(&json!({ "type": "approval_resolved", "id": "approval-2", "approved": false }));
-        assert_eq!((app.entries.len(), app.approval.is_none()), (before, true));
+        assert_eq!((app.entries.len(), app.approval.is_none()), (before + 1, true));
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval approval-2 denied"));
+    }
+
+    /// The screen waits for the actual outcome even when this operator requested the opposite.
+    #[test]
+    fn a_denial_from_the_board_is_visible_after_a_local_approval() {
+        let mut app = app();
+        app.take(&json!({ "type": "approval_request", "id": "approval-1", "tool": "read", "summary": "draft", "reason": "private" }));
+        app.send(Request::new(
+            None,
+            Command::ApprovalResponse { id: "approval-1".into(), approved: true, reason: None },
+        ));
+        let before = app.entries.len();
+        app.take(&json!({ "type": "approval_resolved", "id":"approval-1", "approved":false }));
+        assert_eq!(app.entries.len(), before + 1);
+        assert!(matches!(app.entries.last(), Some(Entry::Notice { text, .. }) if text == "Approval approval-1 denied"));
     }
 
     /// A task beside the main run asked: the main run settling leaves its question answerable,

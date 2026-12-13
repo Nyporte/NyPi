@@ -5,6 +5,9 @@
 //! request, with their places on this computer; and once the turn is over no base64 of an image
 //! is kept anywhere in NyPi's home.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +39,7 @@ fn stored(home: &Path, name: &str, bytes: &[u8]) -> UserAttachment {
 fn runtime(home: &Path, work: &Path, worker: &FauxProvider) -> Runtime {
     let settings = json!({ "sandbox": "off", "tasks": { "maxConcurrent": 4 } });
     std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

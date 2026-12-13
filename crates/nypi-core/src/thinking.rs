@@ -76,6 +76,9 @@ pub struct ObserverOptions {
     pub inspector: Arc<Inspector>,
     /// The run's agent: a steer goes into its queue and is read after its current step.
     pub agent: nypi_agent::AgentHandle,
+    /// Whether the originating run still permits a provider submission or steering.
+    pub permits: Arc<dyn Fn(&crate::pulse::PulseId) -> bool + Send + Sync>,
+    /// Read the active task material once for an admitted look.
     pub task: Arc<dyn Fn() -> ObservedTask + Send + Sync>,
     /// Where the user's versions of its two prompts are, read at every look (decision D106).
     pub prompts: crate::prompt_book::PromptBook,
@@ -126,13 +129,13 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
         let mut since = 0usize;
         let mut current: Option<(CancellationToken, tokio::task::JoinHandle<()>)> = None;
         while let Some(pulse) = heard.recv().await {
-            let (compacted, turn) = match &pulse.payload {
-                PulsePayload::TurnCompleted { recent_calls_digest, compacted, turn_index, .. } => {
+            let (compacted, turn, task_id) = match &pulse.payload {
+                PulsePayload::TurnCompleted { recent_calls_digest, compacted, turn_index, task, .. } => {
                     digest.extend(recent_calls_digest.iter().cloned());
                     while digest.len() > DIGEST_LINES {
                         digest.pop_front();
                     }
-                    (*compacted, *turn_index)
+                    (*compacted, *turn_index, task.as_deref())
                 }
                 // The run is over: nothing is left to steer, and the next run starts afresh.
                 PulsePayload::RunSettled { .. } => {
@@ -151,11 +154,16 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                 continue;
             }
             since = 0;
+            let Some(initiating) = pulse.causation.clone() else { continue };
+            let permits = options.permits.clone();
+            if !permits(&initiating) {
+                continue;
+            }
+            let task = (options.task)();
             let cancel = CancellationToken::new();
             let lines: Vec<String> = digest.iter().cloned().collect();
             let compacted_note = compacted.then(|| options.prompts.get("observer-compacted"));
-            let prompt =
-                observer_prompt(&options.prompts.get("observer"), &(options.task)(), &lines, compacted_note.as_deref());
+            let prompt = observer_prompt(&options.prompts.get("observer"), &task, &lines, compacted_note.as_deref());
             let system = options.prompts.get("observer-system");
             let prompts = options.prompts.clone();
             let (model, api_key) = options
@@ -171,10 +179,14 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                 pulse.id.clone(),
                 options.agent.clone(),
             );
+            let origin = inspector.service_origin().for_task(task_id);
             let look = tokio::spawn(async move {
+                let permitted = || permits(&initiating);
                 let reply = crate::oneshot::complete(
                     &model,
-                    &stream_fn,
+                    inspector
+                        .metered(crate::oneshot::ModelService::Observer, &stream_fn, origin)
+                        .while_permitted(&permitted),
                     api_key,
                     &system,
                     prompt,
@@ -183,10 +195,14 @@ pub fn spawn_observer(bus: &PulseBus, options: ObserverOptions) -> tokio::task::
                     token.clone(),
                 )
                 .await;
-                if token.is_cancelled() {
+                if token.is_cancelled() || inspector.cause().as_ref() != Some(&initiating) {
                     return;
                 }
-                match reply.and_then(|r| parse_observation(&r)) {
+                match reply.and_then(|r| {
+                    // A late answer cannot steer a worker after authorization was withdrawn.
+                    anyhow::ensure!(permitted(), "permission for this observation was withdrawn");
+                    parse_observation(&r)
+                }) {
                     Ok(observation) => {
                         // Its reading of the course and what it told the working agent are kept
                         // in the audit log, with the run's pulse they follow (decision D129).

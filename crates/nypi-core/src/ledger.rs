@@ -87,6 +87,15 @@ impl TaskState {
 /// with it records its task as this task's child, and the hub refuses it its sockets.
 pub const PARENT_TASK_ENV: &str = "NYPI_PARENT_TASK";
 
+/// The branch location and vault references needed to recover one accepted task round.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRound {
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::UserAttachment>,
+}
+
 /// One ledger line. The state of a task is the fold of its events in file order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -109,6 +118,24 @@ pub enum LedgerEvent {
         remote: Option<DeviceFolder>,
         pid: u32,
         pulse: Option<PulseId>,
+    },
+    /// The session branch entry preceding this persistent task round’s first prompt.
+    SessionRound {
+        task: TaskId,
+        at: String,
+        #[serde(flatten)]
+        start: SessionRound,
+    },
+    /// Interrupted tool outcomes were durably reconciled in the session before resuming work.
+    InterruptionsSaved {
+        task: TaskId,
+        at: String,
+    },
+    /// The external session responsible for this round. A clean handoff to native clears it.
+    Harness {
+        task: TaskId,
+        at: String,
+        agent: Option<String>,
     },
     /// The task was sent back for another round (decision D129): the same task, under the same
     /// id, working again on what its review said it lacks.
@@ -222,6 +249,9 @@ impl LedgerEvent {
     fn task(&self) -> &TaskId {
         match self {
             LedgerEvent::Created { task, .. }
+            | LedgerEvent::InterruptionsSaved { task, .. }
+            | LedgerEvent::SessionRound { task, .. }
+            | LedgerEvent::Harness { task, .. }
             | LedgerEvent::Reopened { task, .. }
             | LedgerEvent::Resumed { task, .. }
             | LedgerEvent::Dispatched { task, .. }
@@ -238,7 +268,7 @@ impl LedgerEvent {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenTool {
     pub call_id: String,
@@ -246,7 +276,7 @@ pub struct OpenTool {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
     pub id: TaskId,
@@ -278,8 +308,17 @@ pub struct TaskRecord {
     pub attempts: u32,
     /// Tool calls that started and never finished.
     pub open_tools: Vec<OpenTool>,
+    /// Dispatches a dead process left whose interruption results have yet to be saved.
+    #[serde(skip)]
+    pub interrupted_calls: Vec<String>,
     /// When the watchdog last started a process to resume it.
     pub dispatched_at: Option<String>,
+    /// An interrupted external session cannot be reconstructed from the worker transcript.
+    #[serde(skip)]
+    pub harness: Option<String>,
+    /// The exact place this round begins in a persistent session. Older tasks have no marker.
+    #[serde(skip)]
+    pub session_round: Option<SessionRound>,
     /// Background resumes started since a process last took the task over: resumes that never
     /// got as far as claiming it.
     pub dispatches: u32,
@@ -307,6 +346,14 @@ pub struct TaskRecord {
 }
 
 impl TaskRecord {
+    /// Dispatches the original run or an interrupted recovery still needs to reconcile.
+    pub(crate) fn unreconciled_calls(&self) -> impl Iterator<Item = &str> {
+        self.open_tools
+            .iter()
+            .map(|tool| tool.call_id.as_str())
+            .chain(self.interrupted_calls.iter().map(String::as_str))
+    }
+
     /// Which process of its current round runs it, or last did: 1 for the one that began the
     /// round. A round's own process is in no event but `Reopened`, which starts the count at 0.
     pub fn attempt(&self) -> u32 {
@@ -703,39 +750,29 @@ impl Ledger {
         Ok(())
     }
 
-    /// A watchdog snapshot may precede a cancellation or a send-back. Close only the waiting
-    /// round it actually checked, then tell the board about that committed transition.
-    pub fn settle_waiting(&self, seen: &TaskRecord, state: TaskState, note: String) -> std::io::Result<bool> {
+    /// Append an event only while the current record authorizes it. The check and append
+    /// share the ledger's write lock; the board hears only of a committed transition.
+    pub fn append_when(&self, event: LedgerEvent, applies: impl FnOnce(&TaskRecord) -> bool) -> std::io::Result<bool> {
+        let id = event.task().clone();
         let changed = self.tasks.append_with(|tasks| {
-            let same = tasks
-                .0
-                .get(&seen.id)
-                .is_some_and(|t| t.state == TaskState::Waiting && t.round == seen.round && t.wake == seen.wake);
-            let event = same.then(|| LedgerEvent::State { task: seen.id.clone(), at: now(), state, note });
-            (event.into_iter().collect(), same)
+            let applies = tasks.0.get(&id).is_some_and(applies);
+            (applies.then_some(event).into_iter().collect(), applies)
         })?;
         if changed {
-            crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![seen.id.0.clone()]);
+            crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![id.0]);
         }
         Ok(changed)
     }
 
     /// A stale board action must never close work that resumed or became blocked again.
     pub fn cancel_blocked(&self, id: TaskId, since: &str) -> std::io::Result<bool> {
-        let changed = self.tasks.append_with(|tasks| {
-            let same = tasks.0.get(&id).is_some_and(|t| t.state == TaskState::BlockedOnUser && t.heartbeat_at == since);
-            let event = same.then(|| LedgerEvent::State {
-                task: id.clone(),
-                at: now(),
-                state: TaskState::Cancelled,
-                note: "cancelled by the user".into(),
-            });
-            (event.into_iter().collect(), same)
-        })?;
-        if changed {
-            crate::board_link::committed(&self.path, crate::board_link::CommittedLog::Ledger, vec![id.0]);
-        }
-        Ok(changed)
+        let event = LedgerEvent::State {
+            task: id,
+            at: now(),
+            state: TaskState::Cancelled,
+            note: "cancelled by the user".into(),
+        };
+        self.append_when(event, |task| task.state == TaskState::BlockedOnUser && task.heartbeat_at == since)
     }
 
     /// Look at every task, by id, without copying them. Only what was appended to the log since
@@ -875,7 +912,10 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
                 pid,
                 attempts: 1,
                 open_tools: Vec::new(),
+                interrupted_calls: Vec::new(),
                 dispatched_at: None,
+                harness: None,
+                session_round: None,
                 dispatches: 0,
                 wake: Vec::new(),
                 created_schedules: Vec::new(),
@@ -896,6 +936,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
         LedgerEvent::Reopened { at, round, prompt, pid, pulse, .. } => {
             record.heartbeat_at = at;
             record.round = round;
+            record.session_round = None;
             record.prompt = prompt;
             record.pid = pid;
             record.began(pulse.as_ref());
@@ -905,6 +946,7 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.dispatches = 0;
             record.dispatched_at = None;
             record.open_tools.clear();
+            record.interrupted_calls.clear();
             record.created_schedules.clear();
             record.wake.clear();
         }
@@ -914,8 +956,9 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.pid = pid;
             record.attempts += 1;
             record.dispatches = 0;
-            // Their process is gone; the resume answered them as interrupted.
-            record.open_tools.clear();
+            // The process is gone. Its dispatches are still owed evidence even if this
+            // replacement also dies before it can persist their interruption results.
+            record.interrupted_calls.extend(record.open_tools.drain(..).map(|tool| tool.call_id));
         }
         LedgerEvent::State { at, state, note, .. } => {
             record.heartbeat_at = at;
@@ -937,6 +980,9 @@ fn apply(tasks: &mut BTreeMap<TaskId, TaskRecord>, event: LedgerEvent) {
             record.spawned_by_activation = activation.or(record.spawned_by_activation.take());
             record.trace_id = trace_id.or(record.trace_id.take());
         }
+        LedgerEvent::InterruptionsSaved { .. } => record.interrupted_calls.clear(),
+        LedgerEvent::SessionRound { start, .. } => record.session_round = Some(start),
+        LedgerEvent::Harness { agent, .. } => record.harness = agent,
         LedgerEvent::Dispatched { at, .. } => {
             record.dispatched_at = Some(at);
             record.dispatches += 1;
@@ -993,7 +1039,10 @@ pub(crate) mod testing {
             pid: 0,
             attempts: 1,
             open_tools: Vec::new(),
+            interrupted_calls: Vec::new(),
             dispatched_at: None,
+            harness: None,
+            session_round: None,
             dispatches: 0,
             wake: Vec::new(),
             created_schedules: Vec::new(),

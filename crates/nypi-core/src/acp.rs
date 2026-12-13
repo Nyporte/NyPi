@@ -360,7 +360,13 @@ fn dispatch(message: Value, waiting: &Waiting, take: &mut impl FnMut(Incoming)) 
             let Some(sender) = waiting.lock().unwrap().remove(&id) else { return };
             let answer = match (message.get("result"), message.get("error")) {
                 (_, Some(error)) => Err(RequestError {
-                    dispatch: Dispatch::Answered,
+                    // A node adapter can have a reply from its local process while that process
+                    // has lost the outcome from its provider. Neither plane may replay that turn.
+                    dispatch: if error["data"]["nypiDispatch"] == "outcomeUnknown" {
+                        Dispatch::DispatchedOutcomeUnknown
+                    } else {
+                        Dispatch::Answered
+                    },
                     code: error.get("code").and_then(Value::as_i64),
                     message: error
                         .get("message")

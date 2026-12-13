@@ -6,7 +6,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nypi_node::NodeLink;
 use nypi_node::accept::accepted;
 use nypi_node::lines::read_line;
 use nypi_node::link::MAX_LINE;
@@ -98,7 +97,7 @@ impl Drop for Linked {
             !current
         };
         if !replaced {
-            self.nodes.note(self.node.report(), false);
+            self.nodes.note(&self.node, false);
             log(&format!("node {} went away", self.name));
         }
     }
@@ -121,7 +120,7 @@ impl Nodes {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        self.link_until(read, write, paired, CancellationToken::new()).await
+        self.link_until(read, write, paired, None, CancellationToken::new()).await
     }
 
     /// `link_as`, ending when `stop` is cancelled (the device was unpaired, decision D83), with
@@ -131,6 +130,7 @@ impl Nodes {
         read: R,
         mut write: W,
         paired: Option<&str>,
+        peer_key: Option<&str>,
         stop: CancellationToken,
     ) where
         R: AsyncRead + Unpin,
@@ -151,6 +151,7 @@ impl Nodes {
         let name = report.identity.name.clone();
         let (to_node, mut outgoing) = mpsc::unbounded_channel::<ToNode>();
         let node = Arc::new(RemoteNode {
+            peer_key: peer_key.map(str::to_owned),
             report: Mutex::new(report.clone()),
             to_node: to_node.clone(),
             waiting: self.waiting.clone(),
@@ -186,6 +187,13 @@ impl Nodes {
                 if session.device != name {
                     return true;
                 }
+                if session.peer_key != node.peer_key {
+                    let _ = session.lines.send(nypi_node::AcpIncoming::Closed {
+                        reason: Some("the device name now belongs to a different pairing".into()),
+                        stderr_tail: None,
+                    });
+                    return false;
+                }
                 if session.legacy {
                     // An old node cannot prove delivery across links. End only this session.
                     let _ = session.lines.send(nypi_node::AcpIncoming::Closed {
@@ -208,7 +216,7 @@ impl Nodes {
         let _linked = Linked { nodes: self.clone(), node: node.clone(), name: name.clone() };
         self.linked.notify_waiters();
         log(&format!("node {name} connected ({} tools)", report.tools.len()));
-        self.note(report, true);
+        self.note(&node, true);
         // Both end with this link, however it ends: dropped with it as well as at its end.
         let _writing = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(message) = outgoing.recv().await {
@@ -244,11 +252,11 @@ impl Nodes {
                 Ok(FromNode::Hello { mut report }) if paired.is_some() || report.identity.name == name => {
                     // A paired link keeps its authenticated name on every heartbeat.
                     report.identity.name.clone_from(&name);
-                    *node.report.lock().unwrap() = report.clone();
-                    self.note(report, true);
+                    *node.report.lock().unwrap() = report;
+                    self.note(&node, true);
                 }
                 // A legacy node has no periodic report. Its pong still dates its last heartbeat.
-                Ok(FromNode::Pong) if node.report.lock().unwrap().health.is_none() => self.note(node.report(), true),
+                Ok(FromNode::Pong) if node.report.lock().unwrap().health.is_none() => self.note(&node, true),
                 Ok(event) => node.deliver(event),
                 // A line the hub does not understand is a newer node's; the rest still is.
                 Err(_) => {}

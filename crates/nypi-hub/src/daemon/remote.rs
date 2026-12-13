@@ -523,7 +523,7 @@ where
     match hello.purpose {
         // The node protocol, under the name it was admitted as: a node cannot say it is another
         // machine, and nothing it sends is read as a command.
-        Purpose::Node => nodes.link_until(read, write, Some(&peer.name), stop.clone()).await,
+        Purpose::Node => nodes.link_until(read, write, Some(&peer.name), Some(&fingerprint), stop.clone()).await,
         // Only a personal machine gets here (checked above): it talks as the user.
         Purpose::Talk => {
             let mut lines = Lines::new(read, MAX_RECORD);
@@ -544,8 +544,11 @@ where
                     log(&format!("{} asks for nypi {}", peer.name, argv.first().cloned().unwrap_or_default()));
                     let context = AdminContext { nodes: Some(nodes.clone()), cwd: None };
                     let personal = peer.trust == Trust::Personal;
-                    let (output, code) = remote.admin.answer(paths, argv, input, context, personal).await;
-                    let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
+                    let answer = remote.admin.answer(paths, argv, input, context, personal);
+                    tokio::select! {
+                        _ = super::write_admin_answer(paths, answer, &mut lines, &mut write) => {}
+                        _ = stop.cancelled() => {}
+                    }
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut write).await;
                 }
                 _ if first.is_none() => {}

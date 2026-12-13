@@ -421,7 +421,15 @@ impl Logs {
             // Serialize retries by activation id. Only the caller that stored the trigger wakes the runner.
             let fresh = crate::jsonl::Folded::<crate::jsonl::Records<ActivationEvent>>::shared(&path).append_with(
                 |story| {
-                    if !story.as_slice().is_empty() {
+                    if let Some(first) = story.as_slice().first() {
+                        // An identical delivery may be acknowledged again. A different reply to the
+                        // same decision must learn its work was refused, even after a crash.
+                        if matches!(&activation.trigger, Trigger::UserSignal { reply_to: Some(_), .. })
+                            && !matches!(first, ActivationEvent::Created { trace_id: Some(trace), .. }
+                                if trace == &activation.trace_id)
+                        {
+                            return (Vec::new(), Err(decision_answered()));
+                        }
                         return (Vec::new(), Ok(false));
                     }
                     match self.index(activation, at, state, summary) {
@@ -472,9 +480,9 @@ impl Logs {
     /// Write what the Principal is doing, whole, so a reader never sees half of it.
     pub(super) fn status(&self, status: &PrincipalStatus) {
         let shown = SavedStatus { pid: std::process::id(), at: now(), status: status.clone() };
-        let Some(text) = self.clean(&shown).map(|clean| clean.to_string()) else { return };
+        let Some(record) = self.clean(&shown) else { return };
         let path = self.paths.principal_status();
-        if nypi_vault::atomic::write(&path, text.as_bytes()).is_ok() {
+        if nypi_vault::process_status::write_process_record(&path, shown.pid, record).is_ok() {
             crate::board_link::committed(&path, crate::board_link::CommittedLog::PrincipalStatus, Vec::new());
         }
     }
@@ -489,16 +497,49 @@ pub struct SavedStatus {
     pub status: PrincipalStatus,
 }
 
+impl nypi_vault::process_status::ProcessRecord for SavedStatus {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
 /// What the Principal was doing as its process last said, or None when that process is gone
 /// (its activations went with it) or never wrote.
 pub fn saved_status(paths: &Paths) -> Option<SavedStatus> {
-    let saved: SavedStatus = serde_json::from_str(&std::fs::read_to_string(paths.principal_status()).ok()?).ok()?;
-    crate::ledger::process_alive(saved.pid).then_some(saved)
+    try_saved_status(paths).ok().flatten()
+}
+
+/// Read the Principal's verified status when an unreadable snapshot cannot be taken as idle.
+pub fn try_saved_status(paths: &Paths) -> std::io::Result<Option<SavedStatus>> {
+    nypi_vault::process_status::ProcessStatus::at(paths.principal_status()).try_running()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the OS process that published a status can keep it active after a restart.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn principal_status_checks_its_writers_start_before_showing_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().into() };
+        let logs = Logs { paths: paths.clone(), scrubber: crate::shared::live_scrubber(home.path()) };
+        logs.status(&PrincipalStatus::default());
+        assert!(saved_status(&paths).is_some());
+        let file = paths.principal_status();
+        let mut wire: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(wire["processStart"].as_str().is_some_and(|stamp| !stamp.is_empty()));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        wire["processStart"] = serde_json::json!("another start");
+        std::fs::write(&file, wire.to_string()).unwrap();
+        assert!(saved_status(&paths).is_none());
+        // Older files only carry a pid and retain the shared legacy process-name check.
+        wire.as_object_mut().unwrap().remove("processStart");
+        std::fs::write(&file, wire.to_string()).unwrap();
+        assert!(saved_status(&paths).is_some());
+    }
 
     /// Decision D156: each step of an activation's life is written to its story and the index
     /// together, by `Logs::moved` alone, with the state the index has always named it by.

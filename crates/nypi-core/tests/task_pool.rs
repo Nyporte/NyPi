@@ -4,6 +4,9 @@
 //! otherwise silent; and the Principal sends a report that falls short back before the user
 //! hears of it. Chat, in front, only hands the owner's message up and phrases what comes down.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,6 +24,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -469,6 +473,7 @@ async fn a_task_ends_with_its_report_and_the_review_sees_the_manifest_beside_it(
             )
         })
     });
+    native::enable(home.path(), &["principal", "tasks"]);
     let runtime = Runtime::new(RuntimeOptions {
         cwd: work.path().to_path_buf(),
         paths: Some(Paths { home: home.path().to_path_buf() }),
@@ -778,7 +783,7 @@ async fn a_specialist_task_runs_natively_even_when_default_runner_is_acp() {
     let paths = Paths { home: home.path().to_path_buf() };
     nypi_core::specialist::create(&paths, "analyst").unwrap();
     let settings = json!({
-        "tasks": { "defaultRunner": "agy" },
+        "tasks": { "runnerOrder": ["agy", "native"] },
         "sandbox": "off",
     });
     std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
@@ -838,6 +843,7 @@ async fn a_task_that_settles_at_once_is_reviewed_and_frees_its_slot() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
     let model = FauxProvider::answering(|_| Some(FauxResponse::text("Done: done.")));
+    native::enable(home.path(), &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.path().to_path_buf(),
         paths: Some(Paths { home: home.path().to_path_buf() }),

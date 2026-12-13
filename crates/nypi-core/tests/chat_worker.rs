@@ -1,6 +1,9 @@
 //! The chat/worker split, driven by two faux providers: chat delegates, the worker runs in the
 //! background, results come back as pulses, and a failing chat model hands the message on.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::time::Duration;
 
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
@@ -15,6 +18,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

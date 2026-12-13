@@ -3,6 +3,9 @@
 //! excerpt; the next turn sees only the line that names the image; a `[[PRINCIPAL]]` hand-up
 //! gives the Principal the same files; and the turn log keeps their names, never their bytes.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -31,6 +34,7 @@ fn stored(home: &Path, name: &str, bytes: &[u8]) -> UserAttachment {
 
 fn runtime(home: &Path, work: &Path, worker: &FauxProvider) -> Runtime {
     std::fs::write(home.join("settings.json"), json!({ "sandbox": "off" }).to_string()).unwrap();
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

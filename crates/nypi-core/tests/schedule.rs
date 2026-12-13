@@ -9,6 +9,29 @@ use nypi_core::schedule::{Action, ScheduleStore, Trigger};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+/// A storage failure is visible to the model, so it cannot mistake a failed listing for an
+/// empty schedule and add the same follow-up again.
+#[tokio::test]
+async fn listing_an_unreadable_schedule_is_a_tool_error() {
+    use nypi_agent::{Tool, ToolContext};
+    use nypi_core::tools::schedule::ScheduleTool;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().to_path_buf() };
+    let tool = ScheduleTool {
+        store: std::sync::Arc::new(ScheduleStore::new(paths.schedules())),
+        agent: "worker".into(),
+        cwd: home.path().to_owned(),
+        remote: None,
+        place: None,
+    };
+    let (events, _rx) = mpsc::unbounded_channel();
+    let context = || ToolContext::new("list".into(), "schedule".into(), Default::default(), events.clone());
+    let args = json!({"action": "list"});
+    assert!(!tool.execute(args.clone(), context()).await.unwrap().is_error);
+    std::fs::create_dir_all(paths.schedules()).unwrap();
+    assert!(tool.execute(args, context()).await.unwrap().is_error);
+}
+
 #[tokio::test]
 async fn the_agent_schedules_and_the_guard_checks_commands() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

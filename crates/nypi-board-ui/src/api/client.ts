@@ -6,7 +6,10 @@ import type { Action, ActionResult, Outcome, UserAttachment } from "./types";
 export class Locked extends Error {}
 
 export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, { credentials: "same-origin", signal, headers: { accept: "application/json" } });
+  // Model discovery opens local processes. Its custom header requires a same-origin script.
+  const headers = new Headers({ accept: "application/json" });
+  if (path === "/api/settings/runners") headers.set("x-nypi-probe", "models");
+  const response = await fetch(path, { credentials: "same-origin", signal, headers });
   if (response.status === 401) {
     // One refused read is not yet a locked board (a restart mid-request): the greeting decides.
     if (path !== "/api/hello") void confirmLocked();

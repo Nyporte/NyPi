@@ -45,8 +45,9 @@ pub trait Channel: Send + Sync + 'static {
     async fn deliver_notice(&self, text: &str) -> bool;
 }
 
-/// Submit a channel's owner message and register its exchange before the hub can answer.
-fn prompt<K: Clone + PartialEq>(
+/// Register the exchange before dispatch, and keep the provider's message outstanding until
+/// the shell handles it. The response and any later model output still use the normal record stream.
+async fn prompt<K: Clone + PartialEq>(
     port: &Port,
     tracker: &mut nypi_hub_proto::ExchangeTracker<K>,
     key: K,
@@ -55,7 +56,7 @@ fn prompt<K: Clone + PartialEq>(
 ) -> bool {
     let id = format!("{}{}", crate::daemon::CHANNEL_ID, uuid::Uuid::now_v7().simple());
     tracker.sent(id.clone(), key);
-    if port.send(crate::link::message_with(&id, text, files, None)) {
+    if port.submit(crate::link::message_with(&id, text, files, None)).await {
         true
     } else {
         tracker.unsent(&id);

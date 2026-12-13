@@ -14,6 +14,18 @@ use nypi_vault::secrets::{Handle, SecretStore};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A receiving terminal whose complete output can be inspected after the command returns.
+async fn carried(
+    paths: &Paths,
+    reach: &nypi_mesh::reach::Reach,
+    argv: Vec<String>,
+    input: Option<String>,
+) -> anyhow::Result<(String, i32)> {
+    let mut bytes = Vec::new();
+    let code = crate::client::admin(paths, reach, argv, input, &mut bytes).await?;
+    Ok((String::from_utf8(bytes)?, code))
+}
+
 const SECRET: &str = "sk-carried-0123456789abcdef";
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
@@ -103,29 +115,71 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
     let reach = nypi_mesh::reach::Reach { lan: None, direct_wait: Duration::from_millis(500) };
     let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
 
+    // Only this personal terminal can confirm that it displayed the hub's outstanding notice.
+    let outbox = nypi_core::outbox::Outbox::new(hub.outbox());
+    let id = outbox.queue(nypi_core::inspector::AlertLevel::Notice, "scheduler", "Pending reminder", None).unwrap();
+    let mut closed: &mut [u8] = &mut [];
+    assert!(crate::client::admin(&laptop, &reach, words("notices"), None, &mut closed).await.is_err());
+    assert!(outbox.notice(&id).unwrap().seen_by.is_none());
+    let (shown, code) = carried(&laptop, &reach, words("notices"), None).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(shown.contains("Pending reminder"));
+    assert_eq!(outbox.notice(&id).unwrap().seen_by.as_deref(), Some("nypi notices"));
+    assert!(!carried(&laptop, &reach, words("notices"), None).await.unwrap().0.contains("Pending reminder"));
+
+    // A conversation on a different machine reads the hub's outbox. Closing after its first offer proves no display.
+    let first = outbox.queue(nypi_core::inspector::AlertLevel::Notice, "scheduler", "First on hub", None).unwrap();
+    let next = outbox.queue(nypi_core::inspector::AlertLevel::Notice, "scheduler", "Next on hub", None).unwrap();
+    async fn offer(link: &mut nypi_hub::link::Link) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = link.next().await.unwrap().expect("a notice from the hub");
+                if let nypi_hub_proto::FromHub::MissedNotice(notice) = record.body {
+                    return notice.id;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let request = |cmd| nypi_hub_proto::Request::new(None, cmd);
+    let read = request(nypi_hub_proto::Command::ReadMissedNotices);
+    let mut closed = nypi_hub::link::Link::paired(&laptop, None, true).await.unwrap().unwrap();
+    closed.send(&read).await.unwrap();
+    assert_eq!(offer(&mut closed).await, first);
+    drop(closed);
+    assert!(outbox.notice(&first).unwrap().seen_by.is_none());
+    let mut reopened = nypi_hub::link::Link::paired(&laptop, None, true).await.unwrap().unwrap();
+    reopened.send(&read).await.unwrap();
+    assert_eq!(offer(&mut reopened).await, first);
+    reopened.send(&request(nypi_hub_proto::Command::NoticeDisplayed { notice: first.clone() })).await.unwrap();
+    assert_eq!(offer(&mut reopened).await, next);
+    assert_eq!(outbox.notice(&first).unwrap().seen_by.as_deref(), Some("terminal"));
+    assert!(outbox.notice(&next).unwrap().seen_by.is_none());
+    assert!(!laptop.outbox().exists());
+    drop(reopened);
+
     // Goals and tasks act on the hub's stores.
-    let (said, code) =
-        crate::client::admin(&laptop, &reach, words("goals add ship the site --term medium"), None).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("goals add ship the site --term medium"), None).await.unwrap();
     assert_eq!(code, 0, "{said}");
-    let (goals, code) = crate::client::admin(&laptop, &reach, words("goals"), None).await.unwrap();
+    let (goals, code) = carried(&laptop, &reach, words("goals"), None).await.unwrap();
     assert_eq!(code, 0);
     assert!(goals.contains("ship the site"), "{goals}");
     let hub_goals = std::fs::read_to_string(nypi_core::goals::goals_path(&hub.home)).unwrap_or_default();
     assert!(hub_goals.contains("ship the site"), "kept on the hub: {hub_goals}");
     assert!(!nypi_core::goals::goals_path(&laptop.home).exists(), "and not on the laptop");
-    let (_, code) = crate::client::admin(&laptop, &reach, words("tasks"), None).await.unwrap();
+    let (_, code) = carried(&laptop, &reach, words("tasks"), None).await.unwrap();
     assert_eq!(code, 0);
 
     // A secret read on the laptop is stored on the hub, and works there; its value is in no
     // output or log.
-    let (said, code) =
-        crate::client::admin(&laptop, &reach, words("secrets set shop/key"), Some(SECRET.into())).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("secrets set shop/key"), Some(SECRET.into())).await.unwrap();
     assert_eq!(code, 0, "{said}");
     assert!(said.contains("Stored cred://shop/key") && !said.contains(SECRET), "{said}");
     let handle = Handle::parse("shop/key").unwrap();
     assert_eq!(SecretStore::open(&hub.home).unwrap().get(&handle).unwrap().unwrap().expose(), SECRET);
     assert!(!laptop.secrets().exists(), "nothing stored on the laptop");
-    let (listed, _) = crate::client::admin(&laptop, &reach, words("secrets list"), None).await.unwrap();
+    let (listed, _) = carried(&laptop, &reach, words("secrets list"), None).await.unwrap();
     assert!(listed.contains("cred://shop/key") && !listed.contains(SECRET), "{listed}");
     let (server, seen) = echo_once().await;
     let faux = FauxProvider::new(vec![
@@ -151,18 +205,18 @@ async fn the_hubs_commands_run_on_the_hub_from_a_personal_machine_only() {
 
     // An exec-only machine is refused, by the hub too; and so is what is not on the allowlist,
     // or would start a run.
-    let refused = crate::client::admin(&vps, &reach, words("tasks"), None).await.unwrap_err();
+    let refused = carried(&vps, &reach, words("tasks"), None).await.unwrap_err();
     assert!(format!("{refused:#}").contains("exec-only"), "{refused:#}");
-    let refused = crate::client::admin(&vps, &reach, words("update --all"), None).await.unwrap_err();
+    let refused = carried(&vps, &reach, words("update --all"), None).await.unwrap_err();
     assert!(format!("{refused:#}").contains("exec-only"), "a fleet update from an exec-only machine: {refused:#}");
-    let (said, code) = crate::client::admin(&laptop, &reach, words("update"), None).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("update"), None).await.unwrap();
     assert_eq!(code, 2, "{said}");
-    let (said, code) = crate::client::admin(&laptop, &reach, words("hub here"), None).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("hub here"), None).await.unwrap();
     assert_eq!(code, 2);
     assert!(said.contains("not one of the hub's commands"), "{said}");
-    let (said, code) = crate::client::admin(&laptop, &reach, words("goals review"), None).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("goals review"), None).await.unwrap();
     assert_eq!(code, 2, "{said}");
-    let (said, code) = crate::client::admin(&laptop, &reach, words("secrets set shop/other"), None).await.unwrap();
+    let (said, code) = carried(&laptop, &reach, words("secrets set shop/other"), None).await.unwrap();
     assert_eq!(code, 2, "a value read here, or nothing: {said}");
     shutdown.cancel();
 }

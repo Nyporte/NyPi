@@ -233,7 +233,8 @@ pub struct PrincipalCard {
     /// Waiting, in the order they will run.
     pub queued: Vec<ActivationCard>,
     pub decisions_today: u32,
-    pub cost_today: f64,
+    /// Unknown while the Principal's journals cannot be read. A quiet day reports zero.
+    pub cost_today: Option<f64>,
     /// The activation in flight, as it is written (decision D88).
     pub live: Option<PlaneLive>,
 }

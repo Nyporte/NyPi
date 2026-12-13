@@ -40,6 +40,16 @@ async fn a_turn_teaches_a_trait_that_the_next_prompt_carries() {
     runtime.prompt("Summarize the release notes. I like short bullet lists, no essays.", &tx).await.unwrap();
     runtime.wait_reflections(std::time::Duration::from_secs(5)).await;
 
+    // The provider's background portrait request appears once alongside the worker's own answer.
+    let bill = nypi_core::read_model::Economics::over(
+        &Default::default(),
+        &paths,
+        0,
+        chrono::Utc::now().timestamp_millis() + 1,
+    )
+    .unwrap();
+    assert_eq!(bill.services[&nypi_core::oneshot::ModelService::Portrait].calls, 1);
+    assert_eq!(bill.total.calls, 2);
     let traits = Portrait::new(paths.portrait()).load();
     assert_eq!(traits.len(), 1, "{traits:?}");
     assert_eq!(traits[0].evidence[0].quote, "short bullet lists, no essays");

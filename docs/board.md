@@ -125,8 +125,11 @@ The conversation with Chat, with everything that waits on the user in it, and th
   conversation: every item of the inbox is one entity of Lucia's in it.
   - *A decision she asked for* (with choices, or a question in words) is the bubble of the turn that asked it and
     nothing else. While it waits, its header carries a small *待你处理* mark with the capsule's orange dot and a quiet
-    *忽略* (Dismiss) at its end; its choices are the cards beneath its words. Choosing an answer, sending a reply addressed to that turn, or
-    pressing *忽略* clears its mark and removes one from the count. Other decisions stay in the inbox and
+    *忽略* (Dismiss) at its end. Its choices are the cards beneath its words. The mark clears and the count goes
+    down when Chat finishes the addressed reply, the Principal accepts the work, or the board saves a dismissal. A failed save leaves the action
+    available. A pending lookup or a failed handoff keeps the question open for a retry.
+    Submitting a draft for a closed question shows that it has ended and makes no Chat request.
+    If the dismissal history cannot be read, the inbox reports the fault until the file reads again. Other decisions stay in the inbox and
     remain reachable in the conversation beyond its recent 200 turns. The composer shows the targeted decision
     and lets the user clear it before sending an independent message.
   - *An approval, a join request, and alerts* stand at the end of the conversation, just above the box, in the
@@ -232,7 +235,12 @@ What Lucia knows and believes, read only (`/api/brain/*`):
 Economics displays NyPi-metered API spend and a count of external harness runs in the selected period (D163).
 A worker round or Principal activation counts once when it has a recorded ACP reply. The harness account handles
 its own billing. A subscription run contributes zero to NyPi's API spend. Historical Principal replies without a
-recorded execution source are excluded from the external run count.
+recorded execution source are excluded from the external run count. Each recorded Principal call also counts under
+its model at the time it ran, including a call whose harness returned no token usage.
+
+A home with no calls returns an empty bill. If a required journal cannot be read, `/api/telemetry` returns HTTP 500.
+The Principal card on `/api/now` can still show work in progress. Its `costToday` is a number in dollars when known
+and `null` while the spending records are unavailable.
 
 The first three are read from what the planes log (`/api/telemetry`), over today, 7 days, or 30 days (another range
 keeps the last numbers in view, dimmed, until its own arrive); the day's spend lives here, not in the top bar:
@@ -252,9 +260,7 @@ The System Map that was a sixth tab is gone (decision D151); `/system` and `?tab
 
 ### 2.6a Settings (`/settings`)
 
-Local harnesses lists agy, Codex and configured ACP agents with their binary, availability, and last dated
-`nypi acp check <agent>` outcome. Availability means the configured executable was found. An unchecked installation
-has no recorded protocol or sign-in evidence. Opening Settings does not start a harness.
+Local harnesses lists agy, Codex and configured ACP agents with their binary, installation state and last dated protocol or account observation. An account refusal identifies quota exhaustion, rate limits or required sign-in. Opening Settings starts a local discovery session to read the model catalog. Discovery sends no inference prompt. A successful prompt provides evidence that an account has recovered.
 
 Decision D106. *Models*: one card per part of Lucia, worded by the page from the slot the board names (decision
 D148): the planes by their own names (*Chat*, *Principal*, *Worker*), the rest by what they do (*Chat 查询*, chat's
@@ -411,9 +417,10 @@ older story's reply is read for it in one place, in core).
 `/api/activation/:id`, `/api/task/:id` (with the goal, activation, place, plan, brief, findings, rounds, steers, and
 verdicts), `/api/vault` and `/api/vault?path=…` (a note, read through the vault's own path checks),
 `/api/activity`, `/api/settings` (every model setting by its slot, with the slot it falls back to
-and from when a change holds, the models there are, who runs the Principal, and every prompt; decisions D106, D137,
+and from when a change holds, the models there are, the executor orders and models for Principal and Worker, and every prompt; decisions D106, D137,
 D148, changed by the `setModel`, `setThinking`,
-`setPrincipalRunner`, `setPrincipalFallback`, `savePrompt`, and `resetPrompt` actions). The live stream `/api/live` takes `chat=1` (a full `chat` followed by `chatTurns` carrying changed turns and removed ids) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
+`setRunnerOrder`, `setRunnerModel`, `savePrompt`, and `resetPrompt` actions). Opening Settings also reads
+`/api/settings/runners` with the same-origin `x-nypi-probe: models` header for a fresh session model catalog. The live stream `/api/live` takes `chat=1` (a full `chat` followed by `chatTurns` carrying changed turns and removed ids) and `activation=<id>` (an `activation` event, with the Principal's card, while it grows),
 besides `task=` and `watch=`. The planes' logs are files: the stream reads one when its writer says it wrote to it
 (`Report::Committed`, decisions D122, D127), and looks at them itself every 30 seconds inside the hub, or every five on
 its own, for what came without a word. `/api/chat` gives up to 200 recent turns plus any earlier unanswered, undismissed decisions and `/api/traces` at most 2,000

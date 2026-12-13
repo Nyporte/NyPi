@@ -90,6 +90,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<PathBuf>,
     },
+    /// The receiver successfully displayed the preceding admin result on this connection.
+    NoticesDisplayed,
+    /// Start showing this terminal the notices that nobody has delivered yet.
+    ReadMissedNotices,
+    /// The receiving terminal displayed this particular notice on this connection.
+    NoticeDisplayed {
+        notice: String,
+    },
     /// One of Pi's runtime commands (models, the session tree, compaction, statistics), or one
     /// this version does not know: the line as it came, which the hub reads. Neither read nor
     /// written by the derived code: `Request::read` puts every line of another type here, and a
@@ -99,7 +107,7 @@ pub enum Command {
 }
 
 /// The types of the hub's own commands: a line of any other type is `Command::Runtime`.
-const OWN: [&str; 14] = [
+const OWN: [&str; 17] = [
     "prompt",
     "steer",
     "follow_up",
@@ -114,6 +122,9 @@ const OWN: [&str; 14] = [
     "admin",
     "wechat_login",
     "wechat_notice",
+    "notices_displayed",
+    "read_missed_notices",
+    "notice_displayed",
 ];
 
 impl Command {
@@ -134,6 +145,9 @@ impl Command {
             Command::WechatLogin => "wechat_login",
             Command::WechatNotice { .. } => "wechat_notice",
             Command::Admin { .. } => "admin",
+            Command::NoticesDisplayed => "notices_displayed",
+            Command::ReadMissedNotices => "read_missed_notices",
+            Command::NoticeDisplayed { .. } => "notice_displayed",
             Command::Runtime(line) => line.get("type").and_then(Value::as_str).unwrap_or_default(),
         }
     }
@@ -380,6 +394,9 @@ mod tests {
             json!({ "type": "typing", "text": "a draft" }),
             json!({ "id": 1, "type": "get_state" }),
             json!({ "type": "wechat_login" }),
+            json!({ "type": "notices_displayed" }),
+            json!({ "type": "read_missed_notices" }),
+            json!({ "type": "notice_displayed", "notice": "n-one" }),
             json!({ "type": "wechat_notice", "text":"ready" }),
             json!({ "type": "admin", "argv": ["tasks", "list"] }),
             json!({ "type": "admin", "argv": ["secrets", "set", "k"], "input": "s3cret", "cwd": "/code" }),
@@ -390,17 +407,19 @@ mod tests {
             json!({ "type": "nonsense", "anything": [1, 2] }),
             json!({ "no": "type" }),
         ];
+        let mut seen = std::collections::BTreeSet::new();
         for line in lines {
             let request = read(line.clone());
             assert_eq!(serde_json::to_value(&request).unwrap(), line, "written back as it was read");
             let own = OWN.contains(&request.command.kind());
+            if own {
+                seen.insert(request.command.kind().to_owned());
+            }
             assert_eq!(own, !matches!(request.command, Command::Runtime(_)), "{line}");
             assert_eq!(request.command.kind(), line["type"].as_str().unwrap_or_default());
         }
-        // Each of the hub's own types is read as its own variant.
-        let own: Vec<String> =
-            OWN.iter().map(|kind| read(json!({ "type": kind })).command.kind().to_string()).collect();
-        assert_eq!(own, OWN);
+        // Every owned command is exercised with its real wire fields, including required receipt ids.
+        assert_eq!(seen, OWN.iter().map(|kind| (*kind).to_owned()).collect());
     }
 
     #[test]

@@ -62,6 +62,55 @@ async fn replied(events: &mut mpsc::UnboundedReceiver<ModuleEvent>) -> String {
     }
 }
 
+/// A live native selection survives a refused session write. No prompt goes to the old model in between.
+#[tokio::test]
+async fn a_live_work_selection_is_retried_before_the_next_native_request() {
+    use nypi_ai::ThinkingLevel::{High, Low};
+    use nypi_core::config::Settings;
+    for (change_model, change_level) in [(true, false), (false, true), (true, true)] {
+        let (home, work, paths) = home_with(json!({
+            "defaultModel": "faux/faux-1", "defaultThinking": "low",
+            "reflection": {"mode": "off"}, "portrait": {"mode": "off"}
+        }));
+        let first = Model { reasoning: true, ..faux_model() };
+        let second = Model { reasoning: true, ..second_model() };
+        std::fs::write(paths.models(), serde_json::to_string(&[second]).unwrap()).unwrap();
+        let faux = FauxProvider::new(vec![FauxResponse::text("Saved.")]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = Runtime::new(RuntimeOptions {
+            cwd: work.path().into(),
+            paths: Some(paths.clone()),
+            extra_model: Some(first),
+            stream_fn: Some(noting(&faux, &seen)),
+            session: SessionMode::New,
+            ..Default::default()
+        })
+        .unwrap();
+        if change_model {
+            Settings::save_global(&paths, &["defaultModel"], json!("faux/faux-2")).unwrap();
+        }
+        if change_level {
+            Settings::save_global(&paths, &["defaultThinking"], json!("high")).unwrap();
+        }
+        let session = runtime.session_path();
+        let backup = home.path().join("saved-session");
+        std::fs::rename(&session, &backup).unwrap();
+        std::fs::create_dir(&session).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(runtime.prompt("first", &tx).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!((runtime.model().id.as_str(), runtime.thinking()), ("faux-1", Low));
+
+        // Repair only the file. The very next turn must pick up the original edit without a second save.
+        std::fs::remove_dir(&session).unwrap();
+        std::fs::rename(backup, &session).unwrap();
+        runtime.prompt("second", &tx).await.unwrap();
+        let expected = if change_model { "faux-2" } else { "faux-1" };
+        assert_eq!(*seen.lock().unwrap(), [expected]);
+        assert_eq!(runtime.thinking(), if change_level { High } else { Low });
+    }
+}
+
 #[tokio::test]
 async fn the_work_model_and_its_prompt_follow_the_settings_from_the_next_run() {
     let (_home, work, paths) =
@@ -114,7 +163,7 @@ async fn the_work_model_and_its_prompt_follow_the_settings_from_the_next_run() {
 
 #[tokio::test]
 async fn chat_and_planning_follow_the_settings_from_their_next_turn() {
-    let settings = |chat: &str, principal: Option<&str>| json!({ "sandbox": "off", "chat": { "model": chat }, "principal": { "model": principal, "enforceDisposition": "off" } });
+    let settings = |chat: &str, principal: Option<&str>| json!({ "sandbox": "off", "chat": { "model": chat }, "principal": { "runnerOrder":["native"], "model": principal, "enforceDisposition": "off" } });
     let (_home, work, paths) = home_with(settings("faux/faux-1", None));
     let chat_model = FauxProvider::answering(|_| Some(FauxResponse::text("Fine.")));
     let principal_model = FauxProvider::answering(|_| Some(FauxResponse::text("NOTHING")));
@@ -231,7 +280,7 @@ struct Seen {
 /// chat is taken at its next turn; taken out, chat is back on the work model, and follows it.
 #[tokio::test]
 async fn chat_runs_on_the_work_model_until_one_is_named_for_it() {
-    let settings = |work: &str, chat: Option<&str>| json!({ "sandbox": "off", "defaultModel": work, "chat": { "model": chat }, "principal": { "enforceDisposition": "off" } });
+    let settings = |work: &str, chat: Option<&str>| json!({ "sandbox": "off", "defaultModel": work, "chat": { "model": chat }, "principal": { "runnerOrder":["native"], "enforceDisposition": "off" } });
     let (_home, _work, paths, chat, mut events, seen) = planes_of(settings("faux/faux-1", None), None);
     let mut says = async |what: &str| {
         chat.say(what);
@@ -262,8 +311,7 @@ async fn chat_runs_on_the_work_model_until_one_is_named_for_it() {
 /// the files name another.
 #[tokio::test]
 async fn the_work_model_the_planes_fall_back_to_is_the_runtimes_own() {
-    let settings =
-        |work: &str| json!({ "sandbox": "off", "defaultModel": work, "principal": { "enforceDisposition": "off" } });
+    let settings = |work: &str| json!({ "sandbox": "off", "defaultModel": work, "principal": { "runnerOrder":["native"], "enforceDisposition": "off" } });
     let (_home, _work, paths, chat, mut events, seen) = planes_of(settings("faux/faux-1"), Some("faux/faux-2"));
     let idle = || Trigger::Idle { why: "quiet".into(), digest: "Nothing is due.".into() };
     chat.say("hello");

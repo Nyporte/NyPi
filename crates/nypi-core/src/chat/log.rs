@@ -23,6 +23,9 @@ const LOGGED_OUTPUT_CHARS: usize = 2000;
 #[serde(rename_all = "camelCase")]
 pub struct UserInput {
     pub reply_to: Option<String>,
+    /// This answer still needs a completed lookup or an accepted Principal handoff.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// One turn of chat's, as `chat/turns.jsonl` keeps it (decision D84).
@@ -103,12 +106,20 @@ pub struct SignalFired {
 /// Chat's causal links are indexed as each complete canonical turn arrives.
 #[derive(Clone, Default)]
 pub struct TurnKeys {
+    /// First recorded handoff for a decision, including activations accepted by an older hub.
+    decisions_handed: HashMap<String, usize>,
     pub turn_index: HashMap<String, usize>,
     pub(crate) signalled: HashMap<String, usize>,
     pub(crate) times: BTreeMap<i64, Vec<usize>>,
     pub(crate) traces: HashMap<String, Vec<usize>>,
     pub(crate) legacy: BTreeMap<i64, Vec<usize>>,
     pub(crate) legacy_stimuli: Vec<usize>,
+}
+
+/// How a queued stimulus already on record should settle after an interrupted acknowledgement.
+pub(super) enum RecordedStimulus {
+    Quiet,
+    Tell(String),
 }
 
 /// Chat's records and the positions of unanswered decisions, folded together. A refresh
@@ -134,17 +145,15 @@ impl ChatLog {
         if turn.origin == "principalStimulus"
             && !turn.skipped
             && !turn.reply_text.trim().is_empty()
-            && turn
-                .stimulus
-                .as_ref()
-                .is_some_and(|s| !s.choices.is_empty() || s.ask_user.as_ref().is_some_and(|q| !q.trim().is_empty()))
+            && turn.stimulus.as_ref().is_some_and(Stimulus::asks_user)
         {
             self.open.insert(turn.turn_id.clone(), self.records.len());
-        } else if turn.origin == "userSay"
-            && (turn.user_text.as_ref().is_some_and(|s| !s.trim().is_empty()) || !turn.user_attachments.is_empty())
+        } else if (turn.origin == "userSay"
+            && (turn.user_text.as_ref().is_some_and(|s| !s.trim().is_empty()) || !turn.user_attachments.is_empty()))
+            || (turn.origin == "chatLookup" && turn.input.is_some())
         {
             match &turn.input {
-                Some(UserInput { reply_to: Some(id) }) => {
+                Some(UserInput { reply_to: Some(id), pending: false }) => {
                     self.open.remove(id);
                 }
                 Some(_) => {}
@@ -153,6 +162,21 @@ impl ChatLog {
         }
         let pos = self.records.len();
         let keys = Arc::make_mut(&mut self.keys);
+        if !turn.signals_fired.is_empty() {
+            // A lookup hands up the request of its parent, which owns the decision target.
+            let input = match turn.origin.as_str() {
+                "userSay" => Some(&turn),
+                "chatLookup" => turn
+                    .parent_turn_id
+                    .as_ref()
+                    .and_then(|id| keys.turn_index.get(id))
+                    .and_then(|&i| self.records.get(i)),
+                _ => None,
+            };
+            if let Some(target) = input.and_then(|t| t.input.as_ref()).and_then(|i| i.reply_to.as_ref()) {
+                keys.decisions_handed.entry(target.clone()).or_insert(pos);
+            }
+        }
         keys.turn_index.insert(turn.turn_id.clone(), pos);
         keys.times.entry(crate::read_model::traces::turn_end(&turn)).or_default().push(pos);
         if let Some(trace) = &turn.trace_id {
@@ -167,6 +191,29 @@ impl ChatLog {
             keys.signalled.entry(signal.activation_id.clone()).or_insert(pos);
         }
         Arc::make_mut(&mut self.records).push(turn);
+    }
+
+    /// Recover the first successful handoff even when its activation predates stable decision ids.
+    pub(super) fn decision_receipt(&self, target: &str) -> Option<(String, SignalFired)> {
+        let turn = self.records.get(*self.keys.decisions_handed.get(target)?)?;
+        let trace = turn.trace_id.as_ref().or(turn.parent_turn_id.as_ref()).unwrap_or(&turn.turn_id);
+        Some((trace.clone(), turn.signals_fired.first()?.clone()))
+    }
+
+    /// Whether an addressed reply still has an unanswered question in the conversation.
+    pub fn decision_open(&self, id: &str) -> bool {
+        self.open.contains_key(id)
+    }
+
+    /// Recover the original words from the indexed turn, respecting a decision already answered.
+    pub(super) fn recorded_stimulus(&self, id: &str) -> Option<RecordedStimulus> {
+        let turn = self.records.get(*self.keys.turn_index.get(id)?)?;
+        let stimulus = turn.stimulus.as_ref()?;
+        Some(if turn.skipped || (stimulus.asks_user() && !self.decision_open(id)) {
+            RecordedStimulus::Quiet
+        } else {
+            RecordedStimulus::Tell(turn.reply_text.clone())
+        })
     }
 
     /// Open questions in conversation order, plus a recent tail when requested.
@@ -193,6 +240,11 @@ pub fn turn_log(paths: &crate::config::Paths) -> crate::jsonl::Folded<ChatLog> {
 /// itself (jsonl.rs).
 pub fn turns(paths: &crate::config::Paths) -> std::sync::Arc<Vec<TurnRecord>> {
     turn_log(paths).last_good(ChatLog::snapshot)
+}
+
+/// Billing readers must distinguish a quiet home from a turn log they could not read.
+pub fn try_turns(paths: &crate::config::Paths) -> std::io::Result<std::sync::Arc<Vec<TurnRecord>>> {
+    turn_log(paths).read(ChatLog::snapshot)
 }
 
 /// Every turn of the log, oldest first, as a copy to keep.
@@ -259,14 +311,18 @@ impl TurnRecord {
 /// Append `record` to the turn log of `paths`, scrubbed, and tell the board it is there.
 /// The record is scrubbed as a value, before it is JSON text: in the text a secret holding a
 /// newline or a quote is escaped and no longer matches.
-pub(super) fn append(paths: &crate::config::Paths, scrubber: &nypi_vault::secrets::LiveScrubber, record: &TurnRecord) {
-    let Ok(mut clean) = serde_json::to_value(record) else { return };
+pub(super) fn append(
+    paths: &crate::config::Paths,
+    scrubber: &nypi_vault::secrets::LiveScrubber,
+    record: &TurnRecord,
+) -> std::io::Result<()> {
+    let mut clean = serde_json::to_value(record)?;
     scrubber.scrub_value(&mut clean);
     let turns = paths.chat_turns();
-    if crate::jsonl::append(&turns, &clean).is_ok() {
-        // The turn's id says which trace moved (decision D127).
-        crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, vec![record.turn_id.clone()]);
-    }
+    crate::jsonl::append(&turns, &clean)?;
+    // The turn's id says which trace moved (decision D127).
+    crate::board_link::committed(&turns, crate::board_link::CommittedLog::ChatTurn, vec![record.turn_id.clone()]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -296,6 +352,35 @@ mod tests {
         assert_eq!(record.tool_calls[0].output_excerpt, "Stopped: the read took too long.");
     }
 
+    /// Older hubs used random activation ids. A lookup's first accepted reply belongs to its parent input.
+    #[test]
+    fn decision_receipts_recover_direct_and_lookup_handoffs_from_older_turns() {
+        let mut log = ChatLog::default();
+        let input = |id: &str, target: &str| TurnRecord {
+            turn_id: id.into(),
+            origin: "userSay".into(),
+            input: Some(UserInput { reply_to: Some(target.into()), pending: false }),
+            ..Default::default()
+        };
+        let signal = |id: &str| vec![SignalFired { activation_id: id.into(), ..Default::default() }];
+        log.push(TurnRecord { signals_fired: signal("a-old-first"), ..input("c-one", "q-one") });
+        log.push(input("c-two", "q-two"));
+        assert!(log.decision_receipt("q-two").is_none());
+        log.push(TurnRecord {
+            turn_id: "c-lookup".into(),
+            origin: "chatLookup".into(),
+            parent_turn_id: Some("c-two".into()),
+            signals_fired: signal("a-old-lookup"),
+            ..Default::default()
+        });
+        log.push(TurnRecord { signals_fired: signal("a-later"), ..input("c-three", "q-one") });
+        for (target, trace, activation) in [("q-one", "c-one", "a-old-first"), ("q-two", "c-two", "a-old-lookup")] {
+            let (recorded_trace, fired) = log.decision_receipt(target).unwrap();
+            assert_eq!(recorded_trace, trace);
+            assert_eq!(fired.activation_id, activation);
+        }
+    }
+
     /// A secret that JSON text escapes (a newline, a quote, a backslash, a tab) is still taken
     /// out of a turn, and the line still reads.
     #[test]
@@ -312,7 +397,7 @@ mod tests {
             reply_text: format!("got {pem}"),
             ..Default::default()
         };
-        append(&paths, &scrubber, &record);
+        append(&paths, &scrubber, &record).unwrap();
         let text = std::fs::read_to_string(paths.chat_turns()).unwrap();
         assert!(!text.contains("Qx7") && !text.contains("Kp3"), "{text}");
         let back: TurnRecord = serde_json::from_str(text.lines().next().unwrap()).expect("the line still reads");
@@ -347,7 +432,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        append(&paths, &scrubber, &record);
+        append(&paths, &scrubber, &record).unwrap();
         let text = std::fs::read_to_string(paths.chat_turns()).unwrap();
         assert!(!text.contains("tok-4f9a"), "{text}");
         let back: TurnRecord = serde_json::from_str(text.lines().next().unwrap()).unwrap();

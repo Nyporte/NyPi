@@ -73,8 +73,12 @@ nypi hub up                  # keep Lucia running, with the board, as a service
 ```
 
 With Codex installed and signed in, `nypi acp check codex` checks a session, a streamed reply, and access to the
-task's Fabric tools. Set `tasks.defaultRunner` or `principal.runner` to `"codex"` in your settings to use it
-for workers or the Principal. Board Settings shows the latest check and Health shows external harness usage.
+task's Fabric tools. In Board Settings, order the executors independently for Principal and Worker and
+choose a model for each. For example, `["agy", "codex"]` under `principal.runnerOrder` or `tasks.runnerOrder`
+tries agy first and excludes native execution for that role. Add `"native"` to allow NyPi’s own loop.
+Text `nypi -p` goes through Chat. JSON mode and `nypi rpc` run the selected direct Worker model.
+A quota, rate limit or sign-in refusal on a fresh prompt moves eligible work to the next executor. The hub shows the reason on Overview, cools down that harness on its device, and keeps work with uncertain effects from being replayed. Each settings visit opens local harness sessions to discover models without sending a prompt. Health
+shows external harness usage. See [executor settings](docs/usage.md#coding-agents) for the full configuration.
 
 A second machine on the same network joins the hub, and shows a code you confirm on the hub:
 

@@ -251,6 +251,9 @@ async fn a_node_at_home_links_directly_and_one_away_moves_from_the_relay_to_a_di
     // A call under way on the relayed link; the direct way opens meanwhile.
     let site = tempfile::tempdir().unwrap();
     until("the node's hello", || hub.nodes.get("phone").is_some()).await;
+    // The register pins the public key from the actual TLS link, even through the relay.
+    let peer_key = nypi_node::identity::Identity::load_or_create(&away.device_key()).unwrap().fingerprint();
+    assert_eq!(hub.nodes.list().get("phone").unwrap().peer_key.as_deref(), Some(peer_key.as_str()));
     let node = hub.nodes.get("phone").unwrap();
     let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let call = Call {

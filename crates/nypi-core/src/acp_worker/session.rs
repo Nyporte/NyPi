@@ -39,9 +39,9 @@ const REFUSALS: [i64; 4] = [-32600, -32601, -32602, -32000];
 /// Send `initialize` as NyPi always does: protocol version 1, no file system or terminal of
 /// NyPi's own (the agent uses its own tools, inside NyPi's sandbox), and who the client is. The
 /// agent's answer, its version not looked at yet.
-pub(crate) async fn initialize(client: &AcpClient) -> Result<Value, String> {
+pub(crate) async fn initialize(client: &AcpClient) -> Result<Value, RequestError> {
     client
-        .request(
+        .request_with_code(
             "initialize",
             json!({
                 "protocolVersion": super::PROTOCOL_VERSION,
@@ -59,13 +59,18 @@ pub(crate) fn version_of(answer: &Value) -> u64 {
 
 /// `initialize`, and the agent `agent` speaks NyPi's version of the protocol: its answer, or why
 /// a session cannot be opened with it.
-pub(crate) async fn handshake(client: &AcpClient, agent: &str) -> Result<Value, String> {
-    let answer = initialize(client).await.map_err(|error| format!("{agent} did not start its protocol: {error}"))?;
+pub(crate) async fn handshake(client: &AcpClient, agent: &str) -> Result<Value, RequestError> {
+    let answer = initialize(client).await.map_err(|mut error| {
+        error.message = format!("{agent} did not start its protocol: {}", error.message);
+        error
+    })?;
     match version_of(&answer) {
         super::PROTOCOL_VERSION => Ok(answer),
-        version => {
-            Err(format!("{agent} speaks ACP version {version}; NyPi speaks version {}", super::PROTOCOL_VERSION))
-        }
+        version => Err(RequestError {
+            dispatch: crate::acp::Dispatch::Answered,
+            code: None,
+            message: format!("{agent} speaks ACP version {version}; NyPi speaks version {}", super::PROTOCOL_VERSION),
+        }),
     }
 }
 
@@ -111,7 +116,7 @@ fn passing(error: &RequestError) -> bool {
     let said = error.message.to_ascii_lowercase();
     let signing_in =
         ["auth", "sign in", "signed in", "log in", "logged in", "login"].iter().any(|word| said.contains(word));
-    !REFUSALS.contains(&code) && !signing_in
+    super::availability::rpc_refusal(Some(code)).is_none() && !REFUSALS.contains(&code) && !signing_in
 }
 
 /// What the settings ask of a session, and which settings asked it, for what is said when the agent
@@ -237,6 +242,31 @@ pub(crate) async fn configure(
 async fn set_option(client: &AcpClient, id: &str, option: &Value, value: &str) -> Result<Value, String> {
     let params = json!({ "sessionId": id, "configId": option["id"], "value": value });
     client.request("session/set_config_option", params).await
+}
+
+/// Return the same model ids that session configuration can select, without prompting the agent.
+pub(super) async fn discover_models(
+    client: &AcpClient,
+    name: &str,
+    cwd: &std::path::Path,
+) -> Result<Vec<String>, RequestError> {
+    handshake(client, name).await?;
+    let opened = new_session(client, json!({"cwd": cwd, "mcpServers": []})).await?;
+    if opened.answer["sessionId"].as_str().filter(|id| !id.is_empty()).is_none() {
+        return Err(RequestError {
+            dispatch: crate::acp::Dispatch::Answered,
+            code: None,
+            message: "harness opened a session without an id".into(),
+        });
+    }
+    let offer = Offer::of(&opened.answer);
+    let mut ids = offer.option("model").map(offered).unwrap_or_default();
+    for id in offer.available {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 /// What the session offers and is set to, as far as it is known.
@@ -438,10 +468,10 @@ mod tests {
 
         let (client, _) = played(|_, _| Reply::Result(json!({ "protocolVersion": 2 })));
         let refused = handshake(&client, "agy").await.unwrap_err();
-        assert_eq!(refused, "agy speaks ACP version 2; NyPi speaks version 1");
+        assert_eq!(refused.message, "agy speaks ACP version 2; NyPi speaks version 1");
         let (client, _) = played(|_, _| Reply::Error(-32603, "no"));
         let failed = handshake(&client, "agy").await.unwrap_err();
-        assert_eq!(failed, "agy did not start its protocol: no");
+        assert_eq!(failed.message, "agy did not start its protocol: no");
     }
 
     #[tokio::test]
@@ -521,6 +551,26 @@ mod tests {
                   "options": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }, { "value": "xhigh" }] },
             ],
         })
+    }
+
+    /// Two settings visits each open a fresh session and only request metadata.
+    #[tokio::test]
+    async fn discovery_reads_fresh_session_models_without_inference() {
+        for last in ["first-visit", "second-visit"] {
+            let (client, heard) = played(move |method, params| match method {
+                "initialize" => Reply::Result(json!({"protocolVersion": 1})),
+                "session/new" => {
+                    assert_eq!(params["mcpServers"], json!([]));
+                    let mut answer = agy_session();
+                    answer["models"]["availableModels"] = json!([{"modelId":"gemini-4-neon"},{"modelId":last}]);
+                    Reply::Result(answer)
+                }
+                _ => panic!("unexpected discovery request {method}"),
+            });
+            let ids = discover_models(&client, "test", std::path::Path::new("/")).await.unwrap();
+            assert_eq!(ids, ["gemini-4-neon", "gemini-3.8-flash", last]);
+            assert_eq!(heard.lock().unwrap().len(), 2);
+        }
     }
 
     fn agy() -> (AcpClient, Heard) {

@@ -1,12 +1,7 @@
-//! What each activation runs on: the ACP agent the settings name (`principal.runner`), or NyPi's
-//! own loop, and what happens when the agent fails. The choice is read from the settings at the
-//! start of every activation. An agent that failed is left alone for a while (`Standing`), so an
-//! outage costs one activation its wait and not every one; the first activation after that tries
-//! it again. An activation the agent dropped goes on in NyPi's own loop: from the start before prompt dispatch,
-//! otherwise from the transcript, so nothing is done twice. One that has moved
-//! there stays there.
+//! The Principal takes a snapshot of its executor order for each activation. Independent
+//! harness outages cool down independently. Suspended sessions retain their activation's order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,57 +37,51 @@ pub struct AcpSource {
 pub(super) struct Standing {
     /// What the last activation ran on (`agy/<model>`, or NyPi's own `provider/id`).
     pub(super) on: String,
-    agent: String,
-    /// Failures in a row.
-    failures: u32,
-    failed: Option<(Instant, String)>,
+    /// Consecutive failures are counted independently for each harness.
+    outages: HashMap<String, Outage>,
+}
+
+struct Outage {
+    count: u32,
+    at: Instant,
+    why: String,
 }
 
 impl Standing {
-    /// How much longer `agent` is left alone, with a first pause of `base`.
+    /// Exponential cooldown is per executor. The final route is always eligible.
     fn pause_left(&self, agent: &str, base: Duration, now: Instant) -> Option<Duration> {
-        let (at, _) = self.failed.as_ref().filter(|_| self.agent == agent)?;
-        let doubled = base.saturating_mul(1 << self.failures.saturating_sub(1).min(16));
-        let until = *at + doubled.min(LONGEST_PAUSE.max(base));
-        until.checked_duration_since(now).filter(|left| !left.is_zero())
+        let outage = self.outages.get(agent)?;
+        let doubled = base.saturating_mul(1 << outage.count.saturating_sub(1).min(16));
+        let delay = doubled.min(LONGEST_PAUSE.max(base));
+        delay.checked_sub(now.saturating_duration_since(outage.at)).filter(|left| !left.is_zero())
     }
 
-    /// `agent` failed. True when it was doing well before.
-    fn failed(&mut self, agent: &str, why: String, now: Instant) -> bool {
-        if self.agent != agent {
-            (self.agent, self.failures) = (agent.to_string(), 0);
-        }
-        self.failures = self.failures.saturating_add(1);
-        self.failed = Some((now, why));
-        self.failures == 1
+    /// Record a failure and return the consecutive count used in the audit entry.
+    fn failed(&mut self, agent: &str, why: String, now: Instant) -> u32 {
+        let count = self.outages.get(agent).map_or(1, |old| old.count.saturating_add(1));
+        self.outages.insert(agent.into(), Outage { count, at: now, why });
+        count
     }
 
-    /// What the last activation ran on, with the agent's failures in a row when it has some
-    /// (decision D144): `agy/<model>`, or `provider/model (agy failed 2 time(s) in a row: …)`
-    /// when NyPi's own loop took over. None before the first activation.
+    /// Report the last active model with the most recent unresolved outage.
     pub(super) fn runs_on(&self) -> Option<String> {
         if self.on.is_empty() {
             return None;
         }
-        Some(match &self.failed {
-            Some((_, why)) if self.failures > 0 => format!(
-                "{} ({} failed {} time(s) in a row: {})",
+        Some(match self.outages.iter().max_by_key(|(_, outage)| outage.at) {
+            Some((agent, outage)) => format!(
+                "{} ({agent} failed {} time(s) in a row: {})",
                 self.on,
-                self.agent,
-                self.failures,
-                one_line(why, 160)
+                outage.count,
+                one_line(&outage.why, 160)
             ),
-            _ => self.on.clone(),
+            None => self.on.clone(),
         })
     }
 
-    /// `agent` did its work. True when it had failed before.
+    /// A success ends only this harness's outage.
     fn worked(&mut self, agent: &str) -> bool {
-        let recovered = self.agent == agent && self.failures > 0;
-        if recovered {
-            (self.failures, self.failed) = (0, None);
-        }
-        recovered
+        self.outages.remove(agent).is_some()
     }
 }
 
@@ -105,17 +94,18 @@ pub(super) fn describe(standing: &Mutex<Standing>, settings: &Settings) -> Strin
         return format!("NyPi's own loop ({on})");
     };
     let base = Duration::from_secs(principal.fallback_cooldown_seconds);
-    let failed = standing.failed.as_ref().filter(|_| standing.agent == agent).map(|(_, why)| why);
-    let Some(why) = failed else { return format!("{agent}, no failure since its last success ({on})") };
-    let left = standing.pause_left(&agent, base, Instant::now()).filter(|_| principal.fallback_to_native);
+    let Some(outage) = standing.outages.get(&agent) else {
+        return format!("{agent}, no failure since its last success ({on})");
+    };
+    let left = standing.pause_left(&agent, base, Instant::now()).filter(|_| principal.order(&settings.tasks).len() > 1);
     let next = match left {
         Some(left) => format!(
-            "in cooldown: NyPi's own loop takes activations over, and {agent} is tried again in {} s",
+            "in cooldown: the next configured executor takes activations over, and {agent} is tried again in {} s",
             left.as_secs().max(1)
         ),
         None => format!("{agent} is tried again at the next activation"),
     };
-    format!("{agent} failed {} time(s) in a row ({why}); {next} ({on})", standing.failures)
+    format!("{agent} failed {} time(s) in a row ({}); {next} ({on})", outage.count, outage.why)
 }
 
 /// What an activation runs on.
@@ -126,67 +116,24 @@ pub(super) enum Engine {
 
 pub(super) struct Acp {
     pub(super) plan: Plan,
-    /// NyPi's own loop takes over when the agent fails.
+    /// At least one later executor can take over an eligible failure.
     pub(super) fallback: bool,
 }
 
 impl Runner {
-    /// What `activation` runs on, as the settings say now. `agent` holds its transcript. An
-    /// activation that goes to NyPi's own loop stays there, and lets its session go.
-    pub(super) fn engine(&mut self, activation: &mut Activation, agent: &mut Agent) -> Engine {
-        let settings = self.parts.live.as_ref().map(|live| live.settings().settings());
-        let engine = settings.and_then(|settings| self.acp_engine(activation, agent, &settings));
-        match engine {
-            Some(acp) => Engine::Acp(Box::new(acp)),
-            None => {
-                self.go_native(activation, agent);
-                Engine::Native
-            }
-        }
-    }
-
-    /// From here on `activation` is NyPi's own loop's: its transcript is made one that reads there.
-    pub(super) fn go_native(&self, activation: &mut Activation, agent: &mut Agent) {
-        activation.native = true;
-        activation.acp = None;
-        super::acp::readable_by_native(&mut agent.messages);
-    }
-
-    fn acp_engine(&mut self, activation: &Activation, agent: &Agent, settings: &Settings) -> Option<Acp> {
+    /// Snapshot every candidate at admission. A suspended activation keeps the remaining list,
+    /// including its current session, even if the settings page has since changed.
+    pub(super) fn engines(&mut self, activation: &Activation, agent: &Agent) -> std::collections::VecDeque<Engine> {
+        use crate::config::WorkerRunner;
+        let Some(live) = &self.parts.live else { return Default::default() };
+        let settings = live.settings().settings();
         let principal = &settings.principal;
-        let named = principal.runner_for(&settings.tasks);
-        let source = self.parts.acp.as_ref()?;
-        let Some(name) = named else {
-            // Turned off: the program does not stay behind.
-            if let Some(warm) = self.warm.as_mut() {
-                warm.let_go();
-            }
-            return None;
-        };
-        // A scripted test model never starts a real agent.
-        if activation.native || (!source.given && agent.config.model.api == nypi_ai::Api::Faux) {
-            return None;
-        }
-        match &activation.acp {
-            Some(session) if session.agent() != name => return None,
-            // Only a request nothing was done about yet can be given to a new session.
-            None if !agent.messages.iter().all(|message| matches!(message, Message::User(_))) => return None,
-            _ => {}
-        }
+        let order = principal.order(&settings.tasks);
+        let source = self.parts.acp.as_ref();
+        let thinking =
+            live.settings().thinking_of(crate::live_settings::SlotId::Principal).unwrap_or(ThinkingLevel::High);
         let base = Duration::from_secs(principal.fallback_cooldown_seconds);
-        let fallback = principal.fallback_to_native;
-        if activation.acp.is_none()
-            && fallback
-            && self.standing.lock().unwrap().pause_left(&name, base, Instant::now()).is_some()
-        {
-            return None;
-        }
-        let profile = settings.tasks.acp_agent(&name).cloned().unwrap_or_default();
-        let thinking = self
-            .parts
-            .live
-            .as_ref()
-            .and_then(|live| live.settings().thinking_of(crate::live_settings::SlotId::Principal));
+        let mut engines = std::collections::VecDeque::new();
         // ACP runs on the hub machine. A remote folder can have the same spelling here.
         let cwd = activation
             .trigger
@@ -199,20 +146,81 @@ impl Runner {
                     && self.parts.inspector.refused_unasked_at(None, "edit", &json!({"path":path}), &[]).is_none()
             })
             .unwrap_or_else(|| self.parts.cwd.clone());
-        let plan = Plan {
-            cwd,
-            inspector: self.parts.inspector.clone(),
-            logs: self.logs.clone(),
-            activation: activation.id.clone(),
-            agent: name,
-            startup: Duration::from_secs(profile.startup_timeout_seconds.max(1)),
-            // A connection given in memory has no profile to say otherwise.
-            transport: if source.given { nypi_node::proto::FabricTransport::Http } else { profile.mcp_transport },
-            model: principal.acp_model.clone(),
-            thinking: thinking.unwrap_or(ThinkingLevel::High),
-            tools: agent.config.tools.iter().map(|tool| tool.definition()).collect(),
-        };
-        Some(Acp { plan, fallback })
+        for (index, runner) in order.iter().enumerate() {
+            let WorkerRunner::Acp(name) = runner else {
+                engines.push_back(Engine::Native);
+                continue;
+            };
+            let fallback = index + 1 < order.len();
+            let observation = live.settings().outages.observation(None, name);
+            if source.is_none() || observation.as_ref().is_some_and(|o| o.cooling(principal.fallback_cooldown_seconds))
+            {
+                continue;
+            }
+            if fallback {
+                let mut standing = self.standing.lock().unwrap();
+                // A newer successful self-check can also retire this process's older backoff.
+                if let Some(served) = observation.as_ref().and_then(|o| o.served_at())
+                    && standing.outages.get(name).is_some_and(|outage| outage.at < served)
+                {
+                    standing.worked(name);
+                }
+                if standing.pause_left(name, base, Instant::now()).is_some() {
+                    continue;
+                }
+            }
+            // A warm program can outlive a user edit. Check eligibility before reusing it,
+            // just as a cold launch checks its profile on the hub device.
+            let Some(profile) = settings.tasks.acp_agent(name).filter(|profile| profile.enabled) else { continue };
+            let plan = Plan {
+                native_admitted: order[index + 1..].contains(&WorkerRunner::Native),
+                cwd: cwd.clone(),
+                inspector: self.parts.inspector.clone(),
+                logs: self.logs.clone(),
+                activation: activation.id.clone(),
+                agent: name.clone(),
+                startup: Duration::from_secs(profile.startup_timeout_seconds.max(1)),
+                transport: if source.is_some_and(|source| source.given) {
+                    nypi_node::proto::FabricTransport::Http
+                } else {
+                    profile.mcp_transport
+                },
+                model: principal.model_for(name, &settings.tasks),
+                thinking,
+                tools: agent.config.tools.iter().map(|tool| tool.definition()).collect(),
+            };
+            engines.push_back(Engine::Acp(Box::new(Acp { plan, fallback })));
+        }
+        if matches!(engines.front(), Some(Engine::Native))
+            && let Some(warm) = &mut self.warm
+        {
+            warm.let_go();
+        }
+        engines
+    }
+
+    /// A fallback starts a new executor. Preserve this activation's admitted order and skip
+    /// candidates that the user removed while an earlier executor was running or opening.
+    pub(super) fn advance_executor(&self, engines: &mut std::collections::VecDeque<Engine>) {
+        use crate::config::WorkerRunner;
+        engines.pop_front();
+        let Some(live) = &self.parts.live else { return };
+        let settings = live.settings().settings();
+        let allowed = settings.principal.order(&settings.tasks);
+        while let Some(next) = engines.front() {
+            let eligible = match next {
+                Engine::Native => allowed.contains(&WorkerRunner::Native),
+                Engine::Acp(acp) => {
+                    let name = &acp.plan.agent;
+                    allowed.contains(&WorkerRunner::Acp(name.clone()))
+                        && settings.tasks.acp_agent(name).is_some_and(|profile| profile.enabled)
+                }
+            };
+            if eligible {
+                break;
+            }
+            engines.pop_front();
+        }
     }
 
     /// Open `activation`'s session, taking wakes meanwhile. None when the user's signal suspended
@@ -285,33 +293,55 @@ impl Runner {
     }
 
     /// The agent did what it was asked: an outage is over.
+    pub(super) fn account_state(
+        &self,
+        agent: &str,
+        why: Option<nypi_node::proto::HarnessUnavailable>,
+        next: Option<&Engine>,
+    ) {
+        if let Some(live) = &self.parts.live {
+            live.settings().outages.observe(
+                None,
+                agent,
+                why,
+                next.map(|engine| match engine {
+                    Engine::Native => "native",
+                    Engine::Acp(acp) => acp.plan.agent.as_str(),
+                }),
+                &self.parts.inspector,
+            );
+        }
+    }
+
     pub(super) fn agent_worked(&mut self, agent: &str) {
         if self.standing.lock().unwrap().worked(agent) {
             self.note(json!({ "acpRecovered": { "agent": agent } }));
-            self.say(AlertLevel::Notice, format!("The Principal runs on {agent} again."));
+            if !self.parts.live.as_ref().is_some_and(|live| live.settings().outages.reported(None, agent)) {
+                self.say(AlertLevel::Notice, format!("The Principal runs on {agent} again."));
+            }
         }
     }
 
     /// Record this activation's failure. New activations observe the cooldown; sessions that
     /// were suspended in the same live process keep their own turn histories.
-    pub(super) fn agent_failed(&mut self, acp: &Acp, activation: &Activation, native: &str, why: &str) {
+    pub(super) fn agent_failed(&mut self, acp: &Acp, activation: &Activation, why: &str) {
         let agent = &acp.plan.agent;
         let why = one_line(&self.logs.scrubber.scrub(why), WHY_CHARS);
         // Session failures leave the other activations on their own sessions. Open checks transport liveness.
         let (mut failures, mut first) = (0, false);
         if acp.fallback {
             let mut standing = self.standing.lock().unwrap();
-            first = standing.failed(agent, why.clone(), Instant::now());
-            failures = standing.failures;
+            failures = standing.failed(agent, why.clone(), Instant::now());
+            first = failures == 1;
         }
         self.note(json!({ "acpFailed": {
             "agent": agent, "activation": activation.id, "traceId": activation.trace_id, "error": why,
             "fallback": acp.fallback, "failures": failures,
         }}));
-        if first {
+        if first && !self.parts.live.as_ref().is_some_and(|live| live.settings().outages.reported(None, agent)) {
             self.say(
                 AlertLevel::Warning,
-                format!("The Principal goes on with NyPi's own model ({native}) for now: {agent} failed ({why})."),
+                format!("The Principal will try the next configured executor: {agent} failed ({why})."),
             );
         }
     }
@@ -379,11 +409,12 @@ mod tests {
         let mut standing = Standing::default();
         let now = Instant::now();
         assert!(standing.pause_left("agy", BASE, now).is_none());
-        assert!(standing.failed("agy", "quota".into(), now), "the first of an outage");
+        assert_eq!(standing.failed("agy", "quota".into(), now), 1, "the first of an outage");
         assert_eq!(standing.pause_left("agy", BASE, now), Some(BASE));
         assert!(standing.pause_left("agy", BASE, now + BASE).is_none(), "tried again once it is over");
         assert!(standing.pause_left("other", BASE, now).is_none(), "another agent has not failed");
-        assert!(!standing.failed("agy", "quota".into(), now));
+        assert_eq!(standing.failed("other", "signed out".into(), now), 1);
+        assert_eq!(standing.failed("agy", "quota".into(), now), 2);
         assert_eq!(standing.pause_left("agy", BASE, now), Some(2 * BASE));
         for _ in 0..80 {
             standing.failed("agy", "quota".into(), now);
@@ -391,9 +422,12 @@ mod tests {
         assert_eq!(standing.pause_left("agy", BASE, now), Some(LONGEST_PAUSE), "bounded");
         assert_eq!(standing.pause_left("agy", 2 * LONGEST_PAUSE, now), Some(2 * LONGEST_PAUSE), "the user's own");
         assert!(standing.pause_left("agy", Duration::ZERO, now).is_none(), "0 tries it every time");
+        // Every u64 accepted by settings has an answer without overflowing an absolute Instant.
+        let longest = Duration::from_secs(u64::MAX);
+        assert_eq!(standing.pause_left("agy", longest, now), Some(longest));
         assert!(standing.worked("agy"));
         assert!(!standing.worked("agy") && standing.pause_left("agy", BASE, now).is_none());
-        assert!(standing.failed("agy", "quota".into(), now));
+        assert_eq!(standing.failed("agy", "quota".into(), now), 1);
         assert_eq!(standing.pause_left("agy", BASE, now), Some(BASE), "from the start again");
     }
 }

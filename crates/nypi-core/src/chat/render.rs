@@ -216,9 +216,7 @@ fn choice_line(choice: &crate::principal::DecisionChoice) -> String {
 /// can answer, a decision with choices to pick from (decision D144), or the answer of a task
 /// nobody reviews, which comes to them nowhere else.
 pub(super) fn must_be_told(stimulus: &Stimulus) -> bool {
-    stimulus.direct.is_some()
-        || !stimulus.choices.is_empty()
-        || stimulus.ask_user.as_deref().is_some_and(|ask| !ask.trim().is_empty())
+    stimulus.direct.is_some() || stimulus.asks_user()
 }
 
 /// What chat read in a turn, in brief, for the Principal.

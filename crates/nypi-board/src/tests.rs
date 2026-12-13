@@ -245,7 +245,7 @@ async fn the_planes_are_shown_step_by_step_and_linked() {
     let paths = Paths { home: home.path().to_path_buf() };
     std::fs::write(
         home.path().join("settings.json"),
-        json!({ "chat": { "model": "faux/faux-1", "review": "always" }, "sandbox": "off" }).to_string(),
+        json!({ "principal":{"runnerOrder":["native"]}, "tasks":{"runnerOrder":["native"]}, "chat": { "model": "faux/faux-1", "review": "always" }, "sandbox": "off" }).to_string(),
     )
     .unwrap();
     let store = nypi_vault::secrets::SecretStore::open(home.path()).unwrap();
@@ -852,6 +852,73 @@ async fn looking_through_the_entry_asks_nothing_and_the_button_asks_once() {
     assert_eq!(public_request(&board, &with("GET /api/now HTTP/1.1")).await.0, 200);
 }
 
+/// D205: choosing paid native execution for Worker does not also choose it for a legacy
+/// automatic Principal. Its model remains in the original harness's namespace after reload.
+#[tokio::test]
+async fn a_worker_order_does_not_move_a_legacy_principal_or_its_model() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let legacy = json!({
+        "tasks": { "defaultRunner": "codex" },
+        "principal": { "runner": "auto", "acpModel": "codex-fixture", "fallbackToNative": false }
+    });
+    std::fs::write(paths.settings(), legacy.to_string()).unwrap();
+    let client = start_board(home.path()).await;
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap();
+    let before: Value = client.json("/api/settings").await;
+    assert_eq!(before["principal"]["order"], json!(["codex"]));
+    assert_eq!(before["principal"]["models"]["codex"], "codex-fixture");
+
+    let change = json!({ "action": "setRunnerOrder", "role": "worker", "expectedOrder": ["codex"], "order": ["native", "codex"] });
+    assert_eq!(client.act(csrf, change).await["ok"], true);
+    let after: Value = client.json("/api/settings").await;
+    assert_eq!(after["worker"]["order"], json!(["native", "codex"]));
+    assert_eq!(after["principal"], before["principal"]);
+}
+
+/// The actual telemetry endpoint must count a worker answer and its independently billed
+/// post-task reflection, even when both model requests use the same provider and model.
+#[tokio::test]
+async fn telemetry_counts_paid_background_calls_and_their_reported_usage() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    std::fs::write(paths.settings(), json!({"reflection":{"mode":"always"}}).to_string()).unwrap();
+    let provider = FauxProvider::new(vec![
+        FauxResponse::text("Done: checked."),
+        FauxResponse::text(r#"{"lessons":["Keep the receipt"],"skill_proposals":[]}"#),
+    ]);
+    let mut model = faux_model();
+    model.cost.input = 10.0;
+    model.cost.output = 20.0;
+    let board = start_board(home.path()).await;
+    let mut run = Runtime::new(RuntimeOptions {
+        paths: Some(paths.clone()),
+        cwd: work.path().into(),
+        model: Some(model.reference()),
+        extra_model: Some(model),
+        stream_fn: Some(provider.stream_fn()),
+        session: SessionMode::New,
+        ..Default::default()
+    })
+    .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let result = run.prompt("Check the receipt", &sink).await.unwrap();
+    assert_eq!(result.answer, "Done: checked.");
+    run.wait_reflections(Duration::from_secs(5)).await;
+    assert_eq!(provider.requests().len(), 2);
+    let telemetry: Value = board.json("/api/telemetry?days=1").await;
+    let rows = telemetry["byModel"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["model"] == "faux/faux-1").unwrap();
+    assert_eq!(row["calls"], 2, "both model requests were made: {row}");
+    assert_eq!((row["inputTokens"].as_u64(), row["outputTokens"].as_u64()), (Some(20), Some(10)));
+    let billed = 2.0 * (10.0 * 10.0 + 5.0 * 20.0) / 1_000_000.0;
+    assert!((row["cost"].as_f64().unwrap() - billed).abs() < 1e-9);
+    let service = &telemetry["byService"][0];
+    assert_eq!((&service["service"], &service["calls"]), (&json!("reflection"), &json!(1)));
+    assert!((telemetry["daily"][0]["serviceCost"].as_f64().unwrap() - billed / 2.0).abs() < 1e-9);
+}
+
 /// The Settings page (decision D106): every model setting and prompt is served, scrubbed like
 /// every answer; the actions change only what they name, and refuse what is not a setting.
 #[tokio::test]
@@ -864,6 +931,17 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     let hello: Value = client.json("/api/hello").await;
     let csrf = hello["csrf"].as_str().unwrap().to_string();
 
+    // An ordinary GET cannot launch a probe. Disabled local harnesses return a typed
+    // diagnostic to a same-origin probe without looking up any real program or credentials.
+    let endpoint = "/api/settings/runners";
+    assert_eq!(client.get(endpoint).send().await.unwrap().status().as_u16(), 403);
+    for name in ["agy", "codex"] {
+        nypi_core::config::Settings::save_global(&paths, &["tasks", name, "enabled"], json!(false)).unwrap();
+    }
+    let result = client.get(endpoint).header("x-nypi-probe", "models").send().await.unwrap();
+    let catalog: Value = result.json().await.unwrap();
+    assert_eq!(catalog["agents"]["agy"]["state"], "unavailable");
+    assert_eq!(catalog["agents"]["codex"]["state"], "unavailable");
     let view: nypi_board_proto::SettingsView = client.json("/api/settings").await;
     assert_eq!(view.models.len(), nypi_core::live_settings::MODEL_SLOTS.len());
     assert!(view.catalog.iter().any(|model| model.reference == "faux/faux-1"));
@@ -875,16 +953,29 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     assert_eq!(unknown["ok"], false);
     let thinking = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
     assert_eq!(thinking["ok"], true, "{thinking}");
-    assert_eq!((view.principal.runner.as_str(), view.principal.fallback_to_native), ("agy", true));
+    assert_eq!(view.principal.order, ["agy"]);
     let shown: Now = client.json("/api/now").await;
     assert_eq!(shown.planes.principal.model, "agy", "the Principal's card names what it runs on");
-    let runner = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "native" })).await;
+    let runner = client
+        .act(
+            &csrf,
+            json!({ "action": "setRunnerOrder", "role": "principal", "expectedOrder": ["agy"], "order": ["native"] }),
+        )
+        .await;
     assert_eq!(runner["ok"], true, "{runner}");
-    let nobody = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "nobody" })).await;
+    let nobody =
+        client.act(&csrf, json!({ "action": "setRunnerOrder", "role": "principal", "expectedOrder": ["native"], "order": ["nobody"] })).await;
     assert_eq!(nobody["ok"], false);
-    let forged = client.act("not-the-csrf", json!({ "action": "setPrincipalRunner", "runner": "agy" })).await;
+    let forged = client
+        .act(
+            "not-the-csrf",
+            json!({ "action": "setRunnerOrder", "role": "principal", "expectedOrder": ["native"], "order": ["agy"] }),
+        )
+        .await;
     assert_eq!(forged["ok"], false, "{forged}");
-    let fallback = client.act(&csrf, json!({ "action": "setPrincipalFallback", "enabled": false })).await;
+    let fallback = client
+        .act(&csrf, json!({ "action": "setRunnerModel", "role":"worker", "runner":"codex", "model":"worker-model" }))
+        .await;
     assert_eq!(fallback["ok"], true, "{fallback}");
     let invalid = client.act(&csrf, json!({ "action": "savePrompt", "name": "chat", "text": "Be brief." })).await;
     assert_eq!(invalid["ok"], false, "missing required placeholders must be refused");
@@ -897,8 +988,8 @@ async fn the_settings_page_reads_and_changes_models_and_prompts() {
     let view: nypi_board_proto::SettingsView = client.json("/api/settings").await;
     let chat = view.models.iter().find(|slot| slot.key == "chat.model").unwrap();
     assert_eq!((chat.model.as_deref(), chat.thinking.as_deref()), (Some("faux/faux-1"), Some("low")));
-    assert_eq!((view.principal.runner.as_str(), view.principal.agent.as_deref()), ("native", None));
-    assert!(!view.principal.fallback_to_native);
+    assert_eq!(view.principal.order, ["native"]);
+    assert_eq!(view.worker.models["codex"].as_deref(), Some("worker-model"));
     let prompt = view.prompts.iter().find(|prompt| prompt.name == "chat").unwrap();
     assert!(prompt.edited && prompt.text == custom);
     let file: Value = serde_json::from_str(&std::fs::read_to_string(paths.settings()).unwrap()).unwrap();
@@ -1774,6 +1865,52 @@ async fn a_live_stream_lets_its_viewer_go_at_once() {
     assert!(ended.is_ok(), "the stream ends with the board");
 }
 
+/// Distinguish an empty store, an unreadable existing store and a repaired store on the same board.
+#[tokio::test]
+async fn brain_and_vault_report_unreadable_stores_until_they_recover() {
+    use nypi_board_proto::{BrainSummary, SelfView};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let client = start_board(home.path()).await;
+    let summary = "/api/brain/summary";
+    let own = "/api/brain/self";
+    let vault = "/api/vault";
+    for path in [summary, own, vault] {
+        assert_eq!(client.get(path).send().await.unwrap().status(), 200, "{path} without a store");
+    }
+
+    // A regular file in place of the reflections directory fails both readers.
+    let dir = nypi_core::reflection::reflections_dir(&paths);
+    std::fs::write(&dir, "fixture").unwrap();
+    for path in [summary, own] {
+        assert_eq!(client.get(path).send().await.unwrap().status(), 500, "{path} with the wrong directory type");
+    }
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let reflection = dir.join("2026-01-01-t-one.md");
+    std::fs::write(&reflection, [0xff]).unwrap();
+    assert_eq!(client.get(own).send().await.unwrap().status(), 500);
+    std::fs::write(&reflection, "# Remember\n").unwrap();
+    let read: SelfView = client.json(own).await;
+    assert_eq!(read.reflections.len(), 1);
+
+    // A disconnected vault and a missing layout folder remain distinguishable after an earlier successful read.
+    let root = paths.vault();
+    std::os::unix::fs::symlink(home.path().join("unmounted"), &root).unwrap();
+    for path in [summary, vault] {
+        assert_eq!(client.get(path).send().await.unwrap().status(), 500, "{path} with a disconnected vault");
+    }
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let inbox = root.join("00-inbox");
+    std::fs::write(&inbox, "fixture").unwrap();
+    assert_eq!(client.get(vault).send().await.unwrap().status(), 500);
+    std::fs::remove_file(inbox).unwrap();
+    let empty: BrainSummary = client.json(summary).await;
+    assert_eq!((empty.vault_notes, empty.reflections), (0, 1));
+    assert_eq!(client.get(vault).send().await.unwrap().status(), 200);
+}
+
 /// Decision D135: a `settings.json` that is there and does not read is a 500 wherever settings
 /// have a say, never a view made of the defaults; a Save leaves the file as it was; what no
 /// setting has a say in, and a prompt's repair, still work; and the home screen and its stream go
@@ -1806,9 +1943,16 @@ async fn broken_settings_are_a_500_and_are_never_written_over() {
     assert_eq!(saved["ok"], false, "{saved}");
     let saved = client.act(&csrf, json!({ "action": "setThinking", "key": "chat.thinking", "level": "low" })).await;
     assert_eq!(saved["ok"], false, "{saved}");
-    let saved = client.act(&csrf, json!({ "action": "setPrincipalRunner", "runner": "native" })).await;
+    let saved = client
+        .act(
+            &csrf,
+            json!({ "action": "setRunnerOrder", "role": "principal", "expectedOrder": ["agy"], "order": ["native"] }),
+        )
+        .await;
     assert_eq!(saved["ok"], false, "{saved}");
-    let saved = client.act(&csrf, json!({ "action": "setPrincipalFallback", "enabled": false })).await;
+    let saved = client
+        .act(&csrf, json!({ "action": "setRunnerModel", "role":"worker", "runner":"codex", "model":"worker-model" }))
+        .await;
     assert_eq!(saved["ok"], false, "{saved}");
     assert_eq!(std::fs::read_to_string(paths.settings()).unwrap(), broken, "left as it was");
     let custom = "Be brief, {{agent_name}}, for {{user_ref}} work.";
@@ -2024,6 +2168,152 @@ async fn the_inbox_holds_the_decision_asked_in_chat_and_never_a_tasks_raw_questi
     assert!(!wire.contains("52 uncommitted"), "{wire}");
 }
 
+/// A browser may keep a reply draft after another device dismisses the question.
+#[tokio::test]
+async fn a_stale_board_reply_never_enters_the_hub_conversation() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    nypi_vault::atomic::write_private(&home.path().join("run/board.token"), TOKEN.as_bytes()).unwrap();
+    append_line(
+        &paths.chat_turns(),
+        &json!({
+            "turnId": "c-draft", "origin": "principalStimulus", "replyText": "Choose a folder.",
+            "stimulus": { "kind": "question", "askUser": "Which folder?" }
+        }),
+    );
+    let hosted = host(&paths, test_host(), true, 0).unwrap();
+    let network =
+        nypi_hub::daemon::Network { board: Some(hosted.clone()), ..nypi_hub::daemon::Network::direct_only(None) };
+    let client =
+        Client { address: format!("http://127.0.0.1:{}", hosted.port().unwrap()), http: reqwest::Client::new() };
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("Got it.")));
+    let stop = CancellationToken::new();
+    let hub = tokio::spawn(nypi_hub::daemon::serve_hub(
+        runtime(home.path(), work.path(), &model),
+        UnixListener::bind(paths.hub_socket()).unwrap(),
+        stop.clone(),
+        None,
+        None,
+        network,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hosted.board.voice().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let hello: Value = client.json("/api/hello").await;
+    let csrf = hello["csrf"].as_str().unwrap();
+    assert_eq!(client.act(csrf, json!({ "action": "acknowledge", "key": "decision:c-draft" })).await["ok"], true);
+    let stale = client.act(csrf, json!({ "action": "say", "text": "Use the old folder", "replyTo": "c-draft" })).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(stale["outcome"]["code"], "decisionClosed");
+    // The same client can send an independent request once the old draft is no longer actionable.
+    let ordinary = client.act(csrf, json!({ "action": "say", "text": "A fresh request" })).await;
+    assert_eq!(ordinary["ok"], true, "{ordinary}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let turns = nypi_core::chat::turns(&paths);
+            if turns.iter().any(|t| t.user_text.as_deref() == Some("A fresh request")) {
+                assert!(!turns.iter().any(|t| t.user_text.as_deref() == Some("Use the old folder")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(model.requests().len(), 1);
+    stop.cancel();
+    hub.await.unwrap();
+}
+
+/// A device offset must not make its stale account status appear newer than a real prompt.
+#[tokio::test]
+async fn fleet_selects_the_latest_account_evidence_in_absolute_time() {
+    use nypi_core::acp_worker::HarnessCheck;
+    use nypi_node::proto::HarnessUnavailable;
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    let _runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+    HarnessCheck::observed(&paths, "codex".into(), false, None, Some(HarnessUnavailable::Quota)).unwrap();
+    let observed = HarnessCheck::latest(&paths).unwrap().remove("codex").unwrap().at;
+    let instant = chrono::DateTime::parse_from_rfc3339(&observed).unwrap();
+    let (_, client) = hosted_board(home.path(), LOOK_HOSTED).await;
+    for (delta, offset) in [(-60, 7200), (60, -7200)] {
+        let checked = (instant + chrono::Duration::seconds(delta))
+            .with_timezone(&chrono::FixedOffset::east_opt(offset).unwrap())
+            .to_rfc3339();
+        let beat = json!({"pid":std::process::id(), "started":observed, "beat":observed, "clients":0,
+            "busy":false, "cwd":work.path(), "local":{"identity":{"name":"hub","kind":"computer","system":"test"},
+            "tools":[],"harnesses":[{"name":"codex","protocol":"acp","available":true,
+            "profile":{"installed":true,"enabled":true,"passed":true,"checkedAt":checked}}]}});
+        nypi_vault::atomic::write_private(&paths.hub_status(), &serde_json::to_vec(&beat).unwrap()).unwrap();
+        let now: Now = client.json("/api/now").await;
+        let profile = now.devices[0].harnesses[0].profile.as_ref().unwrap();
+        let expected = if delta < 0 { observed.as_str() } else { checked.as_str() };
+        assert_eq!(profile.checked_at.as_deref(), Some(expected));
+        assert_eq!(profile.unavailable.is_some(), delta < 0);
+    }
+    // A fresher launch diagnostic cannot overwrite a later, confirmed prompt refusal.
+    let earlier = (instant - chrono::Duration::seconds(60)).to_rfc3339();
+    let later = (instant + chrono::Duration::seconds(60)).to_rfc3339();
+    let beat = json!({"pid":std::process::id(),"started":observed,"beat":observed,"clients":0,
+        "busy":false,"cwd":work.path(),"local":{"identity":{"name":"hub","kind":"computer","system":"test"},
+        "tools":[],"harnesses":[{"name":"codex","protocol":"acp","available":true,
+        "profile":{"installed":true,"enabled":true,"passed":false,"checkedAt":later,"accountCheckedAt":earlier}}]}});
+    nypi_vault::atomic::write_private(&paths.hub_status(), &serde_json::to_vec(&beat).unwrap()).unwrap();
+    let now: Now = client.json("/api/now").await;
+    let profile = now.devices[0].harnesses[0].profile.as_ref().unwrap();
+    assert_eq!(profile.checked_at.as_deref(), Some(later.as_str()));
+    assert_eq!(profile.passed, Some(false));
+    assert!(profile.unavailable.is_some(), "a diagnostic failure says nothing about the account");
+}
+
+/// The board must preserve unreadable dismissal history, including across startup and repair.
+#[tokio::test]
+async fn a_failed_dismissal_keeps_its_card_and_the_previous_receipts() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    let file = acknowledged_file(&paths);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"interrupted write").unwrap();
+    for id in ["c-old", "c-new"] {
+        append_line(
+            &paths.chat_turns(),
+            &json!({
+                "turnId": id, "origin": "principalStimulus", "replyText": "Choose a folder.",
+                "stimulus": { "kind": "question", "askUser": "Which folder?" }
+            }),
+        );
+    }
+    let (_board, client) = board_looking_every(home.path(), LOOK_HOSTED).await;
+    let hello: Value = client.json("/api/hello").await;
+    let dismiss =
+        || client.act(hello["csrf"].as_str().unwrap(), json!({ "action": "acknowledge", "key": "decision:c-new" }));
+    let keys = |now: &Now| now.inbox.iter().map(InboxItem::key).collect::<Vec<_>>();
+    let failed = dismiss().await;
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"interrupted write");
+    let now: Now = client.json("/api/now").await;
+    assert_eq!(keys(&now), ["alert:acknowledgements-read"]);
+
+    // Repair the history in place while the board is serving. Preserve the earlier dismissal.
+    let history = br#"["decision:c-old"]"#;
+    std::fs::write(&file, history).unwrap();
+    client.now_until("only the unacknowledged question", |now| keys(now) == ["decision:c-new"]).await;
+    let saved = file.with_extension("saved");
+    std::fs::rename(&file, &saved).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(dismiss().await["ok"], false, "a failed write must leave the action available");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&saved, &file).unwrap();
+    assert_eq!(dismiss().await["ok"], true);
+    assert_eq!(read_acknowledged(&paths).unwrap(), ["decision:c-old", "decision:c-new"]);
+    client.now_until("both dismissals", |now| now.inbox.is_empty()).await;
+}
+
 /// Decision D135: what was acknowledged is written whole and owner-only, and of many taken out at
 /// once none is lost.
 #[test]
@@ -2041,8 +2331,8 @@ fn acknowledgements_at_once_are_all_kept() {
     let file = acknowledged_file(&paths);
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let again = Board::new(paths, test_host(), TOKEN.into(), None);
-    let kept: HashSet<String> = again.acknowledged.lock().unwrap().iter().cloned().collect();
-    assert_eq!(kept, (0..16).map(|n| format!("alert:{n}")).collect());
+    let kept = acknowledged_keys(&again.reads, &again.paths).unwrap();
+    assert_eq!(*kept, (0..16).map(|n| format!("alert:{n}")).collect());
 }
 
 /// Decision D135: a connection a browser keeps open between requests ends with the board, and one

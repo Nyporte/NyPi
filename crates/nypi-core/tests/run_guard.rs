@@ -152,6 +152,7 @@ async fn settled(events: &mut mpsc::UnboundedReceiver<WorkerEvent>) -> WorkerEve
 #[tokio::test]
 async fn a_run_that_panics_fails_its_task_frees_its_slot_and_leaves_the_worker_working() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(home.path().join("settings.json"), r#"{"tasks":{"runnerOrder":["native"]}}"#).unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let faux = FauxProvider::answering(move |_| {
         if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -186,6 +187,8 @@ async fn a_run_that_panics_fails_its_task_frees_its_slot_and_leaves_the_worker_w
 async fn a_task_that_cannot_start_leaves_no_workspace() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
+    // Enable the native specialist so the invalid model tests admission cleanup.
+    nypi_core::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["native"])).unwrap();
     let dir = nypi_core::specialist::create(&paths, "analyst").unwrap();
     std::fs::write(dir.join("profile.json"), r#"{ "description": "numbers", "model": "none/such-model" }"#).unwrap();
     let faux = FauxProvider::answering(|_| Some(FauxResponse::text("Done: counted.")));
@@ -213,7 +216,11 @@ async fn a_task_that_cannot_start_leaves_no_workspace() {
 #[tokio::test]
 async fn the_reflection_on_a_pool_task_is_harvested_by_the_conversation() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    std::fs::write(home.path().join("settings.json"), r#"{"reflection": {"mode": "always"}}"#).unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"tasks":{"runnerOrder":["native"]},"reflection": {"mode": "always"}}"#,
+    )
+    .unwrap();
     let faux = FauxProvider::new(vec![
         FauxResponse::text("Done: counted."),
         FauxResponse::text(&json!({ "lessons": ["Count twice."], "skill_proposals": [] }).to_string()),

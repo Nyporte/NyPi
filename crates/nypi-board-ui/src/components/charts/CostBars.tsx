@@ -1,6 +1,6 @@
 // Daily cost by plane as stacked bars (SVG): one axis at round steps (its labels' decimals follow
 // the step, its gutter as wide as they are), a 2px surface gap between segments, rounded tops, a
-// legend with the three planes, and a day's tooltip by pointing, tapping, or the arrow keys.
+// legend for the three planes and auxiliary model calls, and a day's tooltip by pointing, tapping, or the arrow keys.
 import { useMemo, useState, type KeyboardEvent } from "react";
 import { useWidth } from "@/lib/media";
 import type { DailyBucket } from "@/api/types";
@@ -10,7 +10,13 @@ const SERIES = [
   { key: "chatCost", label: "Chat", color: "rgb(var(--chat))" },
   { key: "principalCost", label: "Principal", color: "rgb(var(--principal))" },
   { key: "workerCost", label: "Worker", color: "rgb(var(--worker))" },
+  { key: "serviceCost", label: "辅助模型", color: "rgb(var(--warn))" },
 ] as const;
+
+/** The legend, headline total, axis and tooltip share the same billable series. */
+export function dailyCost(day: DailyBucket): number {
+  return SERIES.reduce((sum, series) => sum + day[series.key], 0);
+}
 
 /** A round step (1, 2, 2.5, or 5 times a power of ten) that covers `v` in four. */
 export function niceStep(v: number, count = 4): number {
@@ -46,7 +52,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
   const [box, W] = useWidth<HTMLDivElement>(720);
   const H = height;
   const { step, max } = useMemo(() => {
-    const top = Math.max(...daily.map((d) => d.chatCost + d.principalCost + d.workerCost), 0);
+    const top = Math.max(...daily.map(dailyCost), 0);
     const step = niceStep(top);
     return { step, max: step * Math.max(1, Math.ceil(top / step - 1e-9)) };
   }, [daily]);
@@ -75,7 +81,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
         height={H}
         className="block rounded-md outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
         role="group"
-        aria-label="Chat、Principal、Worker 每日花费。左右方向键切换日期。"
+        aria-label="Chat、Principal、Worker 和辅助模型每日费用。左右方向键切换日期。"
         tabIndex={0}
         onMouseLeave={() => setHover(null)}
         onBlur={() => setHover(null)}
@@ -142,7 +148,7 @@ export function CostBars({ daily, height = 220 }: { daily: DailyBucket[]; height
             ))}
             <div className="flex border-t pt-1">
               <dt className="flex-1 text-ink-2">合计</dt>
-              <dd className="font-medium text-ink">{cost(daily[hover].chatCost + daily[hover].principalCost + daily[hover].workerCost)}</dd>
+              <dd className="font-medium text-ink">{cost(dailyCost(daily[hover]))}</dd>
             </div>
           </dl>
         </div>

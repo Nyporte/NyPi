@@ -14,19 +14,17 @@ use nypi_core::config::{Paths, Settings};
 use nypi_vault::secrets::{Handle, SecretStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 /// Telegram's hard limit is 4096 characters per message.
 pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 
-pub(crate) struct Answer {
-    pub(crate) approve: bool,
-    pub(crate) id: Option<u64>,
-    pub(crate) reason: Option<String>,
+/// A recognized approval command, including a reference the channel must reject locally.
+pub(crate) enum Answer {
+    Submit { approve: bool, id: Option<String>, reason: Option<String> },
+    InvalidReference,
 }
 
-/// Parse `/approve [n]`, `/deny [n] [reason]`, and their short forms.
+/// Parse a copied approval reference, a bare answer, or a denial with an explanation.
 pub(crate) fn approval_answer(text: &str) -> Option<Answer> {
     let (command, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let approve = match command.to_lowercase().as_str() {
@@ -36,12 +34,26 @@ pub(crate) fn approval_answer(text: &str) -> Option<Answer> {
     };
     let rest = rest.trim();
     let (first, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let (id, reason) = match first.trim_start_matches('#').parse::<u64>() {
-        Ok(id) => (Some(id), after.trim()),
-        Err(_) => (None, rest),
+    let word = first.strip_prefix('#').unwrap_or(first);
+    let numeric = word.trim_start_matches(['-', '+']);
+    let (id, reason) = if let Some(id) = nypi_core::inspector::ApprovalRequest::reference_target(first) {
+        if !nypi_core::inspector::ApprovalRequest::is_id(id) {
+            return Some(Answer::InvalidReference);
+        }
+        (Some(id.to_ascii_lowercase()), after.trim())
+    } else if !first.is_empty()
+        && (approve
+            || first.starts_with('#')
+            || nypi_core::inspector::ApprovalRequest::is_id(word)
+            || !numeric.is_empty() && numeric.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        // A legacy number, a malformed reference or a mistyped approval cannot select the oldest question.
+        return Some(Answer::InvalidReference);
+    } else {
+        (None, rest)
     };
     let reason = (!approve && !reason.is_empty()).then(|| reason.to_string());
-    Some(Answer { approve, id, reason })
+    Some(Answer::Submit { approve, id, reason })
 }
 
 /// A message from a chat: its text (a photo's or a document's caption), and the files it sent.
@@ -108,36 +120,34 @@ pub(crate) fn incoming_of(update: &Value) -> Option<Incoming> {
     Some(Incoming { chat_id, from, text: text.unwrap_or_default().to_string(), attachments })
 }
 
-pub(crate) fn spawn_poller(api: TelegramApi, shutdown: CancellationToken) -> mpsc::UnboundedReceiver<Incoming> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut offset: i64 = 0;
+/// Pull the next update only when the channel has finished its previous message. Telegram
+/// confirms older updates when it receives the new offset; an unfinished file must stay there.
+pub(super) fn incoming(api: TelegramApi) -> impl futures::Stream<Item = Incoming> {
+    futures::stream::unfold((api, 0_i64, Vec::<Value>::new().into_iter()), |(api, mut offset, mut batch)| async move {
         loop {
-            let poll =
-                api.call("getUpdates", json!({ "offset": offset, "timeout": 50, "allowed_updates": ["message"] }));
-            let result = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                result = poll => result,
-            };
-            let updates = match result {
-                Ok(Value::Array(updates)) => updates,
-                Ok(_) => Vec::new(),
-                Err(error) => {
-                    eprintln!("telegram: getUpdates failed: {error:#}; retrying in 5s");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-            for update in updates {
-                offset = offset.max(update["update_id"].as_i64().unwrap_or(0) + 1);
-                let Some(incoming) = incoming_of(&update) else { continue };
-                if tx.send(incoming).is_err() {
-                    return;
+            for update in batch.by_ref() {
+                let Some(next) = update["update_id"].as_i64().and_then(|id| id.checked_add(1)) else { continue };
+                offset = offset.max(next);
+                if let Some(message) = incoming_of(&update) {
+                    return Some((message, (api, offset, batch)));
                 }
             }
+            // One at a time: restarting during a later file cannot replay earlier messages in its batch.
+            let poll = api.call(
+                "getUpdates",
+                json!({ "offset": offset, "limit": 1, "timeout": 50, "allowed_updates": ["message"] }),
+            );
+            match poll.await {
+                Ok(Value::Array(updates)) => {
+                    batch = updates.into_iter();
+                    continue;
+                }
+                Ok(_) => eprintln!("telegram: getUpdates returned no update list; retrying in 5s"),
+                Err(error) => eprintln!("telegram: getUpdates failed: {error:#}; retrying in 5s"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
-    });
-    rx
+    })
 }
 
 /// Minimal Telegram Bot API client.
@@ -356,14 +366,35 @@ pub struct Access {
 }
 
 impl Access {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    /// An absent binding file belongs to a new installation. An existing unreadable one needs repair.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::parse(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(std::io::Error::new(error.kind(), format!("telegram.json could not be read: {}", error.kind())))
+            }
+        }
     }
 
-    /// Written whole, for the user alone: a chat in it is one Lucia answers.
-    pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
-        nypi_vault::atomic::write_private(path, serde_json::to_string_pretty(self)?.as_bytes())?;
-        Ok(())
+    /// A diagnostic can be sent to a chat. It must not echo bytes from the file.
+    fn parse(bytes: &[u8]) -> std::io::Result<Self> {
+        serde_json::from_slice(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "telegram.json does not contain a readable paired-chat list",
+            )
+        })
+    }
+
+    /// Add one successfully paired chat to the current file before publishing the resulting access.
+    pub(crate) fn pair(path: &Path, chat: i64) -> std::io::Result<Self> {
+        nypi_vault::atomic::update(path, true, |before| {
+            let mut access = before.as_deref().map(Self::parse).transpose()?.unwrap_or_default();
+            access.allowed_chat_ids.insert(chat);
+            let bytes = serde_json::to_vec_pretty(&access).map_err(std::io::Error::other)?;
+            Ok((Some(bytes), access))
+        })
     }
 }
 
@@ -381,12 +412,45 @@ pub(crate) mod tests {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("run/telegram.json");
         let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        Access { allowed_chat_ids: [7].into() }.save(&file).unwrap();
+        Access::pair(&file, 7).unwrap();
         assert_eq!(mode(), 0o600);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        Access { allowed_chat_ids: [7, 8].into() }.save(&file).unwrap();
+        Access::pair(&file, 8).unwrap();
         assert_eq!(mode(), 0o600);
-        assert_eq!(Access::load(&file).allowed_chat_ids, [7, 8].into());
+        assert_eq!(Access::load(&file).unwrap().allowed_chat_ids, [7, 8].into());
+    }
+
+    /// A corrupt binding is a read error everywhere; an attempted pair keeps its original bytes.
+    #[test]
+    fn a_damaged_pairing_file_survives_another_pair_attempt() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("telegram.json");
+        assert!(Access::load(&file).unwrap().allowed_chat_ids.is_empty());
+        for damaged in [&b"{\"allowedChatIds\":[7,8]"[..], br#"{"allowedChatIds":"private-fixture"}"#] {
+            std::fs::write(&file, damaged).unwrap();
+            let error = Access::load(&file).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!error.to_string().contains("private-fixture"));
+            assert!(Access::pair(&file, 9).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        }
+    }
+
+    /// Two independent bindings must merge into the same file even when both start together.
+    #[test]
+    fn concurrent_pairings_keep_both_chats() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("telegram.json");
+        let ready = std::sync::Barrier::new(2);
+        let pair = |chat| {
+            ready.wait();
+            Access::pair(&file, chat).unwrap();
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| pair(7));
+            pair(8);
+        });
+        assert_eq!(Access::load(&file).unwrap().allowed_chat_ids, [7, 8].into());
     }
 
     /// Mock Bot API: serves queued updates once and records sent messages. An update with a
@@ -398,7 +462,7 @@ pub(crate) mod tests {
         mock_bot_api_with(updates, sent, Arc::default(), Arc::default()).await
     }
 
-    /// The mock, also recording every call other than `getUpdates` (method and body) in
+    /// The mock, also recording every call (method and body) in
     /// `calls`, and answering the next call of a method in `limits` with `429` and its
     /// `retry_after` seconds.
     pub(crate) async fn mock_bot_api_with(
@@ -474,9 +538,7 @@ pub(crate) mod tests {
                         .and_then(|path| path.rsplit('/').next())
                         .unwrap_or("")
                         .to_string();
-                    if method != "getUpdates" {
-                        calls.lock().unwrap().push((method.clone(), body.clone()));
-                    }
+                    calls.lock().unwrap().push((method.clone(), body.clone()));
                     let limited = {
                         let mut limits = limits.lock().unwrap();
                         limits.iter().position(|(limited, _)| *limited == method).map(|at| limits.remove(at).1)
@@ -516,12 +578,18 @@ pub(crate) mod tests {
                         let batch: Vec<Value> = {
                             let sent = sent.lock().unwrap();
                             let mut updates = updates.lock().unwrap();
-                            let (ready, held): (Vec<_>, Vec<_>) =
-                                std::mem::take(&mut *updates).into_iter().partition(|(trigger, _)| {
-                                    trigger.is_empty() || sent.iter().any(|(_, t)| t.contains(trigger))
-                                });
-                            *updates = held;
-                            ready.into_iter().map(|(_, update)| update).collect()
+                            // Like the provider, retain an update until a later request confirms its ID.
+                            let offset = body["offset"].as_i64().unwrap_or(0);
+                            let limit = body["limit"].as_u64().unwrap_or(100) as usize;
+                            updates.retain(|(_, update)| update["update_id"].as_i64().is_some_and(|id| id >= offset));
+                            updates
+                                .iter()
+                                .filter(|(trigger, _)| {
+                                    trigger.is_empty() || sent.iter().any(|(_, text)| text.contains(trigger))
+                                })
+                                .take(limit)
+                                .map(|(_, update)| update.clone())
+                                .collect()
                         };
                         if batch.is_empty() {
                             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -552,6 +620,30 @@ pub(crate) mod tests {
 
     pub(crate) fn update(id: i64, chat: i64, text: &str) -> Value {
         json!({ "update_id": id, "message": { "chat": { "id": chat }, "from": { "username": "u" }, "text": text } })
+    }
+
+    /// A receiver stopped while it is processing a message must see it again on a fresh poll.
+    #[tokio::test]
+    async fn an_update_is_confirmed_only_when_the_receiver_pulls_again() {
+        use futures::StreamExt;
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let updates = vec![("", update(7, 42, "first")), ("", update(8, 42, "second"))];
+        let base = mock_bot_api_with(updates, Arc::default(), calls.clone(), Arc::default()).await;
+        let api = TelegramApi::new(&base, "test");
+        let mut first = Box::pin(incoming(api.clone()));
+        assert_eq!(first.next().await.unwrap().text, "first");
+        drop(first);
+        let mut restarted = Box::pin(incoming(api));
+        assert_eq!(restarted.next().await.unwrap().text, "first");
+        assert_eq!(restarted.next().await.unwrap().text, "second");
+        let offsets: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "getUpdates")
+            .map(|(_, body)| (body["offset"].as_i64().unwrap(), body["limit"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(offsets, [(0, 1), (0, 1), (8, 1)]);
     }
 
     /// A photo is taken at its largest size, a document by its own name, each with its caption
@@ -625,12 +717,30 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_approval_answers() {
-        let parse = |t: &str| approval_answer(t).map(|a| (a.approve, a.id, a.reason));
+        let parse = |t: &str| match approval_answer(t) {
+            Some(Answer::Submit { approve, id, reason }) => Some((approve, id, reason)),
+            _ => None,
+        };
         assert_eq!(parse("/approve"), Some((true, None, None)));
-        assert_eq!(parse("/approve 3"), Some((true, Some(3), None)));
+        assert_eq!(parse("/approve id-0123456789ab"), Some((true, Some("0123456789ab".into()), None)));
         assert_eq!(parse("/deny too risky"), Some((false, None, Some("too risky".into()))));
-        assert_eq!(parse("/deny #2 not now"), Some((false, Some(2), Some("not now".into()))));
+        assert_eq!(
+            parse("/deny #id-0123456789ab not now"),
+            Some((false, Some("0123456789ab".into()), Some("not now".into())))
+        );
         assert_eq!(parse("/no"), Some((false, None, None)));
+        for invalid in [
+            "/approve typo",
+            "/deny #oops",
+            "/deny -3",
+            "/approve 3",
+            "/deny 2",
+            "/approve 18446744073709551616",
+            "/deny ##2",
+            "/deny id-wrong",
+        ] {
+            assert!(matches!(approval_answer(invalid), Some(Answer::InvalidReference)), "{invalid}");
+        }
         assert!(approval_answer("approve the plan").is_none());
     }
 

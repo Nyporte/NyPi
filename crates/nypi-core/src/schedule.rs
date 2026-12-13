@@ -290,6 +290,11 @@ struct All {
 }
 
 impl All {
+    /// Active schedule listings use the same filter for a current read and for background context.
+    fn active(&self) -> Vec<Schedule> {
+        self.list.iter().filter(|schedule| !schedule.finished).cloned().collect()
+    }
+
     fn get(&self, id: &str) -> Option<&Schedule> {
         self.place.get(id).map(|index| &self.list[*index])
     }
@@ -437,9 +442,14 @@ impl ScheduleStore {
         self.read(<[Schedule]>::to_vec)
     }
 
-    /// Schedules still waiting to fire.
+    /// Schedules still waiting to fire, for background context that can use the last good read.
     pub fn active(&self) -> Vec<Schedule> {
-        self.read(|all| all.iter().filter(|s| !s.finished).cloned().collect())
+        self.schedules.last_good(All::active)
+    }
+
+    /// An explicit request to list schedules must distinguish an empty list from a read failure.
+    pub fn try_active(&self) -> std::io::Result<Vec<Schedule>> {
+        self.schedules.read(All::active)
     }
 
     pub fn get(&self, id: &str) -> Option<Schedule> {

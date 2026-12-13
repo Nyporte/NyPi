@@ -297,6 +297,10 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   an alert.
 - **Thinking levels** (decision D46): as in Pi, a level the model's catalog entry does not map is clamped to the
   nearest accepted one (higher first); a model switch starts from `defaultThinking`, then clamps.
+  A session saves the selected model and its changed level together before the runtime adopts the model,
+  its credential and its level. A refused model or thinking command can be retried (D191). A known work
+  model or level selected through settings stays pending when the session rejects it. The native run ends
+  before sending its prompt, and the next run retries the selection. An ACP harness uses its own model (D193).
 - **Skills**: the Agent Skills format (`SKILL.md` with `name` and `description`), loaded from `~/.nypi/skills`,
   `~/.agents/skills`, `~/.pi/agent/skills`, `skillPaths`, and a trusted folder's `.nypi/skills` and
   `.agents/skills`. Only the index goes into the prompt; the model reads a skill when it needs it.
@@ -338,7 +342,7 @@ Tools return errors as results the model reads; nothing a model sends can panic 
   own settings only; what a folder tried to set is named in one warning when the runtime starts
   (`Settings::ignored_project`). `USER_ONLY_SETTINGS` lists what must never join the allowlist (`approval.mode`, the
   reviewer's limits, `tasks.agy`, `tasks.codex`, `tasks.acpAgents`, `tasks.fabric`, who runs the Principal and what happens when that
-  fails (`principal.runner`, `principal.fallbackToNative`, `principal.fallbackCooldownSeconds`, `principal.acpModel`;
+  fails (`principal.runnerOrder`, `principal.runnerModels`, `tasks.runnerOrder`, the legacy runner settings, and cooldown;
   decision D137), the Global Duty Review's switch (`globalReview`, decision D145), and the rest), and a test keeps the two apart.
   `~/.nypi/trust.json` maps canonical paths to true, false, or `{trusted, settingsSha256}`; the nearest ancestor with
   a decision wins. The programs a folder's settings file names (`commandTools`, `mcpServers`) ask for more (decision
@@ -524,9 +528,11 @@ from the agent (decision D110).
   While a review or a question is open the run counts as waiting, not stuck (`Inspector::is_asking`).
 - A request keeps the Inspector's id everywhere (decision D70): on the board, on the hub's stream, in every interface
   and channel. The Inspector takes the first answer from any of them (`Inspector::answer`) and, however the wait ends,
-  closes it everywhere (`Approval::Closed`, `approval_resolved`). That is the only way a question leaves the
-  shell, the hub's pump, Telegram, the terminal, or the TUI (decision D125): a run that settles does not clear them,
-  since the tasks beside the conversation ask through the same approver and may still be waiting; only a user's own abort clears what a terminal or the TUI shows.
+  closes it everywhere (`Approval::Closed`, `approval_resolved`). The shell and pump retain the id until that close.
+  Terminals release their answer prompt on submission, then show the id and final verdict once. Telegram replies to
+  the chat that answered with the Inspector’s stable reference and the final verdict. If its record stream falls behind,
+  it reports a missed verdict for an answered question that has closed. Other tasks settling leave pending approvals
+  available (D125, D183).
 - Calls of one reply are prepared side by side (decision D73), so a call waiting for an answer holds up none of the
   others. Abort cancels the wait, and however a wait ends (an answer, the timeout, the asking run stopped) every
   interface is told it is closed. No one to ask, no answer within `approval.timeoutSeconds` (180, decision D109; the
@@ -691,7 +697,9 @@ interrupted) is done once, by the conversation's pump (§4.8).
   are saved to the global settings file. Not ported: extension UI requests, since NyPi loads no extensions (D4).
 - **The board's page** watches and acts in a browser (§4.10), and in **NyPi.app** on a Mac (decision D103: the page in
   a window, a menu-bar item with what waits, native notifications whose buttons answer an approval or a join request
-  through the board's actions, and a click that opens the page on that item; its words are the page's, in Chinese,
+  through the board's actions. The app remembers an approval or join banner across launches after macOS accepts it
+  or the user has the window in front. A refused submission is eligible on the next inbox snapshot (D204).
+  A click opens the page on that item and its words are the page's, in Chinese,
   decision D158); **Telegram** is a channel, not an
   interface (§4.8).
 
@@ -731,12 +739,16 @@ and the commands a run cannot take are refused in the run's words. Each says wha
 and what a prompt woke, and nothing else of those commands. Every `alert` record is made by `alert_record` and carries `at` (a
 reader takes a missing one as empty), and a report held for review is let go at its verdict, whichever it is. One
 test sends both kinds the shell's commands and requires the same answers. The runtime's own commands (models, thinking levels,
-compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. What an interface says
+compaction, the session tree, statistics, export, queue modes) are one `RuntimeCommand::run`. Retry, compaction and
+queue controls save the global setting before changing the current runtime and its shared queues (D192). What an interface says
 beyond Pi's records is in `nypi-hub-proto` (decision D79): the `attach` line with its `AmbientFocus` (and, since
 decision D122, `follows: false` for a connection that only speaks, the board's: it gets no records and no approvals
 back and is not counted as somebody reading), a `focus` line that changes it, the greeting `daemon_hello` (agent, model, focus, session, busy, clients, open tasks as
 `TaskSummary`), and the records a module adds (`"module": "chat"` or `"worker"`, `chat_settled`, `task_started`,
-`user_said`, `task_reviewed`, `activation_queued`).
+`user_said`, `task_reviewed`, `activation_queued`). Each greeting reads the next native work model, thinking level
+and key presence from the runtime's selection plus its as-yet unapplied settings edits. Chat follows its turn's
+slot and retains its last observed model for an unknown reference. Greeting a connection does not consume a
+pending edit or wait for a task to finish (D190).
 
 **Typed records** (decision D128). Every record the hub sends is a `nypi_hub_proto::Record`: the protocol's own
 (`FromHub`: the greeting `daemon_hello` as `Hello`, `hub_refused` (an older hub's `daemon_refused` still reads),
@@ -787,7 +799,7 @@ alert, a retry, a summary of older context, a reflection, a prompt nobody typed 
 slow reader, a task's start and a pool task's end, a review that sent a report back, a reply set aside, chat's
 failure, and a refused or queued prompt. It is a `Wording`: a `Tone` (a step, an aside, something that asks the
 user, a warning, a failure) and the words with no brackets and a small first letter; `settled_note` is the same for a
-run's error or derived status, and `Observed::notes` for what one interface saw (a question answered elsewhere, a join
+run's error or derived status, and `Observed::notes` for what one interface saw (a displayed approval's final verdict, a join
 request gone). Each front end adds only its frame: the terminal brackets and colours it, `nypi send` marks a step
 with `·` and brackets the rest, the full-screen UI and Telegram write it as a sentence. A reply, a run's report, and
 the terminal's own frame of a run's end are drawn by each front end as it likes.
@@ -796,10 +808,10 @@ the terminal's own frame of a run's end are drawn by each front end as it likes.
 terminal and the full-screen UI read the records through one `Conversation`: what was asked here and what the pool
 works on (an `ExchangeTracker`), the conversation's own run, the
 questions waiting here, whose words a record carries (one's own and a prompt nobody typed are not shown again), and
-what a typed line asks (`typed`: `/approve [id] [why]`, `/deny`, `/abort`, `/followup`, `/admit`, `/refuse`, and a
+what a typed line asks (`typed`: `/approve [id]`, `/deny [id] [reason]`, `/abort`, `/followup`, `/admit`, `/refuse`, and a
 bare `y` or `n`; in the full-screen editor any line that is not a command answers the question that waits). Join
 requests are shown as they come (`join_request`) and their end said (`join_resolved`); `/admit` or `/refuse` with no
-code answers the oldest one waiting (decision D132). One's own prompts are recognised by their trimmed text, at most
+code answers the oldest one waiting (decision D132). A displayed approval id, or a target marked with `#`, must still be waiting. With no target, approval commands use the oldest unanswered question. Telegram and both terminals accept a copied `#id-<Inspector id>` reference (D184, D185). One's own prompts are recognised by their trimmed text, at most
 32 kept, an echo dropping every older one and a refused prompt taken off, so a prompt the hub never echoes holds
 nothing up. The prompt is shown once nothing sent from here waits for its reply and no run of the conversation's own
 is drawn (`ready`); a task of the pool, which may work for hours, does not withhold it. Ctrl-C and `/abort` stop
@@ -1018,6 +1030,13 @@ said once, in chat's first reply, and chat runs on the work's model meanwhile.
   board's flight, or what goes up to the Principal sees it.
 - **The user comes first** (D82, D162). Chat assigns a trace as each input arrives. Consecutive queued inputs
   share it only with the same device, folder and decision target and at most eight attachments in total.
+  A reply that asks the Principal to act on a decision uses an activation id derived from the decision turn (D172).
+  The journal accepts the first submitting trace. A retry on that trace recovers its receipt, and a later answer
+  from another trace receives a handoff error. A stopped turn, an unfinished lookup or an unsuccessful handoff
+  leaves the question open (D174). A completed lookup records the addressed answer with its parent turn. The page
+  uses the handoff receipt when reporting whether the Principal took the request.
+  The turn log also recognizes receipts from older hubs, including
+  handoffs made during a lookup. Ordinary messages continue to start independent work.
   Compatible words may steer an answer already in flight. Files arriving during an answer wait for the next
   turn, as do messages addressed elsewhere. A late steering message keeps its destination (D131). An abort of the first reply or of a stimulus being phrased ends that
   turn as stopped: nothing of the partial reply stays in chat's history (a plain note stands for the stopped reply),
@@ -1060,11 +1079,15 @@ said once, in chat's first reply, and chat runs on the work's model meanwhile.
   there.
 - **A stimulus is told, or waits** (decision D133, `chat/stimuli.rs`). It is written to `chat/stimuli.json`, scrubbed
   and owner-only, before it waits in memory, and taken out once the user was told, chat answered `SKIP`, or the user
-  stopped it; a hub that stops, crashes, or moves in between tells it at its next start: again at worst, never lost. A
+  stopped it. Each queue entry supplies a stable turn id (D171). On restart a recorded reply is replayed without a
+  model call or a second turn. An answered or withdrawn decision settles quietly. If its turn cannot be recorded,
+  a live delivery leaves the message queued for recovery. A
   phrasing that fails or says nothing, and a `SKIP` of what the user has to hear (a question, or an unreviewed task's
   answer), is told in the Principal's own words, as a reply like any other, with a warning when the model failed. One
   that ends with no words settles with an empty reply, so `nypi send` and Telegram do not wait for one that never
-  comes. A thread that ends closes chat (`ChatHandle::close`), which leaves what was not told on disk.
+  comes. Startup reports a queue it cannot read. An unreadable array stays on disk while new messages can still be
+  conveyed in memory. A valid array keeps entries and fields this version does not recognize when another entry is added
+  or acknowledged. A thread that ends closes chat (`ChatHandle::close`), which leaves what was not told on disk.
 - **History.** Chat's side of the conversation is kept in `~/.nypi/chat/<worker session>.json`, written whole after
   every turn (bounded by `chat.historyMessages`, 80) and read when the conversation opens again (decision D75). Past
   the bound it is cut at once to two thirds of it, at a user message (decision D113): the start then stays the same
@@ -1097,14 +1120,12 @@ observer around its calls. It never speaks to the user. Its activations run on a
 default) or in NyPi's own loop on `principal.model` (the worker's by default), at `principal.thinking` (`high`) either
 way; everything below holds for both.
 
-- **What it runs on** (decision D137, `fallback.rs`). `principal.runner` is a coding agent's name (`agy`, `codex`, or one under
-  `tasks.acpAgents`), `native` for NyPi's own loop, or `auto` for what `tasks.defaultRunner` names (`agy` when that is
-  `auto` too; `PrincipalSettings::runner_for`). It is read at the start of every activation, so a change needs no
-  restart. `principal.acpModel` names the agent's own model (without one, what the agent chooses), and
-  `principal.thinking` becomes the nearest level it offers; what it does not offer is said once as an alert. Both are
-  set as a task's session is (`acp_worker/session.rs`, decision D139, below under *Who carries a task out*); the
-  Principal reads only its own two, never a coding agent's `tasks.<agent>.model` or `thinking`, and the board names the
-  agent's model from `principal.acpModel` alone (`settings::principal`).
+- **What it runs on** (D170, `fallback.rs`). `PrincipalSettings::order` snapshots
+  `principal.runnerOrder` per activation. It resolves an older single-runner file through
+  `principal.runner` and its explicit native fallback flag. Each harness uses its own
+  `principal.runnerModels` entry (null selects its default) and the Principal's thinking level.
+  An older `acpModel` applies only to that file's runner. A legacy automatic Principal inherits
+  `tasks.defaultRunner` (or agy if automatic); changing `tasks.runnerOrder` only changes Worker (D205).
   `principal.model` is NyPi's alone: the model of its own loop, and so of the fallback. A conversation any of whose
   planes is a scripted test model never starts a real agent; a test gives the Principal a connection of its own
   (`RuntimeOptions::principal_acp`).
@@ -1126,20 +1147,17 @@ way; everything below holds for both.
 - **Native harness tools (D166).** The ACP session also has its configured file, shell, browser, search, plugin,
   MCP and subagent tools. NyPi answers a request for its own listed MCP tool (eager name or lazy wrapper) or a
   read confined to its listed schema files with a one-time approval. Other requests go through
-  `Inspector::approve_external` with the activation, session and working folder. Each permission and bridge call
-  belongs to an active turn. A completed native action is checked against the Guard with its final arguments.
+  `Inspector::approve_external` with the activation, session and working folder. Codex app-server MCP tool confirmations carry the server, tool and arguments. The adapter forwards them through this same Inspector route. Each permission and bridge call belongs to an active turn. A completed native action is checked against the Guard with its final arguments.
   A failed declaration alone records an error for the agent to correct. The transcript and activation story show
   native calls as `acp_<tool>` with provider-compatible names for fallback. Bridge calls retain their in-process result and appear once.
   A harness can act before reporting its first tool. NyPi therefore syncs a dispatch record before sending each
   ACP prompt. Recovery treats a crash after that handoff as an uncertain dispatch, even without a tool report.
-- **When the agent fails** (`principal.fallbackToNative`, default true). An agent that cannot start, sign in, or open
-  a session, that errs or falls silent, that executes a Guard violation, or that ends its turn without a word on something
-  left undone, gives the activation to NyPi's own loop on `principal.model`, and it stays there. When the harness never received a prompt, the native loop starts with the original request. After dispatch it continues from the transcript, after `principal-handover`, which says what was done stands, so nothing is done twice. One whose last call
-  had ended the activation is finished. The agent is then left alone for `principal.fallbackCooldownSeconds` (300),
-  doubled with each failure in a row up to an hour (0 tries it every time), so an outage costs one activation its wait
-  for each new activation. Suspended sessions on a healthy transport can resume during cooldown (D163). The user is told once when an outage begins and
-  once when it is over. With the fallback off the activation fails as one whose model failed does (below), and the
-  agent is tried again at the next. The audit log has `acpSession`, `acpFailed`, and `acpRecovered` for `principal`, with
+- **When the agent fails** (D170). An unsuccessful session opening or a turn that can safely
+  be handed off advances along the activation's order. A native continuation can read completed
+  tool results. A fresh external session cannot replay disposed work. A lost prompt outcome
+  is recorded as a failure. An activation whose last call finished it ends. Candidates before
+  the last observe `principal.fallbackCooldownSeconds` (300 seconds, zero to try every time).
+  Both planes also respect a cooldown on the hosting device for a protocol-level quota, rate-limit or authentication refusal, including at the last position. Account outages are reported once and clear on a successful prompt. Every local refusal renews the persisted cooldown from that observation (D175). A self-check that cannot reach the account leaves this evidence in force. A later successful self-check makes the harness eligible on the next admission, including in a running Principal. A worker reads a remote node's latest fleet report and reconciles it with prompts observed on that device (D176). Initial admission, a switch after a clean refusal, and review feedback all check the current hosting device and account before dispatch. Feedback remains retryable on its original executor and task (D177). The hub journals a remote prompt's account outcome under the verified public key of the session's hosting machine. Its register and device cards select that same pairing after restart. A replacement pairing using the same name starts with its own account state. ACP sessions resume only on a matching paired identity (D178). When a worker reopens its harness for review, the new session also requires the original pairing. A replacement keeps the old round available until the original machine returns (D179). Local socket links without a verified key keep prompt observations in memory. The board compares account and diagnostic observations separately, by instant across UTC offsets. Codex reports structured turn errors. Agy's ACP adapter also recognizes its complete, unmetered credit notice on a turn with no other content. A suspended activation keeps its original order and session. Before a handoff opens a different executor, the Principal checks current membership and profile enablement. Worker startup and in-run handoff also read the current policy after each failed candidate, including one that waited for a device. Newly added candidates must wait for a new run (D212). A clean native handoff preserves accepted user input, including steering consumed by a provider retry. A fresh harness cannot replay a native activation with prior tool results, including results before a suspension (D213). The audit log has `acpSession`, `acpFailed`, and `acpRecovered` for `principal`, with
   the activation and its trace where there is one, and `inspect_system`'s `health` says what it runs on and how the
   agent is doing.
 - **Its tools.** The stores' (`vault_*`, `goals`, `memory`, `asset_manage`, `schedule`); the pool's (`start_task`,
@@ -1313,7 +1331,7 @@ way; everything below holds for both.
   The `created` event, each index line, and each decision name the activation's causal trace (`traceId`, decision
   D121): its trigger's (the user's turn behind a signal, the trace a settled task was started in, the first task of
   a batch that names one), else its own id; `start_task` puts it on the task's brief and `stimulate_chat` on the
-  stimulus. `principal/status.json`: its stack, queue, and step count with its process id, rewritten whole through a `.part`
+  stimulus. `principal/status.json`: its stack, queue, and step count with its process id and OS start identity (D201), rewritten whole through a `.part`
   file and a rename whenever they change, for the board.
 
 #### 4.2.4 The task pool and its workers
@@ -1352,15 +1370,17 @@ own worker; interfaces mark a task's records with its lane.
 
 **Who carries a task out** (decision D109). A task runs on NyPi's own worker or on a coding agent that speaks the Agent
 Client Protocol (ACP): the Antigravity CLI (`agy acp --stdio`, `tasks.agy`), OpenAI Codex (`codex app-server`, `tasks.codex`), or any agent the user sets up
-under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::route` decides by
-the brief's `runner` (`auto`, `native`, or an agent's name), else `tasks.defaultRunner` (`agy`), on the device the task's
-place is (decision D110): a device of the hub's register runs the agent when it is connected and declares the harness
-available (`Report.harnesses`); this computer when its own settings name the agent and its program is found. An agent
-that cannot run there is passed over for the native worker with one warning per agent and device; one that is reachable
-is started and its session opened (`initialize`,
-`session/new`, within `startupTimeoutSeconds`) before the task is handed over, so an agent that cannot start or sign
-in leaves the task to the native worker before anything was done (`fallbackToNative`, default true; a brief that
-named the agent with it false is refused instead). A runtime on a scripted test model, or given a test stream, never
+under `tasks.acpAgents` by name. The agent spends its own plan rather than NyPi's API tokens. `TaskPool::prepare_worker` uses
+`TaskSettings::order` to admit each brief on its destination device (D110, D170). An explicit
+`tasks.runnerOrder` constrains named briefs to the suffix starting at that name. A specialist
+requires native membership. A harness task can use the direct API for its observer and reflection only when
+native was in its remaining route at admission and the current policy still permits it (D206).
+The observer checks the active driver's permission on every paid look, including after a handoff (D208).
+An external Principal or Worker session carries its own admitted native suffix into ACP approvals. A worker's Fabric
+gate uses the same admission. Guardian also checks the current role order before consulting the provider (D210).
+If native is absent or precedes this harness, an approval requiring review goes to the user.
+Each candidate must be reachable and open its session before the
+brief is handed over. Exhausting the list returns the admission errors. A clean harness refusal or a native provider error after retries on the initial prompt can advance the same task on its current permit (D207). The new driver receives its own rendering of the original brief and attachments. Native specialists stay on their profile. Calls, steering, prior rounds and uncertain dispatch prevent replay. The ledger records the external executor before it can act. A crash with a pending external session fails visibly. A native send-back, restart or delegated specialist checks the live policy. A runtime on a scripted test model, or given a test stream, never
 starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
 
 - **Opening a session, the same for tasks and the Principal** (decisions D139, D156, `acp_worker/session.rs`).
@@ -1375,7 +1395,7 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   (`acpSessionRetried` in the audit log, `retried` in the Principal's `acpSession` note). The session is then set to
   the model and thinking level the settings name: a task's from its agent's profile (`tasks.agy.model` and
   `.thinking`, or the same under `tasks.acpAgents.<name>`; the hub's settings, wherever the agent runs, since the hub
-  speaks the session), the Principal's from `principal.acpModel` and `principal.thinking`. A model among the values
+  speaks the session), the Principal's from its entry in `principal.runnerModels` and `principal.thinking`. A model among the values
   of the agent's `configOptions` option of category `model` is set with `session/set_config_option`, and the level
   after it on the `thought_level` option (the nearest offered); a model only in `models.availableModels` is set whole
   with `session/set_model`, and when its id ends in a level the agent offers (`gemini-4-neon-xhigh`), that level was
@@ -1413,7 +1433,7 @@ starts a real agent; tests give it a connection (`RuntimeOptions::acp`).
   holds at most 2,048 queued frames and 64 MiB; a stalled writer disconnects so the next link can collect owed frames (D163).
 - **Codex on the device** (`codex/`, D163). The adapter translates ACP initialization, sessions, prompts, steering
   and cancellation into app-server v2 model discovery, threads and turns. A task takes `tasks.codex.model` and
-  `thinking` from the device's profile. The Principal uses `principal.acpModel` and `principal.thinking`.
+  `thinking` from the device's profile. The Principal uses its entry in `principal.runnerModels` and `principal.thinking`.
   An existing `tasks.acpAgents.codex` profile takes precedence over the preset. A bare `codex` uses the newer working PATH or macOS ChatGPT-bundled executable. An explicit path selects that file.
   A worker allowed to skip questions uses the never-ask policy and full access inside NyPi's outer sandbox.
   Other workers and the ACP Principal send command and file approvals to the Inspector. The ACP Principal inherits its configured capabilities and MCP servers alongside the session bridge. Only ACP `end_turn` finishes normally. Unknown stop reasons retain their original text.
@@ -1625,7 +1645,9 @@ reviews like any other.
   `periodic`, or `manual`; what came of it, `nothing`, `note` when it started or steered a task, changed a store, or
   had chat tell the user, or `failed`; its tokens and cost; the activation it was), beside its activation's story
   and its decision. Lines the three older engines wrote still read, with their tokens and cost, and are counted in
-  the day's totals. Nothing is posted from a review: what the user should hear, the Principal has chat say.
+  the day's totals. The terminal, the board's review page and settings card, and the Principal read the totals
+  and passes at one journal position. A failed read is shown as unavailable; setting the switch remains possible (D197).
+  Nothing is posted from a review: what the user should hear, the Principal has chat say.
 - **By hand.** `nypi review run` asks for a review now, and `nypi goals review` for one that takes the goals first
   (the `goal-review` prompt is the words handed in, right under the review's opening line). The command hands it to
   the hub's Principal (`link::ask_review`): which prompt that is not the user's words is the Principal's, and the
@@ -1762,8 +1784,11 @@ say now (`work_model_now`). Each plane takes a change once (`LiveCursor`), so a 
 a specialist or delegated runtime keeps the model it was given, which, when its profile names none, is the work model
 the settings name as it is made, for a pool task's specialist and a delegation alike (decision D156).
 The Principal also reads who runs it there at the start of each activation (`LiveSettings::settings`:
-`principal.runner`, `acpModel`, `fallbackToNative`, `fallbackCooldownSeconds`; decision D137). The slot `Principal`
+`principal.runnerOrder`, `runnerModels`, and `fallbackCooldownSeconds`; decision D170). The slot `Principal`
 stays the model of NyPi's own loop whoever runs the activation, and the approval reviewer falls back to it as before.
+The board sends the displayed order with its proposed replacement. The settings writer compares the effective order of
+that plane, including legacy defaults, while holding the lock. A conflict leaves the file alone and the board reloads
+the saved order before the next edit (D186).
 
 ### 4.4 What NyPi keeps (`nypi-vault`)
 
@@ -1778,9 +1803,13 @@ folds is its state type's (`LogFold`, decision D126), so two handles on one log 
 whose meaning is its lines folds to `Records<T>`, a snapshot readers share that is copied only when a line comes while
 one is held (chat's turns, the decisions, the activation index, the review passes; `DecisionJournal::last_seq` copies
 nothing). Lines are cut at newlines before they are decoded, so bytes torn inside a character cost only their own line
-(D161). A missing log starts empty. An incomplete tail stays pending at the previous newline. An open, stat,
+(D161). A missing log starts empty beneath a reachable directory. A disconnected file or directory link reports
+a read error and retains the cursor until the storage returns (D198). An incomplete tail stays pending at the previous newline. An open, stat,
 seek or read error propagates and leaves the cursor and its last complete fold intact. Brain returns HTTP 500
-when a memory read fails, including after an earlier successful read.
+when a memory read fails, including after an earlier successful read. Brain counts regular Markdown reflections
+and enumerates the existing vault. An absent store starts empty. Broken store links, unusable directories and
+unreadable reflection content return a read error to the affected view; the next request reads the repaired store
+(D196). Vault browsing handles an absent layout folder as empty and reports a failed traversal.
 A fold follows the file, not the process's own writes, so another process may append too; it starts over when the file
 is not the one it was reading, told by `Position` (the offset, the inode, and the last 64 bytes taken in), which the
 read model's audit caches use too. Folds are shared per file within a process, keyed by the
@@ -1988,13 +2017,18 @@ many times a minute, and it is copied only when an event arrives while one of th
   What says how a task stands to a reader (`inspect_task`, `inspect_system`, the trace
   graph, the board) is `TaskRecord::standing`, so one whose process is gone reads as interrupted everywhere.
 - **Interrupted tasks.** A task is interrupted when it is not finished and its pid is gone. When its session opens
-  again it resumes: `resumed` (attempt n+1), every unanswered call of the last reply gets an error result
+  again it resumes: `resumed` (attempt n+1). For persistent tasks the ledger names the round’s session entry and attached vault references. Recovery checks whether that round actually received its prompt, keeps a later admitted round separate, and uses legacy text matching for a task without a marker (D216). The Worker reports completion only after recording the task’s final state (D218). The ledger retains outstanding dispatch IDs across repeated resume claims until the recovery results are saved. A missing prompt or matching tool span leaves the task failed with uncertain effects (D217). Every unanswered call of the last reply gets a persisted error result
   ("Interrupted: ... not run again", or "Not run"), an errored half-reply is dropped, and the run continues from the
   transcript. After `RESTART_LIMIT` (5) attempts in one round the task fails instead. `nypi tasks resume <id>` opens a task's
   session and runs it to the end, or leaves it to the hub when the conversation holds it.
 - **What a waiting task waits on** (D150, D160). The ledger's `waiting.schedules` names the prompt schedules
   created in the task's own round (§3.6). An older ledger's ids still read, including a legacy `on` predicate
   which the watchdog ignores. Its only rule for these tasks is `watchdog::check_waiting` below.
+  The watchdog reads a current ledger snapshot before acting and records a dispatch before handing the worker its order.
+  It commits a finding only while the task still matches the observed record, so a cancellation, heartbeat or later
+  round takes precedence. The worker rechecks the observed record under the same write lock when it claims the resume,
+  before calling its model. A schedule read error leaves waiting tasks untouched for the next round; checks on
+  independent tasks still run.
 - `nypi tasks` lists open tasks (`--all` for finished), `show <id>` one with its trace, `cancel <id>` closes one.
 
 **The watchdog** (decision D23; rules in `nypi-core/src/watchdog.rs`, acting in `nypi-hub/src/watchdog.rs`). A
@@ -2252,9 +2286,10 @@ the supervisor, its services, and a running NyPi.app (`run/update-restart`, deci
 (`update.mode`): `notify` (the default) checks every `checkIntervalHours` (6), with an offset of each machine's own
 and the manifest's `ETag`, and tells the user once per version; `auto` puts a release in place only when the machine
 is idle (an automatic update that fails is told once for that version, never failed silently at every check) (no
-activation of the Principal active, suspended, or queued, read through `principal::saved_status` from a live process;
+activation of the Principal active, suspended, or queued, read through `principal::try_saved_status` from a live process;
 no task running; no call or ACP session under way on its node, which lists its sessions as `acp:<id>` among what it is
-running) and within `autoApplyWindow`. The check runs beside the rounds, one at a time, and a later round takes its
+running) and within `autoApplyWindow`. If the Principal snapshot, task ledger or node status cannot be read, the
+update waits for a later successful idle check (D202). The check runs beside the rounds, one at a time, and a later round takes its
 result, so a slow network never holds up a heartbeat or a stop (decision D125), and a machine that runs the relay is
 only told unless `autoRelay` is set. A fleet: `nypi update --node <name>` asks a connected node (`ToNode::Update`),
 which waits up to a minute for its calls to end (a node still busy then says so and changes nothing, decision D134),
@@ -2309,7 +2344,9 @@ outbox. Every notice is scrubbed by the home's `LiveScrubber` before it is kept 
 notifier's webhooks share one HTTP client, which follows no redirect (decision D136): a notice and its headers go to
 the address the user wrote and to no other. With `chat.review: "off"` a pool task's own settlement is the report for
 the chat or the `nypi send` whose message led to it, and for no other. The inbound webhook decodes and files material on the blocking pool, and its
-connections end with the channel. The channels are the daemon's: a hub a terminal holds runs none.
+connections end with the channel. The hub greeting and heartbeat list a channel while its receiver holds a registration.
+A paired Telegram receiver can answer approvals. The hub suppresses a specific question's ordinary reminder only
+while a receiver that successfully delivered that question is live (D182, D185). The channels are the daemon's: a hub a terminal holds runs none.
 
 - **WeChat ClawBot** (D168, `channels/wechat/`). The local user socket runs the QR login in the daemon. Only the
   QR crosses back to the requesting terminal. The user confirms in WeChat and the daemon seals the confirmed
@@ -2319,7 +2356,8 @@ connections end with the channel. The channels are the daemon's: a hub a termina
   A terminal-held hub starts no channel automatically and honors an explicit WeChat login for its lifetime.
   Each binding has its own bot and context handles. A private account file holds the owner, bot, API origin,
   cursor, recent message IDs, inbound time and polling state. Only the bound user's direct messages reach the
-  conversation. Images and files use the shared attachment store. The exchange tracker routes replies and task
+  conversation. The channel saves a prompt's message ID and advances the page cursor after the shell dispatches
+  the command. If the shell exits with the input still queued, WeChat may redeliver it (D181). Images and files use the shared attachment store. The exchange tracker routes replies and task
   reports. An unsent reply goes to the outbox. A current poll, a live hub and a reply context less than 24 hours
   old establish eligibility to attempt a push. Tencent can close the window sooner.
 - **WeChat notice delivery** (D169). The notifier tries ClawBot first, including for sends from a local supervisor
@@ -2334,7 +2372,7 @@ connections end with the channel. The channels are the daemon's: a hub a termina
 
 - **Telegram** (`channels/telegram/`, decision D91). The bot token is `channels.telegram.botTokenSecret`, a handle in
   the secret store (`nypi secrets set channels/telegram`, then `cred://channels/telegram`), with `TELEGRAM_BOT_TOKEN`
-  from the env files as the fallback; `channels.telegram.enabled` (on) runs it when a token is there. It long-polls the Bot API.
+  from the env files as the fallback; `channels.telegram.enabled` (on) runs it when a token is there. It long-polls the Bot API for one update at a time. The next poll confirms an update after the channel handles it. For a conversation prompt the channel waits for shell dispatch. Stopping during an attachment download or before shell dispatch leaves that update available to the next hub. A withdrawn prompt still in the shell queue is skipped (D180, D181).
   A paired chat speaks as the user, so pairing is guarded: unknown chats are refused until they send `/pair <code>`;
   the code is in `run/telegram.code` and shown by `nypi status`, works once, is replaced after five wrong tries with
   an alert, and pairing closes after fifteen until the hub restarts. Paired chats are kept in `telegram.json`, written like the code
@@ -2351,7 +2389,12 @@ connections end with the channel. The channels are the daemon's: a hub a termina
   and the end is one last edit without the cursor, never a second message. Pieces are scrubbed as they stream. A reply
   set aside (`chat_cancelled`) is deleted. A stimulus told while no chat is followed stays a notice, which the outbox
   delivers and retries. Approval
-  questions go to the paired chats, numbered (`/approve 3`, `/deny 3 reason`; a bare `/approve` answers the oldest);
+  questions carry the Inspector id in a copied reference (`/approve #id-0123456789ab`, `/deny #id-0123456789ab reason`).
+  A bare answer selects the oldest open question delivered to the sending chat. The receiver subscribes before replaying
+  the hub’s waiting questions, and reconciles again after pairing or stream loss. Accepted recipients are remembered for
+  the receiver’s lifetime. Old per-session numbers are refused. On shutdown the receiver releases its delivery receipts (D185).
+  Pairing adds one chat to the latest readable `telegram.json` under its write lock. A missing file starts empty. An unreadable existing file reports an error and stays in place. The code is spent and the chat is acknowledged only after the binding reaches disk (D188).
+  In Telegram,
   `/abort` (`/stop`) stops what works, the pool's tasks included. Only one process may poll a bot, and it is the
   hub's: no other process asks the chats anything.
 - **The inbound webhook** (`channels/webhook.rs`, `channels.webhook`, off by default, listening on
@@ -2376,13 +2419,24 @@ connections end with the channel. The channels are the daemon's: a hub a termina
   `notify.approvalSeconds` (60), passed to the channels. A question nobody can ever answer (a job's, which no
   interface attaches to) is denied at once. With
   nobody attached, notices go through the outbox; with an interface attached, to the channels, for a user who looked
-  away.
+  away. An attached approval stays eligible for a reminder until an outlet accepts it or the question closes.
+  After an unsuccessful attempt, the next check gives other due questions priority (D187).
 - **The outbox** (decisions D57, D58; `~/.nypi/outbox/notices.jsonl`). Everything nobody is watching is written and
   synced (`queued`: level, source, text, task) before anything is sent; `attempt` records which channels took it and
-  which failed; `seen` records an interface showing it. A notice is open until one channel takes it or one interface
-  shows it; open notices are sent again with backoff (a minute, doubling to an hour, eight tries, three days) by the
-  supervisor and the watchdog rounds, and the next terminal or TUI shows them as "While you were away". `nypi notices`
-  lists them with how each arrived. It is append-only but for one thing (`Outbox::compact`, decision D136): once the
+  which failed. `seen` records an interface showing it. Each sender reads the current receipt before dispatch.
+  The supervisor and watchdog retry unheard notices after a minute, doubling to an hour, up to eight tries or
+  three days. A pending WeChat receipt follows its own delivery rule above. The next terminal or TUI shows unheard
+  notices as "While you were away". For interactive terminals, the connected hub offers each outstanding notice
+  on the requesting link. The terminal confirms its id after flushing output or drawing its full-screen frame.
+  Reconnecting from a personal node uses the same hub outbox. An abandoned offer can be delivered again (D195).
+  `nypi notices` lists delivery outcomes and reports storage failures.
+  A local listing records a notice after flushing its output. For a carried listing, the hub asks for confirmation in
+  the command result, accepts a display receipt only on that command’s link, and records the offered ids together.
+  A broken pipe, an older client that closes the link, or a missing confirmation leaves delivery pending (D194).
+  The receipt is committed once per notice id after verifying that every offered id belongs to the current
+  outbox. If the journal changed and an id is gone, the confirmation fails as a group (D199).
+  Compaction reads outstanding schedule firings before deleting their receipts and defers cleanup on a read error.
+  The log is append-only between compactions (`Outbox::compact`, decision D136). Once the
   file is over 1 MiB and at least half its notices were heard of and untouched for 180 days, those are taken out; what is
   kept stays line for line, the new file is written whole and renamed under the log's write lock and a round lock, and
   the replaced file is watched for a second for a line another process was writing into it. Chat's replies count as watched while an interface is attached or the board has a
@@ -2397,8 +2451,9 @@ connections end with the channel. The channels are the daemon's: a hub a termina
   then to the notifier's services: paired Telegram chats (send-only, in a process that runs no Telegram channel of its
   own, the chats read from the paired file at each notice) and
   `notify.channels`: `desktop` (on a Mac, NyPi.app's own notification: handed to the running app as a file in
-  `run/app-notices/`, or to the installed app started with `--notify`, and delivered only once the app took the file;
-  one not taken in 4 s (8 s for an app just started) is taken back and said by `osascript`, as where there is no app,
+  `run/app-notices/`, or to the installed app started with `--notify`. After Notification Center accepts the request,
+  the app renames `.request` to `.accepted` in the same directory (D203). A refused request or one without a receipt
+  in 4 s (8 s for an app just started) is reclaimed and tried through `osascript`, as where there is no app,
   since `run/app.json` says which process the app is and not that it still answers (decision D136);
   `notify-send` on Linux; never from a test binary, which shows nothing and starts no app: this crate's own tests by
   `cfg!(test)`, any other crate's, unit or integration, by where cargo put it (`deps/<crate>-<hash>`, decision
@@ -2686,7 +2741,9 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   last registered report from each remote node and its authenticated link route. Platform counters use bytes and one-minute system load. Apple reports immediately free memory; Linux reads MemAvailable. Older nodes can omit them. A configured harness reports binary presence, enabled
   state, its latest recorded self-check and its task defaults. Open ACP sessions are counted from successful
   session creation to release, by home, device and profile. The hub card distinguishes the live Principal and
-  configured runner, Chat's model and Worker defaults. Tasks and schedules carry their recorded device. A
+  configured model and shows Chat’s model plus the full configured Principal and Worker routes, labeling native
+  as a direct API call. A remote machine’s profile is a capability report; the hub supplies the routing policy (D200).
+  Tasks and schedules carry their recorded device. A
   `cancelBlocked` board action conditionally appends cancellation to the ledger under the blocked record's timestamp.
   `/api/overview` uses the economics read model for today's native API calls and charges and reads WeChat's binding
   and push eligibility without exposing credentials or a correspondent's identity.
@@ -2803,7 +2860,7 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   colour rather than a mask, a running bar's sheen is moved, not repainted, and clocks tick in their own small parts
   rather than redrawing a whole run card each second; out of sight (`html[data-hidden]`) every animation rests. NyPi.app's
   web view is opaque and shown once its first page has loaded (a load that gave way to the next, as after a 401, is
-  not that load), and is hidden while the window is closed or in the Dock. A covered window keeps its view: WebKit
+  not that load), and is hidden while the window is closed or in the Dock. When its board connection fails, the native waiting card stays visible. The run-directory tick retries the original path with a delay from half a second to four seconds, or immediately when the board address changes. A covered window keeps its view: WebKit
   marks the page hidden by itself, and a hidden view would leave Mission Control's pictures of it blank. A reply streams
   as its text arrives, drawn once a frame with no pacing and no fade (decision D138, `StreamingMarkdown`): it is cut
   into Markdown blocks (`lib/blocks.ts`), each parsed alone and memoized by where it starts, so only the block being
@@ -2901,7 +2958,10 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   `principalStimulus` turn of `chat/turns.jsonl` that was told, with `choices` or a question in words (`ask_user`),
   carrying the turn's id, headline, question, choice labels and time. Chat folds the log once per appended
   turn. Each new user turn records `input.replyTo`, null for an ordinary message. A reply closes the named
-  decision, as does acknowledging `decision:<turn_id>`. Older user records with words or files and no input
+  decision, as does acknowledging `decision:<turn_id>` after its dismissal record is persisted (D173). If that
+  file or the turn log cannot confirm that a drafted reply still addresses an open question, the board refuses the
+  submission before it reaches Chat. When the dismissal history cannot be read, one alert reports the fault and the board still shows approvals and join requests. It reads
+  the repaired file at the next look. Older user records with words or files and no input
   metadata close the decisions that preceded them. The chat view includes outstanding questions outside its
   recent tail. The stream names the turn ids removed from this view, so projecting a delta and opening the
   page afresh yield the same cards (D162). A task that ends asking the user,
@@ -2953,11 +3013,17 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   opened), the Outbox, and Specialists; `/api/schedules` every schedule with its trigger in parts and whether it
   fires again (decision D148: `repeat` is false for a time named once and for a condition set to fire once), its
   next time, and the trace it last started. `/api/telemetry` adds up the workers' audit logs, chat's turns, the decision journal, and the ledger by
-  day, plane, model, and tool (calls, cost, the token split and cache hit rate, latency, errors and timeouts,
-  percentiles), and reliability (retries recovered, compactions, nudges, reviews sent back, unchecked changes, events
+  day, plane, auxiliary service, model, and tool. Reflection, Portrait, the Thinking Observer, Guardian and
+  compaction record a `model_service` receipt with the model, usage, outcome and elapsed time for each returned
+  provider attempt (D209). A receipt carries no request or response text. Its session and proven task context are captured at initiation. A delayed reflection keeps the originating task, round, trace and prompt pulse even after another run starts (D214). Reflection, Guardian and the Thinking Observer recheck harness authority on each provider attempt, including after a retry delay. An observer only steers the originating run (D215). Its reported usage contributes once to the
+  day and model totals and to its service's breakdown. Older logs without receipts have no recoverable auxiliary usage.
+  The endpoint includes the token split and cache hit rate, latency, errors and timeouts,
+  percentiles, and reliability (retries recovered, compactions, nudges, reviews sent back, unchecked changes, events
   dropped). What was spent is the read model's economics (decision D121, §4.12), so Health and `inspect_system`
-  give the same tokens, costs, and cache hit rate, the Principal's counted by the model calls its activations logged
-  (decision D135).
+  give the same tokens, costs, and cache hit rate. Each recorded Principal call counts at its own time and under
+  its reported model, including CLI calls with no reported tokens or API cost. A decision supplies missing usage
+  from older logs (decision D135). Telemetry reports a read error if a required journal is unavailable. The home
+  screen can still show the Principal's state with the day's cost unknown.
 - **`nypi board`** while a board runs opens it rather than fail on its port (decision D102): NyPi.app on a Mac that
   has it, else the default browser at the link (`open`, or `xdg-open` where Linux has a display), and prints the link;
   `--port`, `--local`, or `--new-token` start a board as before, and `--link` only prints.
@@ -3036,20 +3102,22 @@ and to repair (settings, prompts). The program hands it a `Host`: the page's fil
   registry knows it, and never "none" for chat or work), and `savePrompt` and `resetPrompt` write or remove one file in
   `prompt/`; nothing else can be named. The planes pick both up from their next turn (§4.3). A key is written only into
   a file that reads as settings (decision D135).
-- **Who runs the Principal** (decision D137). `principal` holds the runner as written, the choices, the agent it comes
-  to (`auto` followed), that agent's own model, why it cannot run as the settings are, whether NyPi's own loop takes
-  over, and that loop's model. It is worked out in one place (`settings::principal`), which the Principal's card
-  reads too. `setPrincipalRunner` takes `native`,
-  `auto`, `agy`, or a name under `tasks.acpAgents`, exactly as offered, and refuses a name that is not set up, an agent
-  that is turned off, and an `auto` that leads to either; `setPrincipalFallback` writes `principal.fallbackToNative`.
-  The page has both on the Principal's card, whose model is called the fallback model while an agent runs. Why an
-  agent cannot run is a fact too (`RunnerProblem`: not set up, or turned off), which the page words; the board's own
-  sentence for it (`settings::problem_words`) is for an action it refuses (decision D148).
+- **Principal and Worker executors** (D170). `SettingsView.principal` and `worker` carry each
+  plane's effective order and its per-harness model selections. `setRunnerOrder` validates a
+  nonempty list of distinct configured executors. `setRunnerModel` persists a model for one
+  harness and role. Native continues to use its existing model slot. Opening Settings or returning from a hidden tab reloads the saved settings, preserves any manual model edit and shares one discovery across both cards (D189).
+  With the native Codex adapter this visit also reads `account/read` with `refreshToken: false` and, for a ChatGPT
+  account, `account/rateLimits/read` (D211). Only sign-in, an explicit service refusal, and the primary and secondary
+  usage percentages for Codex's general bucket reach the page. A slow or unsupported limits read preserves the
+  catalog and any sign-in already observed. Generic ACP probes preserve typed startup refusals. A metadata visit
+  starts no model turn and cannot clear an outage recorded by actual work. Historical results are labelled separately.
+  A separate same-origin read of `/api/settings/runners` probes local profiles with bounded
+  concurrency and deadlines. A fresh session returns supported model IDs or a diagnostic.
+  The probe uses the check sandbox with no tools and sends no inference prompt.
 - **The Global Duty Review's switch** (decision D145). `globalReview` on `/api/settings` (`GlobalReviewSetting`) holds
-  the one thing there is to set, `enabled`, and beside it what is only read:
-  the two clocks in minutes as `nypi-core` has them, today's count of reviews (a count only: there is no day's limit
-  to stand against, decision D146), and when the last one ended and what came of
-  it. `setGlobalReview { enabled }` is the one action: it writes `globalReview.enabled` into the user's own
+  the one thing there is to set, `enabled`, and the two clocks in minutes as `nypi-core` has them. When enabled,
+  the card reads today's count and the latest outcome through `/api/brain/review`. If history cannot be read, its
+  error and retry stay on that card and all settings remain available (D197). `setGlobalReview { enabled }` is the one action: it writes `globalReview.enabled` into the user's own
   `settings.json`, leaves whatever an older file says under `dmn`, `autopilot`, and `goals` as it is (the explicit
   switch stands over it), and wakes the Principal's runner in the same process, so the switch is followed at once
   with no restart. The page draws one card with a two-state control (关闭, 开启) that saves as it is pressed, the

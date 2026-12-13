@@ -73,7 +73,46 @@ fn error(id: Value, why: &str) -> Frame {
     Frame::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":why}}))
 }
 
+/// Private client request supported only by the in-process Codex adapter. No identity or credential crosses it.
+const PROBE_ACCOUNT: &str = "_nypi/account/read";
+const PROBE_LIMITS: &str = "_nypi/account/limits";
+
+/// The account discriminator retained from app-server. Names, email and credentials stay out of ACP.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum SignIn {
+    SignedOut,
+    Subscription,
+    Other,
+}
+
+/// Optional reads share the remaining discovery deadline. Receiving account status before a
+/// slow limits response still lets the settings page show that the user is signed in.
+pub(crate) async fn probe_account(
+    client: &crate::acp::AcpClient,
+    deadline: tokio::time::Instant,
+) -> Option<crate::acp_worker::ProbeAccount> {
+    use crate::acp_worker::ProbeAccount;
+    let deadline = deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+    let read = |method| tokio::time::timeout_at(deadline, client.request(method, json!({})));
+    let state: SignIn = serde_json::from_value(read(PROBE_ACCOUNT).await.ok()?.ok()?).ok()?;
+    let signed_in = ProbeAccount { signed_in: true, ..Default::default() };
+    match state {
+        SignIn::SignedOut => Some(ProbeAccount {
+            unavailable: Some(nypi_node::proto::HarnessUnavailable::SignedOut),
+            ..Default::default()
+        }),
+        SignIn::Other => Some(signed_in),
+        SignIn::Subscription => {
+            let limits =
+                read(PROBE_LIMITS).await.ok().and_then(Result::ok).and_then(|value| serde_json::from_value(value).ok());
+            Some(limits.unwrap_or(signed_in))
+        }
+    }
+}
+
 enum Pending {
+    ProbeAccount(Value),
+    ProbeLimits(Value),
     Init(Value),
     Models(Value),
     Config(Value, Value),
@@ -95,6 +134,26 @@ struct Thread {
     streamed: std::collections::HashSet<String>,
 }
 
+/// Codex uses distinct response contracts for tool decisions, MCP forms and turn grants.
+enum ApprovalReply {
+    Decision,
+    Elicitation,
+    Permissions(Value),
+}
+
+impl ApprovalReply {
+    fn answer(&self, id: &Value, allowed: bool) -> Frame {
+        let decision = if allowed { "accept" } else { "decline" };
+        let result = match self {
+            Self::Decision => json!({"decision":decision}),
+            Self::Elicitation => json!({"action":decision,"content":if allowed {json!({})} else {Value::Null}}),
+            Self::Permissions(requested) => json!({"permissions":if allowed {requested.clone()} else {json!({})},
+                "scope":"turn","strictAutoReview":true}),
+        };
+        Frame::Server(json!({"id":id,"result":result}))
+    }
+}
+
 struct Bridge {
     mode: CodexMode,
     next: u64,
@@ -102,7 +161,7 @@ struct Bridge {
     models: Vec<Value>,
     threads: HashMap<String, Thread>,
     // Only a real server question gets an answer from NyPi, at most once.
-    questions: HashMap<String, (String, Value)>,
+    questions: HashMap<String, (String, Value, ApprovalReply)>,
 }
 
 impl Bridge {
@@ -133,19 +192,22 @@ impl Bridge {
         let session = params["sessionId"].as_str().unwrap_or_default();
         let frame = match message["method"].as_str() {
             None => {
-                let Some((_, original)) = id.as_str().and_then(|id| self.questions.remove(id)) else {
+                let Some((_, original, reply)) = id.as_str().and_then(|id| self.questions.remove(id)) else {
                     return Vec::new();
                 };
                 let outcome = &message["result"]["outcome"];
                 let allowed = outcome["outcome"] == "selected" && outcome["optionId"] == "allow";
-                let decision = if allowed { "accept" } else { "decline" };
-                Frame::Server(json!({"id":original, "result":{"decision":decision}}))
+                reply.answer(&original, allowed)
             }
             Some("initialize") => {
                 let client = json!({"name":"nypi", "version":env!("CARGO_PKG_VERSION")});
                 let params = json!({"clientInfo":client,"capabilities":{"experimentalApi":true}});
                 self.request("initialize", params, Some(Pending::Init(id)))
             }
+            Some(PROBE_ACCOUNT) => {
+                self.request("account/read", json!({"refreshToken":false}), Some(Pending::ProbeAccount(id)))
+            }
+            Some(PROBE_LIMITS) => self.request("account/rateLimits/read", Value::Null, Some(Pending::ProbeLimits(id))),
             Some("session/new") => match wire::thread_start(params, self.mode) {
                 Ok(start) => {
                     self.request("config/read", json!({"cwd":params["cwd"]}), Some(Pending::Config(id, start)))
@@ -154,7 +216,7 @@ impl Bridge {
             },
             Some("session/close") => {
                 let thread = self.threads.remove(session);
-                self.questions.retain(|_, (owner, _)| owner != session);
+                self.questions.retain(|_, (owner, _, _)| owner != session);
                 let mut frames = Vec::new();
                 if let Some(turn) = thread.and_then(|thread| thread.turn) {
                     frames.push(self.request("turn/interrupt", json!({"threadId":session,"turnId":turn}), None));
@@ -235,12 +297,12 @@ impl Bridge {
                     return vec![];
                 }
                 thread.turn = None;
-                self.questions.retain(|_, (thread, _)| thread != sid);
+                self.questions.retain(|_, (thread, _, _)| thread != sid);
                 let id = thread.prompt.take().expect("active prompt");
                 return vec![match p["turn"]["status"].as_str() {
                     Some("completed") => result(id, json!({"stopReason":"end_turn","usage":thread.usage})),
                     Some("interrupted") => result(id, json!({"stopReason":"cancelled","usage":thread.usage})),
-                    _ => error(id, p["turn"]["error"]["message"].as_str().unwrap_or("Codex turn failed")),
+                    _ => wire::failure(id, &p["turn"]["error"]),
                 }];
             }
             if p["turnId"].as_str() != thread.turn.as_deref() {
@@ -259,6 +321,24 @@ impl Bridge {
         let r = &msg["result"];
         let failure = msg.get("error");
         match pending {
+            Pending::ProbeAccount(id) => {
+                let state = match r["account"]["type"].as_str() {
+                    Some("chatgpt") => Some(SignIn::Subscription),
+                    Some("apiKey" | "amazonBedrock") => Some(SignIn::Other),
+                    _ if r.get("account") == Some(&Value::Null) && r["requiresOpenaiAuth"] == true => {
+                        Some(SignIn::SignedOut)
+                    }
+                    // A terminal authentication error is also conclusive. An unsupported method gives no status.
+                    _ if failure.and_then(wire::account_error)
+                        == Some(nypi_node::proto::HarnessUnavailable::SignedOut) =>
+                    {
+                        Some(SignIn::SignedOut)
+                    }
+                    _ => None,
+                };
+                vec![result(id, json!(state))]
+            }
+            Pending::ProbeLimits(id) => vec![result(id, json!(wire::account_limits(r)))],
             Pending::Turn(sid, prompt) => {
                 let Some(thread) = self.threads.get_mut(&sid) else {
                     // The session closed while turn/start was in flight. Its new turn still needs stopping.
@@ -272,12 +352,7 @@ impl Bridge {
                     return vec![];
                 }
                 if failure.is_some() || r["turn"]["id"].as_str().is_none() {
-                    return thread
-                        .prompt
-                        .take()
-                        .map(|id| error(id, msg["error"]["message"].as_str().unwrap_or("missing Codex turn id")))
-                        .into_iter()
-                        .collect();
+                    return thread.prompt.take().map(|id| wire::failure(id, &msg["error"])).into_iter().collect();
                 }
                 let turn = r["turn"]["id"].clone();
                 thread.turn = turn.as_str().map(str::to_owned);
@@ -296,7 +371,17 @@ impl Bridge {
             | Pending::Forward(id)
                 if failure.is_some() =>
             {
-                vec![Frame::Client(json!({"jsonrpc":"2.0","id":id,"error":failure}))]
+                use nypi_node::proto::HarnessUnavailable::*;
+                let mut error = msg["error"].clone();
+                // Carry account refusals across the same ACP boundary used by other harnesses.
+                if let Some(reason) = wire::account_error(&error) {
+                    error["code"] = json!(match reason {
+                        Quota => 402,
+                        RateLimited => 429,
+                        SignedOut => -32000,
+                    });
+                }
+                vec![Frame::Client(json!({"jsonrpc":"2.0","id":id,"error":error}))]
             }
             Pending::Init(id) => vec![
                 Frame::Server(json!({"method":"initialized","params":{}})),
@@ -368,40 +453,81 @@ impl Bridge {
 
     /// Missing targets, additional privileges and unknown server requests fail closed.
     fn approval(&mut self, method: &str, p: &Value, id: &Value) -> Frame {
-        let deny = || Frame::Server(json!({"id":id,"result":{"decision":"decline"}}));
-        let kind = match method {
-            "item/commandExecution/requestApproval" => "execute",
-            "item/fileChange/requestApproval" => "edit",
-            "item/permissions/requestApproval" => {
-                return Frame::Server(json!({"id":id,"result":{"permissions":{},"scope":"turn"}}));
-            }
-            "mcpServer/elicitation/request" => return Frame::Server(json!({"id":id,"result":{"action":"decline"}})),
+        let (kind, reply) = match method {
+            "item/commandExecution/requestApproval" => ("execute", ApprovalReply::Decision),
+            "item/fileChange/requestApproval" => ("edit", ApprovalReply::Decision),
+            "item/permissions/requestApproval" => ("other", ApprovalReply::Permissions(p["permissions"].clone())),
+            "mcpServer/elicitation/request" => ("other", ApprovalReply::Elicitation),
             _ => return Frame::Server(json!({"id":id,"error":{"code":-32601,"message":"unsupported server request"}})),
         };
+        let deny = || reply.answer(id, false);
         let sid = p["threadId"].as_str().unwrap_or_default();
         let Some(thread) = self.threads.get(sid) else { return deny() };
-        if thread.turn.is_none() || thread.turn.as_deref() != p["turnId"].as_str() || thread.prompt.is_none() {
+        let uncorrelated = p["turnId"].is_null() && matches!(reply, ApprovalReply::Elicitation);
+        if thread.turn.is_none()
+            || thread.prompt.is_none()
+            || (!uncorrelated && thread.turn.as_deref() != p["turnId"].as_str())
+        {
             return deny();
         }
         let item = p["itemId"].as_str().unwrap_or_default();
         let mut call =
             thread.calls.get(item).cloned().unwrap_or_else(|| json!({"toolCallId":item,"name":kind,"kind":kind}));
-        if kind == "execute" {
+        if matches!(reply, ApprovalReply::Elicitation) {
+            // Only the harness-generated confirmation is an approval. Forms asking for data
+            // and browser sign-ins need actual user input.
+            let meta = &p["_meta"];
+            if !matches!(p["mode"].as_str(), Some("form" | "openai/form"))
+                || meta["codex_approval_kind"] != "mcp_tool_call"
+                || meta["codex_requires_user_input"] == true
+                || p["requestedSchema"]["properties"].as_object().is_none_or(|fields| !fields.is_empty())
+                || p["requestedSchema"]["required"].as_array().is_some_and(|keys| !keys.is_empty())
+            {
+                return deny();
+            }
+            let (Some(server), Some(tool)) = (p["serverName"].as_str(), meta["tool_name"].as_str()) else {
+                return deny();
+            };
+            // Keep server and tool separate so a crafted name cannot look like the nonce server.
+            let eager = format!("mcp__{server}__{tool}");
+            let mut matches = thread
+                .calls
+                .iter()
+                .filter(|(_, call)| call["name"] == eager && call["rawInput"] == meta["tool_params"]);
+            let item = matches.next().map(|(id, _)| id).filter(|_| matches.next().is_none());
+            if uncorrelated && item.is_none() {
+                return deny();
+            }
+            let call_id = item.cloned().unwrap_or_else(|| format!("mcp-{id}"));
+            call = json!({"toolCallId":call_id, "kind":"other","name":"call_mcp_tool",
+                "rawInput":{"ServerName":server,"ToolName":tool,"Arguments":meta["tool_params"]}});
+        } else if let ApprovalReply::Permissions(profile) = &reply {
+            let Some(paths) = wire::permission_paths(profile) else { return deny() };
+            call = json!({"toolCallId":item,"name":"permissions","kind":"edit","locations":paths,"rawInput":profile});
+        } else if kind == "execute" {
             if let Some(command) = p["command"].as_str() {
                 call["rawInput"] = json!({"command":command,"cwd":p["cwd"]});
             }
-            if call["rawInput"]["command"].as_str().is_none()
-                || !p["additionalPermissions"].is_null()
-                || !p["networkApprovalContext"].is_null()
-            {
+            if call["rawInput"]["command"].as_str().is_none() {
                 return deny();
+            }
+            if let Some(profile) = p.get("additionalPermissions").filter(|value| !value.is_null()) {
+                let Some(paths) = wire::permission_paths(profile) else { return deny() };
+                call["locations"] = json!(paths);
+                call["rawInput"]["additionalPermissions"] = profile.clone();
+            }
+            if let Some(network) = p.get("networkApprovalContext").filter(|value| !value.is_null()) {
+                if network["host"].as_str().is_none() || network["protocol"].as_str().is_none() {
+                    return deny();
+                }
+                call["rawInput"]["networkApprovalContext"] = network.clone();
             }
         } else if !p["grantRoot"].is_null() || call["locations"].as_array().is_none_or(Vec::is_empty) {
             return deny();
         }
         self.next += 1;
         let key = format!("ask-{}", self.next);
-        self.questions.insert(key.clone(), (sid.into(), id.clone()));
+        self.questions.insert(key.clone(), (sid.into(), id.clone(), reply));
         Frame::Client(json!({"jsonrpc":"2.0","id":key,"method":"session/request_permission","params":{
             "sessionId":sid,"toolCall":call,"options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
         }}))

@@ -270,6 +270,39 @@ async fn the_supervisor_keeps_an_update_that_stays_up_and_puts_back_one_that_doe
     assert_eq!(update::state(&paths).last_applied.as_deref(), Some("0.4.1"));
 }
 
+/// Run the same idle check as the supervisor against a signed fixture release. The installed
+/// stub must stay in place until each source of work state can be read again.
+#[tokio::test]
+async fn unreadable_work_state_defers_an_unattended_update_until_repaired() {
+    let pair = crate::release::generate().unwrap();
+    let server = Server::default();
+    let base = server.start().await;
+    publish(&server, &pair, "0.4.1", &tarball(&[("nypi", stub("0.4.1"))]), None);
+    let mut settings = Settings::default();
+    settings.update.mode = UpdateMode::Auto;
+    for source in ["principal", "ledger", "node"] {
+        let (_home, paths) = home();
+        let file = match source {
+            "principal" => paths.principal_status(),
+            "ledger" => paths.ledger(),
+            _ => paths.node_status(),
+        };
+        std::fs::create_dir_all(&file).unwrap();
+        let client = updater(&paths, &base, &pair.public, "0.4.0");
+        let run = || update::background(&paths, &settings, &client, || crate::supervisor::idle(&paths), async |_| {});
+        assert!(!run().await, "{source} unavailable: updater replaced its installed binary");
+        assert_eq!(installed(&paths), b"old");
+
+        // The next due check must succeed when the original store is healthy or genuinely absent.
+        std::fs::remove_dir(file).unwrap();
+        let mut state = update::state(&paths);
+        state.last_check = None;
+        update::save_state(&paths, &state);
+        assert!(run().await, "{source} repaired: an idle machine can update");
+        assert_eq!(installed(&paths), stub("0.4.1"));
+    }
+}
+
 /// The background check: told once per version; a relay is told, never updated unasked; an idle
 /// machine in auto mode is updated; a busy one waits.
 #[tokio::test]

@@ -141,7 +141,7 @@ enum Command {
     Run {
         text: String,
         pulse: PulseId,
-        request: RunRequest,
+        request: Box<RunRequest>,
         slot: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     Resume {
@@ -180,6 +180,98 @@ pub struct WorkerHandle {
     runs_on: crate::runtime::RunsOn,
 }
 
+impl crate::runtime::RuntimeOptions {
+    /// Consult the target while deciding, before a task, a feedback round, or an in-turn fallback
+    /// opens a session. The node owns the account and the binary installed there.
+    pub(crate) fn check_worker_harness(
+        &self,
+        device: Option<&str>,
+        name: &str,
+        profile: Option<&crate::config::AcpAgentSettings>,
+        outages: &crate::acp_worker::availability::Outages,
+        cooldown: u64,
+    ) -> Result<(), crate::task_pool::Unreachable> {
+        use crate::task_pool::Unreachable::Missing;
+        let account = if let Some(device) = device {
+            let devices = self.devices.as_ref().map(|lookup| lookup.devices()).unwrap_or_default();
+            let known = devices
+                .iter()
+                .find(|known| known.name == device)
+                .ok_or_else(|| Missing(format!("no device named {device} is known")))?;
+            if !known.connected {
+                return Err(Missing(format!("{device} is not connected")));
+            }
+            let harness = known
+                .harnesses
+                .iter()
+                .find(|harness| harness.name == name)
+                .ok_or_else(|| Missing(format!("{device} does not host the coding agent {name}")))?;
+            if !harness.available {
+                return Err(Missing(format!("{device} has the coding agent {name}, but it cannot start there")));
+            }
+            let host = crate::acp_worker::availability::RemoteAccount {
+                device: device.into(),
+                peer_key: known.peer_key.clone(),
+            };
+            if let Some(report) = &harness.profile {
+                outages.on_device_report(&host, name, report);
+            }
+            Some(host)
+        } else {
+            let profile = profile.ok_or_else(|| Missing(format!("No coding agent is named {name}")))?;
+            self.check_local_harness(name, profile)?;
+            None
+        };
+        if outages.cooling(account.as_ref(), name, cooldown) {
+            return Err(Missing(format!("{name} is in account cooldown")));
+        }
+        Ok(())
+    }
+
+    /// Resolve an alert against the same authenticated peer as the current admission.
+    pub(crate) fn outage_reported(
+        &self,
+        outages: &crate::acp_worker::availability::Outages,
+        device: Option<&str>,
+        agent: &str,
+    ) -> bool {
+        let account = device.map(|name| {
+            let peer_key = self
+                .devices
+                .as_ref()
+                .and_then(|lookup| lookup.devices().into_iter().find(|d| d.name == name))
+                .and_then(|d| d.peer_key);
+            crate::acp_worker::availability::RemoteAccount { device: name.into(), peer_key }
+        });
+        outages.reported(account.as_ref(), agent)
+    }
+
+    /// Scripted providers start only an explicitly supplied connector, even on fallback.
+    fn check_local_harness(
+        &self,
+        name: &str,
+        profile: &crate::config::AcpAgentSettings,
+    ) -> Result<(), crate::task_pool::Unreachable> {
+        use crate::task_pool::Unreachable;
+        if !profile.enabled {
+            return Err(Unreachable::Missing(format!("the coding agent {name} is turned off")));
+        }
+        if self.acp.is_some() {
+            return Ok(());
+        }
+        let scripted = self.stream_fn.is_some() || self.model.as_deref().is_some_and(|model| model.starts_with("faux"));
+        if scripted {
+            return Err(Unreachable::Scripted);
+        }
+        crate::acp_worker::resolve_binary(&profile.binary).map(|_| ()).ok_or_else(|| {
+            Unreachable::Missing(format!(
+                "the coding agent {name}'s program ({}) was not found; install it or change tasks.runnerOrder",
+                profile.binary
+            ))
+        })
+    }
+}
+
 impl WorkerHandle {
     /// The running task, or None when idle.
     pub fn current(&self) -> Option<TaskInfo> {
@@ -192,6 +284,23 @@ impl WorkerHandle {
 
     /// What its runs are carried out on, in a few words (decision D144): `provider/model, thinking
     /// high`, or a coding agent as `agy/<model>`. None before its runtime said.
+    pub(crate) fn executor(&self) -> crate::config::WorkerRunner {
+        self.runs_on.executor()
+    }
+
+    /// A feedback round stays retryable if another paired computer now holds the worker's device name.
+    pub(crate) fn check_review_host(&self) -> Result<(), String> {
+        let Some(account) = self.runs_on.remote_account() else { return Ok(()) };
+        // A directly supplied node without a hub register has its own stable connection.
+        let Some(lookup) = &self.template.devices else { return Ok(()) };
+        let current = lookup.devices().into_iter().find(|known| known.name == account.device && known.connected);
+        let Some(host) = current else { return Err(format!("{} is not connected", account.device)) };
+        if host.peer_key != account.peer_key {
+            return Err(format!("{} is connected under a different pairing", account.device));
+        }
+        Ok(())
+    }
+
     pub fn runs_on(&self) -> Option<String> {
         self.runs_on.describe()
     }
@@ -218,32 +327,22 @@ impl WorkerHandle {
         self.template.live_settings.as_ref().map(|live| live.settings()).unwrap_or_default()
     }
 
-    /// Whether the ACP agent `name`, set up as `profile`, can carry out a task here: turned on and
-    /// its program found, or a connection given (the tests). A runtime given a scripted stream
-    /// or model starts no real agent, so tests never reach one by accident.
+    pub(crate) fn outage_reported(
+        &self,
+        outages: &crate::acp_worker::availability::Outages,
+        device: Option<&str>,
+        agent: &str,
+    ) -> bool {
+        self.template.outage_reported(outages, device, agent)
+    }
+
+    /// Whether this computer's configured harness can accept a worker round now.
     pub fn acp_reachable(
         &self,
         name: &str,
         profile: &crate::config::AcpAgentSettings,
     ) -> Result<(), crate::task_pool::Unreachable> {
-        use crate::task_pool::Unreachable;
-        if !profile.enabled {
-            return Err(Unreachable::Missing(format!("the coding agent {name} is turned off")));
-        }
-        if self.template.acp.is_some() {
-            return Ok(());
-        }
-        let scripted = self.template.stream_fn.is_some()
-            || self.template.model.as_deref().is_some_and(|model| model.starts_with("faux"));
-        if scripted {
-            return Err(Unreachable::Scripted);
-        }
-        crate::acp_worker::resolve_binary(&profile.binary).map(|_| ()).ok_or_else(|| {
-            Unreachable::Missing(format!(
-                "the coding agent {name}'s program ({}) was not found; install it or set tasks.defaultRunner",
-                profile.binary
-            ))
-        })
+        self.worker_harness(None, name, Some(profile))
     }
 
     /// Whether this worker's runtime knows the hub's devices (decision D79).
@@ -257,24 +356,26 @@ impl WorkerHandle {
         self.template.devices.as_ref().is_some_and(|devices| devices.devices().iter().any(|known| known.name == device))
     }
 
-    /// Whether the device `device` can host the coding agent `name` now: connected, and
-    /// declaring it available (decision D110). The device's own settings decide that.
+    /// Whether the target node can accept this harness and account now.
     pub fn acp_reachable_on(&self, device: &str, name: &str) -> Result<(), crate::task_pool::Unreachable> {
-        use crate::task_pool::Unreachable;
-        let devices = self.template.devices.as_ref().map(|devices| devices.devices()).unwrap_or_default();
-        let Some(known) = devices.iter().find(|known| known.name == device) else {
-            return Err(Unreachable::Missing(format!("no device named {device} is known")));
-        };
-        if !known.connected {
-            return Err(Unreachable::Missing(format!("{device} is not connected")));
-        }
-        match known.harnesses.iter().find(|harness| harness.name == name) {
-            Some(harness) if harness.available => Ok(()),
-            Some(_) => {
-                Err(Unreachable::Missing(format!("{device} has the coding agent {name}, but it cannot start there")))
-            }
-            None => Err(Unreachable::Missing(format!("{device} does not host the coding agent {name}"))),
-        }
+        self.worker_harness(Some(device), name, None)
+    }
+
+    /// A new task and a new round use the same check as a runtime switching executors.
+    fn worker_harness(
+        &self,
+        device: Option<&str>,
+        name: &str,
+        profile: Option<&crate::config::AcpAgentSettings>,
+    ) -> Result<(), crate::task_pool::Unreachable> {
+        let outages = crate::acp_worker::availability::Outages::for_home(&self.paths().home);
+        self.template.check_worker_harness(
+            device,
+            name,
+            profile,
+            &outages,
+            self.settings_now().principal.fallback_cooldown_seconds,
+        )
     }
 
     pub(crate) fn pool_slots(&self, max: usize) -> Arc<tokio::sync::Semaphore> {
@@ -329,7 +430,11 @@ impl WorkerHandle {
         info.cancel = request.cancel.get_or_insert_default().clone();
         *state = Some(info);
         drop(state);
-        if self.commands.send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request, slot }).is_err() {
+        if self
+            .commands
+            .send(Command::Run { text: text.to_string(), pulse: pulse.clone(), request: Box::new(request), slot })
+            .is_err()
+        {
             *self.state.lock().unwrap() = None;
             return Err("The worker has stopped".into());
         }
@@ -519,7 +624,7 @@ pub fn spawn_then(
         while let Some(command) = inbox.recv().await {
             let (text, pulse, trace_id, work, slot) = match command {
                 Command::Run { text, pulse, request, slot } => {
-                    (text, pulse, request.trace_id.clone(), Work::Task(Box::new(request)), slot)
+                    (text, pulse, request.trace_id.clone(), Work::Task(request), slot)
                 }
                 Command::Resume { cancel, text, pulse, id, trace_id, slot } => {
                     (text, pulse, trace_id, Work::Resume(id, cancel), slot)

@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use nypi_core::config::Paths;
 use nypi_hub_proto::{Command, Request};
 
 use self::app::{App, Level};
@@ -62,15 +61,11 @@ impl Ending {
     }
 }
 
-pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
+pub async fn run(mut link: Link, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
     let hello = link.hello.clone();
     let mut app = App::new(&hello, show_thinking);
     if !hello.has_key {
         app.notice(Level::Warn, format!("No API key found for {}.", app.worker_model));
-    }
-    // What nobody could be told while no interface was open is told now (decision D57).
-    for notice in crate::notify::missed(paths, "the full-screen UI") {
-        app.notice(Level::Warn, crate::notify::missed_line(&notice));
     }
     if hello.busy {
         app.notice(Level::Info, format!("{} is working on a task; /task shows it.", hello.agent()));
@@ -87,6 +82,8 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
         say(&mut app, text);
     }
 
+    link.send(&Request::new(None, Command::ReadMissedNotices)).await?;
+    let mut pending_display = None;
     let mut code = 0;
     let mut lost = false;
     while !app.quit {
@@ -94,6 +91,10 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
             link.send(&command).await?;
         }
         terminal.draw(|frame| view::draw(frame, &app))?;
+        // Queueing the entry for a redraw is not a receipt. The first successful frame commits the display.
+        if let Some(notice) = pending_display.take() {
+            link.send(&Request::new(None, Command::NoticeDisplayed { notice })).await?;
+        }
         tokio::select! {
             key = keys.next() => {
                 match key {
@@ -108,7 +109,12 @@ pub async fn run(mut link: Link, paths: &Paths, first: Option<String>, show_thin
                 typing.publish(&mut app);
             },
             record = link.next() => match record? {
-                Some(record) => app.on_record(&record),
+                Some(record) => {
+                    if let nypi_hub_proto::FromHub::MissedNotice(notice) = &record.body {
+                        pending_display = Some(notice.id.clone());
+                    }
+                    app.on_record(&record);
+                }
                 None => {
                     (code, lost) = (1, true);
                     break;
@@ -192,9 +198,6 @@ fn submit(app: &mut App) {
         Typed::Local(note) => app.notice(Level::Info, note),
         Typed::Command(command) => {
             match &command.command {
-                Command::ApprovalResponse { approved, .. } => {
-                    app.notice(Level::Info, if *approved { "Approved" } else { "Denied" });
-                }
                 Command::Abort => {
                     app.notice(Level::Warn, if app.busy() { "Stopping what runs" } else { "Nothing is running" });
                 }

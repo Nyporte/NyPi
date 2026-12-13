@@ -101,6 +101,7 @@ impl Runtime {
             board.model(&model.reference(), model.context_window);
         }
         *self.session.lock().unwrap() = session;
+        self.note_model_selection();
     }
 
     /// Continue from just before the user message `entry_id`, in a new session holding the path

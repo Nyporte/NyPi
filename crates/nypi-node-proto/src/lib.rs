@@ -198,6 +198,25 @@ pub struct HarnessDeclaration {
     pub mcp_transport: Option<FabricTransport>,
 }
 
+/// A refusal reported by the harness itself. The hub carries this independently of login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HarnessUnavailable {
+    Quota,
+    RateLimited,
+    SignedOut,
+}
+
+impl std::fmt::Display for HarnessUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Quota => "quota exhausted",
+            Self::RateLimited => "rate limited",
+            Self::SignedOut => "sign-in required",
+        })
+    }
+}
+
 /// A machine's own profile and the result of its last explicit sign-in and message check.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -206,11 +225,29 @@ pub struct HarnessProfile {
     pub enabled: bool,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// Whether this machine, when acting as a hub, permits native after this named worker.
     pub fallback: bool,
     pub checked_at: Option<String>,
+    /// Timestamp of the last conclusive account check; an unrelated diagnostic can be newer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_checked_at: Option<String>,
     #[serde(default)]
     pub signed_in: Option<bool>,
+    pub unavailable: Option<HarnessUnavailable>,
     pub passed: Option<bool>,
+}
+
+impl HarnessProfile {
+    /// Older nodes supplied one timestamp when their diagnostic reached the account.
+    pub fn account_time(&self) -> Option<&str> {
+        if let Some(at) = self.account_checked_at.as_deref() {
+            return Some(at);
+        }
+        if self.unavailable.is_some() || self.signed_in.is_some() || self.passed == Some(true) {
+            return self.checked_at.as_deref();
+        }
+        None
+    }
 }
 
 /// How a harness on a node reaches the task's Fabric MCP endpoint on that node's loopback.

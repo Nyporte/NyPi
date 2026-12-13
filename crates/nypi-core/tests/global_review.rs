@@ -8,6 +8,9 @@
 //! Principal of a home reviews by the clocks; and what a review opens with is put together once,
 //! when it starts, each thing in one place (decision D149).
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +35,7 @@ fn started(
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
     std::fs::write(paths.settings(), settings.to_string()).unwrap();
+    native::enable(home.path(), &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.path().to_path_buf(),
         paths: Some(paths.clone()),
@@ -101,7 +105,13 @@ async fn waited(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> 
 
 /// The reviews recorded so far: why each ran and what it came to.
 fn reviews(paths: &Paths) -> Vec<(Why, Outcome)> {
-    PassLog::new(paths.dmn_passes()).load().iter().map(|pass| (pass.why, pass.outcome)).collect()
+    PassLog::new(paths.dmn_passes())
+        .day(chrono::Utc::now())
+        .unwrap()
+        .passes
+        .iter()
+        .map(|pass| (pass.why, pass.outcome))
+        .collect()
 }
 
 /// How many Global Duty Reviews the model was asked for.
@@ -134,7 +144,7 @@ async fn a_fresh_start_waits_ten_minutes_and_a_review_that_did_nothing_is_follow
     // What it opens with is the radar and its pack; the message itself carries no state.
     assert!(opened(first).contains("your duties.]\n\nStep back as the General Manager"), "{}", opened(first));
     assert!(opening(first).contains("### reviews · the reviews before this one"), "{}", opening(first));
-    let pass_kept = PassLog::new(paths.dmn_passes()).load().pop().unwrap();
+    let pass_kept = PassLog::new(paths.dmn_passes()).day(chrono::Utc::now()).unwrap().passes.last().unwrap().clone();
     assert_eq!(pass_kept.kind, PassKind::GlobalReview);
     // It is the Principal's P2 activation, in its index and its journal like any other, and the
     // pass says which one it was.
@@ -362,7 +372,7 @@ async fn one_review_at_a_time_and_the_user_goes_first() {
     hold.notify_one();
     until("the review ended", || reviews(&paths).len() == 1).await;
     assert_eq!(reviews(&paths), [(Why::Manual, Outcome::Note)], "it acted: the user was told");
-    let kept = PassLog::new(paths.dmn_passes()).load().pop().unwrap();
+    let kept = PassLog::new(paths.dmn_passes()).day(chrono::Utc::now()).unwrap().passes.last().unwrap().clone();
     assert_eq!(kept.note.as_deref(), Some("The draft is ready"), "what the user heard, so it is not said twice");
     let order: Vec<String> = DecisionJournal::new(&paths).load().into_iter().map(|d| d.activation_id).collect();
     assert_eq!(order, [users, first], "the user's first");
@@ -391,10 +401,14 @@ async fn no_count_of_the_days_reviews_or_tokens_holds_one_back() {
     let (_chat, _events) = chat::start(runtime, options(&nobody, &principal_model));
 
     pass(QUIET + SECOND).await;
-    until("the review after a full day's worth", || log.load().len() == spent + 1).await;
-    assert_eq!(log.load().pop().map(|pass| (pass.why, pass.outcome)), Some((Why::Quiet, Outcome::Nothing)));
+    until("the review after a full day's worth", || log.day(chrono::Utc::now()).unwrap().passes.len() == spent + 1)
+        .await;
+    assert_eq!(
+        log.day(chrono::Utc::now()).unwrap().passes.last().map(|pass| (pass.why, pass.outcome)),
+        Some((Why::Quiet, Outcome::Nothing))
+    );
     pass(QUIET + SECOND * 10).await;
-    until("and the one after it", || log.load().len() == spent + 2).await;
+    until("and the one after it", || log.day(chrono::Utc::now()).unwrap().passes.len() == spent + 2).await;
     assert_eq!(asked(&principal_model), 2);
 }
 

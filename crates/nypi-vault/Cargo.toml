@@ -25,4 +25,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+# Store tests coordinate concurrent requests with tokio::sync::Notify.
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

@@ -518,12 +518,14 @@ impl PortraitKeeper {
             self.inspector.clone(),
             self.scrubber.clone(),
         );
+        // A portrait batch can span several conversations and has no worker task.
+        let origin = inspector.service_origin().without_task();
         running.push(tokio::spawn(async move {
             // The whole of it once more: a trait recorded before a secret was stored may hold it.
             let prompt = scrubber.scrub(&build_prompt(&instructions, &portrait.load(), &said));
             let result = match crate::oneshot::complete(
                 &model,
-                &stream_fn,
+                inspector.metered(crate::oneshot::ModelService::Portrait, &stream_fn, origin),
                 api_key,
                 &system,
                 prompt,

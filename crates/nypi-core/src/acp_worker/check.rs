@@ -1,11 +1,12 @@
 //! `nypi acp check` (decision D109): whether an ACP agent still works as NyPi uses it, said line
 //! by line, with no runtime, session, or task behind it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nypi_node::fabric_mcp::FabricEndpoint;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -14,14 +15,74 @@ use super::translate::chunk_text;
 use crate::acp::{AcpClient, AcpConnector, AcpLaunch, Incoming};
 
 /// A completed local check. Keep only its typed outcome, never output from a harness.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HarnessCheck {
+    /// Set only by the hub for an observation on an authenticated remote ACP session.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "peerKey")]
+    pub(super) peer_key: Option<String>,
     pub agent: String,
     pub at: String,
+    /// When this device last received a definitive account outcome, derived from the journal.
+    #[serde(skip)]
+    pub(crate) account_at: Option<String>,
     pub passed: bool,
     /// Access at the time of this check. Only the ACP authentication error proves a sign-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<nypi_node::proto::HarnessUnavailable>,
+}
+
+/// The last diagnostic and the last definitive account result answer different questions.
+#[derive(Default)]
+struct CheckHistory {
+    latest: HashMap<String, HarnessCheck>,
+    accounts: HashMap<String, HarnessCheck>,
+    /// Remote observations never appear among the hub machine's own self-checks.
+    peers: HashMap<String, HashMap<String, HarnessCheck>>,
+}
+
+impl CheckHistory {
+    /// Two processes can append dated checks in the opposite order to their observations.
+    fn keep_newest(entries: &mut HashMap<String, HarnessCheck>, check: &HarnessCheck) {
+        let previous = entries.get(&check.agent);
+        if previous.is_none() || check.at_or_after(previous.map(|p| p.at.as_str())).is_some() {
+            entries.insert(check.agent.clone(), check.clone());
+        }
+    }
+
+    /// Show the latest diagnostic along with the last confirmed condition of that account.
+    fn samples(&self) -> HashMap<String, HarnessCheck> {
+        let mut checks = self.latest.clone();
+        for (name, check) in &mut checks {
+            if let Some(account) = self.accounts.get(name) {
+                check.account_at = Some(account.at.clone());
+                check.unavailable = account.unavailable;
+                if check.unavailable == Some(nypi_node::proto::HarnessUnavailable::SignedOut) {
+                    check.signed_in = Some(false);
+                }
+            }
+        }
+        checks
+    }
+}
+
+impl crate::jsonl::LogFold for CheckHistory {
+    fn apply(&mut self, line: &str, _: u64) {
+        let Ok(mut check) = serde_json::from_str::<HarnessCheck>(line) else { return };
+        // Older self-checks recorded a denied login without a separate account reason.
+        if check.signed_in == Some(false) && check.unavailable.is_none() {
+            check.unavailable = Some(nypi_node::proto::HarnessUnavailable::SignedOut);
+        }
+        if let Some(peer) = &check.peer_key {
+            Self::keep_newest(self.peers.entry(peer.clone()).or_default(), &check);
+        } else {
+            if check.unavailable.is_some() || check.signed_in == Some(true) || check.passed {
+                Self::keep_newest(&mut self.accounts, &check);
+            }
+            Self::keep_newest(&mut self.latest, &check);
+        }
+    }
 }
 
 impl HarnessCheck {
@@ -35,17 +96,59 @@ impl HarnessCheck {
         passed: bool,
         signed_in: Option<bool>,
     ) -> std::io::Result<()> {
-        crate::jsonl::append(
-            &Self::path(paths),
-            &Self { agent, at: chrono::Utc::now().to_rfc3339(), passed, signed_in },
-        )
+        Self::observed(paths, agent, passed, signed_in, None)
     }
 
-    pub fn latest(paths: &crate::config::Paths) -> std::io::Result<std::collections::HashMap<String, Self>> {
-        Ok(crate::jsonl::records::<Self>(&Self::path(paths))?
-            .iter()
-            .map(|check| (check.agent.clone(), check.clone()))
-            .collect())
+    /// Store the account reason independently from the result of the rest of a check.
+    pub fn observed(
+        paths: &crate::config::Paths,
+        agent: String,
+        passed: bool,
+        signed_in: Option<bool>,
+        unavailable: Option<nypi_node::proto::HarnessUnavailable>,
+    ) -> std::io::Result<()> {
+        Self {
+            peer_key: None,
+            agent,
+            at: chrono::Utc::now().to_rfc3339(),
+            account_at: None,
+            passed,
+            signed_in,
+            unavailable,
+        }
+        .save(paths)
+    }
+
+    pub(super) fn save(&self, paths: &crate::config::Paths) -> std::io::Result<()> {
+        crate::jsonl::append(&Self::path(paths), self)
+    }
+
+    /// The observation instant, provided it is as recent as the other timestamp. Devices may
+    /// report RFC 3339 offsets or use a different number of fractional digits.
+    pub fn at_or_after(&self, previous: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+        let at = chrono::DateTime::parse_from_rfc3339(&self.at).ok()?;
+        let previous = previous.and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
+        previous.is_none_or(|earlier| earlier <= at).then(|| at.to_utc())
+    }
+
+    /// The latest check per local harness, including any unresolved account refusal.
+    pub fn latest(paths: &crate::config::Paths) -> std::io::Result<HashMap<String, Self>> {
+        crate::jsonl::Folded::<CheckHistory>::shared(&Self::path(paths)).read(CheckHistory::samples)
+    }
+
+    /// Refresh just this account from new complete records, including self-checks in another process.
+    pub(super) fn account(
+        paths: &crate::config::Paths,
+        peer: Option<&str>,
+        name: &str,
+    ) -> std::io::Result<Option<Self>> {
+        crate::jsonl::Folded::<CheckHistory>::shared(&Self::path(paths)).read(|history| {
+            let accounts = match peer {
+                Some(key) => history.peers.get(key)?,
+                None => &history.accounts,
+            };
+            accounts.get(name).cloned()
+        })
     }
 }
 
@@ -59,8 +162,91 @@ pub struct CheckLine {
 /// A check's individual outcomes and the account state it actually observed.
 #[derive(Debug, Default)]
 pub struct CheckReport {
+    pub unavailable: Option<nypi_node::proto::HarnessUnavailable>,
     pub lines: Vec<CheckLine>,
     pub signed_in: Option<bool>,
+}
+
+/// Models and optional read-only account facts observed on this settings visit.
+pub struct ModelProbe {
+    pub models: Vec<String>,
+    pub account: Option<ProbeAccount>,
+}
+
+/// Only the identity-free account metadata the settings page displays.
+#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeAccount {
+    pub signed_in: bool,
+    pub unavailable: Option<nypi_node::proto::HarnessUnavailable>,
+    pub primary_used_percent: Option<u32>,
+    pub secondary_used_percent: Option<u32>,
+}
+
+/// Preserve a protocol account refusal separately from the scrubbed technical detail.
+#[derive(Debug)]
+pub struct ModelProbeError {
+    pub detail: String,
+    pub unavailable: Option<nypi_node::proto::HarnessUnavailable>,
+}
+
+impl From<String> for ModelProbeError {
+    fn from(detail: String) -> Self {
+        Self { detail, unavailable: None }
+    }
+}
+
+impl From<crate::acp::RequestError> for ModelProbeError {
+    fn from(error: crate::acp::RequestError) -> Self {
+        Self { detail: error.message, unavailable: super::availability::rpc_refusal(error.code) }
+    }
+}
+
+/// Discover model choices in a fresh session inside an empty folder. Neither a user prompt
+/// nor a tool server is attached. The deadline covers process launch, handshake and session open.
+pub async fn probe_models(
+    paths: &crate::config::Paths,
+    settings: &crate::config::Settings,
+    name: &str,
+) -> Result<ModelProbe, ModelProbeError> {
+    let profile = settings.tasks.acp_agent(name).ok_or_else(|| "unknown coding agent".to_string())?;
+    if !profile.enabled {
+        return Err("disabled in device settings".to_string().into());
+    }
+    let scratch = tempfile::Builder::new().prefix("nypi-models-").tempdir().map_err(|error| error.to_string())?;
+    let cwd = scratch.path();
+    let protected = crate::protected::Protected::new(paths, &settings.env_files);
+    let (sandbox, _) = crate::sandbox::Sandbox::detect(&settings.sandbox, &protected);
+    let sandbox = sandbox.in_folder(cwd);
+    let keys = crate::device::LocalHarnessHost::new(paths.clone()).own_keys();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(profile.startup_timeout_seconds.clamp(1, 15));
+    let probe = async {
+        let launch = super::launch(super::LaunchInputs {
+            agent: name,
+            settings: profile,
+            sandbox: &sandbox,
+            cwd: cwd.to_owned(),
+            role: super::LaunchRole::Check,
+            own_keys: &keys,
+            approval: settings.approval.mode,
+            sandbox_mode: settings.sandbox.mode,
+        })
+        .await?;
+        let connection = crate::acp::connect(launch).await?;
+        let client = crate::acp::AcpClient::start_with(connection, |_| {});
+        let models = super::session::discover_models(&client, name, cwd).await?;
+        Ok::<_, ModelProbeError>((models, client))
+    };
+    let (models, client) =
+        tokio::time::timeout_at(deadline, probe).await.map_err(|_| "model discovery timed out".to_string())??;
+    // Optional account reads cannot hide a catalog that was already received. Only our Codex
+    // adapter implements this request. Generic ACP sessions see no extra method or prompt.
+    let account = if profile.protocol == crate::config::HarnessProtocol::Codex {
+        crate::codex::probe_account(&client, deadline).await
+    } else {
+        None
+    };
+    Ok(ModelProbe { models, account })
 }
 
 /// Check that an ACP agent still works as NyPi uses it (decision D109), after the agent was
@@ -87,7 +273,10 @@ pub async fn check(
     let init = match super::session::initialize(&client).await {
         Ok(init) => init,
         Err(error) => {
-            say(false, format!("initialize: {error}"));
+            report.unavailable = super::availability::rpc_refusal(error.code);
+            report.signed_in =
+                (report.unavailable == Some(nypi_node::proto::HarnessUnavailable::SignedOut)).then_some(false);
+            say(false, format!("initialize: {}", error.message));
             return report;
         }
     };
@@ -139,7 +328,9 @@ pub async fn check(
         {
             Ok(opened) => opened.answer,
             Err(error) => {
-                report.signed_in = (error.code == Some(-32000)).then_some(false);
+                report.unavailable = super::availability::rpc_refusal(error.code);
+                report.signed_in =
+                    (report.unavailable == Some(nypi_node::proto::HarnessUnavailable::SignedOut)).then_some(false);
                 say(false, format!("session: {} (is the agent signed in?)", error.message));
                 return report;
             }
@@ -151,7 +342,14 @@ pub async fn check(
     let model = session["models"]["currentModelId"].as_str().unwrap_or("not named");
     say(true, format!("session opened; model {model}"));
 
-    let (text, stop, _) = check_prompt(&client, &mut incoming, &id, "Reply with the single word: ready", false).await;
+    let (text, stop, _, unavailable) =
+        check_prompt(&client, &mut incoming, &id, agent, "Reply with the single word: ready", false).await;
+    if let Some(why) = unavailable {
+        report.unavailable = Some(why);
+        report.signed_in = (why == nypi_node::proto::HarnessUnavailable::SignedOut).then_some(false);
+        say(false, format!("{agent} unavailable: {why}"));
+        return report;
+    }
     // A completed model reply demonstrates access, even if a later tool or Fabric check fails.
     report.signed_in = (stop.as_deref() == Some("end_turn")).then_some(true);
     say(
@@ -160,14 +358,22 @@ pub async fn check(
     );
     if full {
         let name = "nypi-acp-check.txt";
-        let (_, stop, asked_now) = check_prompt(
+        let (_, stop, asked_now, unavailable) = check_prompt(
             &client,
             &mut incoming,
-            &id,
+            &id, agent,
             &format!("Create a file named {name} in the current folder containing the word ok. If you are not allowed, say so in one sentence."),
             true,
         )
         .await;
+        if let Some(why) = unavailable {
+            report.unavailable = Some(why);
+            if why == nypi_node::proto::HarnessUnavailable::SignedOut {
+                report.signed_in = Some(false);
+            }
+            say(false, format!("{agent} unavailable: {why}"));
+            return report;
+        }
         let written = launch.cwd.join(name).exists();
         say(
             asked_now.iter().any(|options| {
@@ -196,13 +402,28 @@ async fn check_prompt(
     client: &AcpClient,
     incoming: &mut mpsc::UnboundedReceiver<Incoming>,
     session: &str,
+    agent: &str,
     text: &str,
     refuse: bool,
-) -> (String, Option<String>, Vec<Vec<String>>) {
+) -> (String, Option<String>, Vec<Vec<String>>, Option<nypi_node::proto::HarnessUnavailable>) {
     let params = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
-    let answer = client.request("session/prompt", params);
+    let answer = client.request_with_code("session/prompt", params);
     tokio::pin!(answer);
     let (mut reply, mut asked) = (String::new(), Vec::new());
+    // A model can quote the account notice. Only a text-only reply can be agy's synthetic notice.
+    let mut only_text = true;
+    let record = |params: &Value, reply: &mut String, only_text: &mut bool| {
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                reply.push_str(&chunk_text(&update["content"]));
+            }
+            Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update") => {
+                *only_text = false
+            }
+            _ => {}
+        }
+    };
     let limit = tokio::time::sleep(Duration::from_secs(180));
     tokio::pin!(limit);
     loop {
@@ -210,27 +431,29 @@ async fn check_prompt(
             done = &mut answer => {
                 // What was sent before the answer is already queued: take it in.
                 while let Ok(message) = incoming.try_recv() {
-                    if let Incoming::Notification { params, .. } = message
-                        && params["update"]["sessionUpdate"] == "agent_message_chunk"
-                    {
-                        reply.push_str(&chunk_text(&params["update"]["content"]));
+                    match message {
+                        Incoming::Notification { params, .. } => record(&params, &mut reply, &mut only_text),
+                        Incoming::Request { .. } => only_text = false,
                     }
                 }
+                let unavailable = match &done {
+                    Ok(answer) => super::availability::refusal(agent, answer, only_text.then_some(reply.as_str())),
+                    Err(error) => super::availability::rpc_refusal(error.code),
+                };
                 let stop = done.ok().and_then(|done| done["stopReason"].as_str().map(str::to_string));
-                return (reply, stop, asked);
+                return (reply, stop, asked, unavailable);
             }
             _ = &mut limit => {
                 client.notify("session/cancel", json!({ "sessionId": session }));
-                return (reply, Some("timed out".into()), asked);
+                return (reply, Some("timed out".into()), asked, None);
             }
             message = incoming.recv() => match message {
-                None => return (reply, None, asked),
+                None => return (reply, None, asked, None),
                 Some(Incoming::Notification { params, .. }) => {
-                    if params["update"]["sessionUpdate"] == "agent_message_chunk" {
-                        reply.push_str(&chunk_text(&params["update"]["content"]));
-                    }
+                    record(&params, &mut reply, &mut only_text);
                 }
                 Some(Incoming::Request { id, method, params }) if method == "session/request_permission" => {
+                    only_text = false;
                     let options = params["options"].as_array().cloned().unwrap_or_default();
                     asked.push(options.iter().filter_map(|o| o["kind"].as_str().map(str::to_string)).collect());
                     let reject = options.iter().find(|o| o["kind"] == "reject_once").and_then(|o| o["optionId"].as_str());

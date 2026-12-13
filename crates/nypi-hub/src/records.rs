@@ -143,6 +143,12 @@ pub fn said_of(record: &HubRecord) -> Option<Wording> {
         FromHub::Event(RunEvent::Retry(RetryNotice::AutoRetryStart { .. })) => {
             Wording::new(Warns, "retrying after a provider error")
         }
+        // The Inspector supplies the effective decision. The local answer may have lost a race.
+        FromHub::ApprovalResolved { id, approved } => {
+            let result = if *approved { "granted" } else { "denied" };
+            Wording::new(Aside, format!("approval {id} {result}"))
+        }
+        FromHub::MissedNotice(notice) => Wording::new(Warns, crate::notify::missed_line(notice)),
         FromHub::ApprovalRequest(asked) => {
             let why = match asked.reason.is_empty() {
                 true => String::new(),

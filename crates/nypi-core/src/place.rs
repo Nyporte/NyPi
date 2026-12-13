@@ -79,6 +79,8 @@ pub struct Remote {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
     pub name: String,
+    /// The public key verified by the hub when this node connected.
+    pub peer_key: Option<String>,
     /// `computer`, `android`, `iphone`.
     pub kind: String,
     pub system: String,

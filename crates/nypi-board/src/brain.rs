@@ -20,7 +20,7 @@ use nypi_core::review_log::{Outcome, PassLog, Why};
 use nypi_core::schedule::{self, ScheduleStore};
 use nypi_vault::vault::Vault;
 
-use super::failure::ReadError;
+use super::failure::{ReadError, optional_vault_read};
 use super::traces::{Roots, ms_of};
 
 /// Memories `/api/brain/memories` sends at most.
@@ -55,9 +55,10 @@ impl MemoryQuery {
     }
 }
 
-fn modified(path: &Path) -> Option<String> {
-    let at = std::fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
-    Some(DateTime::<Utc>::from(at).to_rfc3339())
+/// A timestamp for an existing Self prompt or reflection. Surface an interrupted read to the caller.
+fn modified(path: &Path) -> std::io::Result<String> {
+    let at = std::fs::metadata(path)?.modified()?;
+    Ok(DateTime::<Utc>::from(at).to_rfc3339())
 }
 
 /// A value's tag as it is written (`P0 User`, `native`), for a line of the board's own English.
@@ -65,19 +66,26 @@ pub(super) fn label<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-fn reflection_files(paths: &Paths) -> Vec<std::path::PathBuf> {
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(nypi_core::reflection::reflections_dir(paths))
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
-                .collect()
-        })
-        .unwrap_or_default();
+/// An absent reflections directory is normal until the first reflection. An unreadable one is a failed read.
+fn reflection_files(paths: &Paths) -> Result<Vec<std::path::PathBuf>, ReadError> {
+    let dir = nypi_core::reflection::reflections_dir(paths);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if nypi_vault::home::missing_entry(&dir, &error) => return Ok(Vec::new()),
+        Err(error) => return Err(ReadError::io("The reflections directory", &error)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "md") && entry.file_type()?.is_file() {
+            files.push(path);
+        }
+    }
     // Names begin with the date, so the newest sort last.
     files.sort();
     files.reverse();
-    files
+    Ok(files)
 }
 
 fn specialists(paths: &Paths) -> Vec<nypi_core::specialist::Specialist> {
@@ -87,14 +95,17 @@ fn specialists(paths: &Paths) -> Vec<nypi_core::specialist::Specialist> {
 
 /// `/api/brain/summary`: how much of each kind Lucia keeps, for the Brain view's tabs.
 pub fn summary(paths: &Paths, settings: &Settings, now: DateTime<Utc>) -> Result<BrainSummary, ReadError> {
-    let notes = Vault::open_existing(&paths.vault()).map(|vault| vault.note_files("")).unwrap_or_default();
+    let vault_notes = match optional_vault_read(Vault::open_existing(&paths.vault()))? {
+        Some(vault) => vault.try_note_files("")?.len() as u32,
+        None => 0,
+    };
     Ok(BrainSummary {
         agent: settings.agent_name.clone(),
-        vault_notes: notes.len() as u32,
+        vault_notes,
         memories: nypi_vault::episodic::MemoryStore::new(paths.memory()).snapshot()?.len() as u32,
         portrait_traits: nypi_core::portrait::Portrait::new(paths.portrait()).try_load()?.len() as u32,
-        reflections: reflection_files(paths).len() as u32,
-        reviews_today: PassLog::new(paths.dmn_passes()).recent_day(now, 0)?.0 as u32,
+        reflections: reflection_files(paths)?.len() as u32,
+        reviews_today: u32::try_from(PassLog::new(paths.dmn_passes()).day(now)?.count).unwrap_or(u32::MAX),
         assets: nypi_vault::assets::AssetRegistry::new(paths.assets()).try_list()?.len() as u32,
     })
 }
@@ -163,12 +174,12 @@ pub fn portrait(paths: &Paths) -> Result<PortraitView, ReadError> {
 }
 
 /// A reflection as `reflection.rs` writes it: a title line, then sections of bullets.
-fn reflection(path: &Path) -> Option<ReflectionItem> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn reflection(path: &Path) -> Result<ReflectionItem, ReadError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ReadError::io("A reflection", &e))?;
     let title = text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
     let title = title.trim_start_matches('#').trim().to_string();
     // `YYYY-MM-DD-<task>.md`.
-    let name = path.file_stem()?.to_string_lossy().into_owned();
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let task = name.get(11..).filter(|task| !task.is_empty()).map(str::to_string);
     let mut proposals = Vec::new();
     let mut in_section = false;
@@ -181,28 +192,28 @@ fn reflection(path: &Path) -> Option<ReflectionItem> {
             proposals.push(item.trim().replace("**", ""));
         }
     }
-    Some(ReflectionItem { at: modified(path).unwrap_or_default(), title, task, text, proposals })
+    Ok(ReflectionItem { at: modified(path)?, title, task, text, proposals })
 }
 
 /// `/api/brain/self`: the agent's Self prompt, and the newest Reflections.
 pub fn self_view(paths: &Paths, settings: &Settings) -> Result<SelfView, ReadError> {
     let path = paths.self_prompt(&settings.agent_name);
     // None written yet is empty; one that is there and cannot be read is not shown as none.
-    let text = match std::fs::read(&path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let (text, modified) = match std::fs::read(&path) {
+        Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), Some(modified(&path)?)),
+        Err(error) if nypi_vault::home::missing_entry(&path, &error) => (String::new(), None),
         Err(error) => return Err(ReadError::io("The Self prompt", &error)),
     };
     Ok(SelfView {
         agent: settings.agent_name.clone(),
         bytes: text.len() as u64,
         text,
-        modified: modified(&path),
-        reflections: reflection_files(paths)
+        modified,
+        reflections: reflection_files(paths)?
             .iter()
             .take(REFLECTIONS_SHOWN)
-            .filter_map(|path| reflection(path))
-            .collect(),
+            .map(|path| reflection(path))
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -220,7 +231,7 @@ pub(super) fn why(why: Why) -> ReviewWhy {
 }
 
 /// What came of a review, on the wire.
-pub(crate) fn outcome(outcome: Outcome) -> ReviewOutcome {
+fn outcome(outcome: Outcome) -> ReviewOutcome {
     match outcome {
         Outcome::Nothing => ReviewOutcome::Nothing,
         Outcome::Note => ReviewOutcome::Note,
@@ -238,11 +249,15 @@ pub fn review(
     settings: &Settings,
     now: DateTime<Utc>,
 ) -> Result<ReviewView, ReadError> {
-    let (count, cost_today, passes) = PassLog::new(paths.dmn_passes()).recent_day(now, PASSES_SHOWN)?;
-    let used_today = count as u32;
+    let day = PassLog::new(paths.dmn_passes()).day(now)?;
+    let used_today = u32::try_from(day.count).unwrap_or(u32::MAX);
     let roots = Roots::open(reads, paths)?;
-    let passes = passes
-        .into_iter()
+    let passes = day
+        .passes
+        .iter()
+        .rev()
+        .take(PASSES_SHOWN)
+        .cloned()
         .map(|pass| {
             let at = ms_of(&pass.at).unwrap_or_default();
             let named = pass.activation.as_deref().and_then(|id| roots.of_activation(id));
@@ -261,7 +276,7 @@ pub fn review(
             }
         })
         .collect();
-    Ok(ReviewView { enabled: settings.global_review.enabled, used_today, cost_today, passes })
+    Ok(ReviewView { enabled: settings.global_review.enabled, used_today, cost_today: day.cost, passes })
 }
 
 /// `/api/brain/assets`: the registry (secrets by handle only), the outbox, the specialists.

@@ -62,19 +62,20 @@ export function UserBubble({ text, files = NO_FILES, place, status }: { text: st
   );
 }
 
-function Failure({ what, why }: { what: string; why: string }) {
+/** The acceptance receipt determines what actually happened to this user's message. */
+function Failure({ what, why, handed }: { what: string; why: string; handed: boolean }) {
   return (
     <div className="flex gap-2.5 rounded-md border border-warn/25 bg-warn/[0.06] px-3.5 py-2.5 text-sm" role="note">
       <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
       <div className="min-w-0">
-        <p className="font-medium text-ink">{what}：你的消息已原样转交 Principal。</p>
+        <p className="font-medium text-ink">{what}。{handed ? "你的消息已原样转交 Principal。" : "消息未能转交 Principal。"}</p>
         <p className="mt-0.5 break-words text-xs text-ink-3">{why}</p>
       </div>
     </div>
   );
 }
 
-/** 忽略 on a reply that waits on the user: it stops counting as waiting, and can still be answered. */
+/** Ignore an open decision once the board confirms that it saved the dismissal. */
 function Dismiss({ itemKey }: { itemKey: string }) {
   const dismiss = useDismiss();
   const [busy, setBusy] = useState(false);
@@ -163,7 +164,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
               <Dismiss itemKey={waiting} />
             </>}
           </div>
-          {failure ? <Failure {...failure} /> : <Markdown text={turn.replyText} onCite={onCite} />}
+          {failure ? <Failure {...failure} handed={turn.signals.length > 0} /> : <Markdown text={turn.replyText} onCite={onCite} />}
           {decision && !!turn.stimulus?.choices?.length && <DecisionCards turnId={turn.turnId} choices={turn.stimulus.choices} decision={waiting || decision.state === "answered" ? decision : { state: "answered", picked: null }} />}
           <TurnAttachments turn={turn} />
           {showTrace && <InlineTrace summary={trace!} />}

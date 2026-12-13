@@ -2,6 +2,9 @@
 //! a child task, the call waits for its report, and the report comes back with a review
 //! instruction (decision D129: one call, one report; no background, no race).
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_core::config::Paths;
@@ -12,6 +15,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+    native::enable(home, &["tasks"]);
     Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -175,7 +179,11 @@ async fn a_task_of_the_pool_may_be_a_specialists() {
     use nypi_core::worker::WorkerEvent;
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off" }"#).unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{ "sandbox": "off", "tasks": { "runnerOrder": ["native"] } }"#,
+    )
+    .unwrap();
     let dir = specialist::create(&paths, "analyst").unwrap();
     std::fs::write(dir.join("profile.json"), r#"{"kind":"native","description":"Analyses data.","tools":["read"]}"#)
         .unwrap();
@@ -233,4 +241,31 @@ async fn a_task_of_the_pool_may_be_a_specialists() {
     let brief = TaskBrief { instruction: "x".into(), specialist: Some("cli".into()), ..Default::default() };
     let refused = pool.start(brief, PulseSource::module("test"), None).await.unwrap_err();
     assert!(refused.contains("tasks.acpAgents"), "{refused}");
+}
+
+/// A named specialist and the delegate tool consult the same live native policy as a regular task.
+#[tokio::test]
+async fn harness_only_policy_refuses_native_specialists_and_delegation() {
+    use nypi_core::pulse::PulseSource;
+    use nypi_core::task_pool::{TaskBrief, TaskPool};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    specialist::create(&paths, "analyst").unwrap();
+    let faux = FauxProvider::new(vec![
+        FauxResponse::tool_call("delegate", "delegate", json!({"specialist":"analyst","task":"Review the report."})),
+        FauxResponse::text("Failed: the specialist cannot run."),
+    ]);
+    let mut parent = runtime(home.path(), work.path(), &faux);
+    nypi_core::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["agy", "codex"])).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = parent.prompt("Ask the analyst to review.", &tx).await.unwrap();
+    let (message, failed) = tool_result(&outcome.new_messages);
+    assert!(failed && message.contains("native"), "{message}");
+    let (worker, _events) = nypi_core::worker::spawn(parent);
+    let pool = TaskPool::new(worker, 2, None);
+    let brief =
+        TaskBrief { instruction: "Review the report".into(), specialist: Some("analyst".into()), ..Default::default() };
+    assert!(pool.start(brief, PulseSource::module("test"), None).await.is_err());
+    assert!(Ledger::new(paths.ledger()).load().values().all(|task| task.owner != "analyst"));
+    assert_eq!(faux.requests().len(), 2);
 }

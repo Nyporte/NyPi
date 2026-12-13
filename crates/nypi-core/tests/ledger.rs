@@ -1,6 +1,9 @@
 //! The task ledger with the faux provider: runs become tasks, tool intents are recorded, and a
 //! task a dead process left is resumed, with the call it cut off answered as interrupted.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{AssistantMessage, ContentBlock, Message, StopReason, text_of};
 use nypi_core::config::Paths;
@@ -15,6 +18,7 @@ use tokio::sync::mpsc;
 const DEAD_PID: u32 = i32::MAX as u32 - 7;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider, session: SessionMode) -> Runtime {
+    native::enable(home, &["tasks"]);
     Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -107,16 +111,247 @@ fn crashed_session(
     ledger
         .append(&LedgerEvent::State { task: task.clone(), at: now(), state: TaskState::Running, note: String::new() })
         .unwrap();
-    ledger
-        .append(&LedgerEvent::ToolStarted {
-            task: task.clone(),
-            at: now(),
-            call_id: "c1".into(),
-            tool: "bash".into(),
-            summary: "make deploy".into(),
-        })
-        .unwrap();
+    // An admission lost before its prompt could not have dispatched a tool.
+    if in_session {
+        ledger
+            .append(&LedgerEvent::ToolStarted {
+                task: task.clone(),
+                at: now(),
+                call_id: "c1".into(),
+                tool: "bash".into(),
+                summary: "make deploy".into(),
+            })
+            .unwrap();
+    }
     (session.path.clone(), task)
+}
+
+/// Leave only the durable admission of this task, as if its process died before settlement.
+fn interrupt_saved_task(ledger: &std::path::Path, id: &nypi_core::ledger::TaskId) {
+    let lines = std::fs::read_to_string(ledger).unwrap();
+    let mut accepted = Vec::new();
+    for line in lines.lines() {
+        let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
+        if line["task"] == json!(id) {
+            if line["event"] == "created" {
+                line["pid"] = json!(DEAD_PID);
+            }
+            if line["event"] == "state" && line["state"] != "running" {
+                continue;
+            }
+        }
+        accepted.push(line.to_string());
+    }
+    std::fs::write(ledger, accepted.join("\n") + "\n").unwrap();
+}
+
+/// Restore the exact disk prefix of a real second task. An older identical instruction and
+/// a memory-enriched current instruction must both be identified by their own session round.
+#[tokio::test]
+async fn recovery_recognizes_the_task_round_independently_of_the_prompts_words() {
+    let mut answers = Vec::new();
+    for prompt_saved in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let provider =
+            FauxProvider::new(vec![FauxResponse::text("Done: earlier."), FauxResponse::text("Done: current.")]);
+        let mut first = runtime(home.path(), work.path(), &provider, SessionMode::New);
+        let (tx, _events) = mpsc::unbounded_channel();
+        let ask = "Review the report";
+        first.prompt(if prompt_saved { "Another request" } else { ask }, &tx).await.unwrap();
+        // Only the vault reference is durable. A never-submitted round must still see the file.
+        use nypi_core::pulse::{Delivery, PulsePayload, PulseSource};
+        let paths = Paths { home: home.path().into() };
+        let vault = nypi_vault::vault::Vault::open(&paths.vault()).unwrap();
+        let receipt = nypi_core::attachments::store(&vault, "fixture.txt", b"attachment contents").unwrap();
+        let pulse = first.pulses().publish(
+            PulseSource::user("test"),
+            None,
+            PulsePayload::UserMessage { delivery: Delivery::Prompt, text: ask.into() },
+        );
+        let request = RunRequest { attachments: vec![receipt.clone()], ..Default::default() };
+        let id = first.prompt_caused(Message::user_text(ask), pulse, request, &tx).await.unwrap().task.unwrap();
+        let file = first.session_path();
+        drop(first);
+        let ledger = Paths { home: home.path().into() }.ledger();
+        interrupt_saved_task(&ledger, &id);
+        let mut entries: Vec<serde_json::Value> =
+            std::fs::read_to_string(&file).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let opening = entries.iter().rposition(|e| e["message"]["role"] == "user").unwrap();
+        if prompt_saved {
+            entries[opening]["message"]["content"] =
+                json!([{"type":"text","text":"Attached context. Review the report"}]);
+        } else {
+            entries.truncate(opening);
+        }
+        std::fs::write(&file, entries.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let next = FauxProvider::new(vec![FauxResponse::text("Done: resumed.")]);
+        let mut resumed = runtime(home.path(), work.path(), &next, SessionMode::Open(file));
+        let result = resumed.resume_task(&id, &tx).await.unwrap();
+        if !prompt_saved {
+            assert!(
+                next.requests()[0]
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m,Message::User(u) if text_of(&u.content).contains(&receipt.path)))
+            );
+        }
+        answers.push((next.requests().len(), result.answer));
+    }
+    assert_eq!(answers, [(1, "Done: resumed.".to_string()), (0, "Done: current.".to_string())]);
+}
+
+/// A later admitted round owns its own answers. A marker left before a failed admission has
+/// no work behind it and cannot prevent recovery of the previous accepted task.
+#[tokio::test]
+async fn recovery_respects_later_accepted_rounds_and_ignores_an_orphan_marker() {
+    for later_accepted in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let provider =
+            FauxProvider::new(vec![FauxResponse::text("Done: earlier."), FauxResponse::text("Done: later.")]);
+        let mut run = runtime(home.path(), work.path(), &provider, SessionMode::New);
+        let (tx, _events) = mpsc::unbounded_channel();
+        let earlier = run.prompt("Earlier", &tx).await.unwrap().task.unwrap();
+        let later = run.prompt("Later", &tx).await.unwrap().task.unwrap();
+        let file = run.session_path();
+        drop(run);
+        let ledger = Paths { home: home.path().into() }.ledger();
+        interrupt_saved_task(&ledger, &earlier);
+        if !later_accepted {
+            // Simulate a crash between writing the new marker and admitting the new task.
+            let lines = std::fs::read_to_string(&ledger).unwrap();
+            let lines: Vec<_> = lines
+                .lines()
+                .filter(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["task"] != json!(later))
+                .collect();
+            std::fs::write(&ledger, lines.join("\n") + "\n").unwrap();
+            let lines = std::fs::read_to_string(&file).unwrap();
+            let entries: Vec<_> = lines.lines().collect();
+            let opening = entries
+                .iter()
+                .rposition(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["message"]["role"] == "user")
+                .unwrap();
+            std::fs::write(&file, entries[..opening].join("\n") + "\n").unwrap();
+        }
+        let provider = FauxProvider::new(Vec::new());
+        let mut resumed = runtime(home.path(), work.path(), &provider, SessionMode::Open(file));
+        let result = resumed.resume_task(&earlier, &tx).await;
+        if later_accepted {
+            assert!(result.unwrap_err().to_string().contains("Another task round"));
+        } else {
+            assert_eq!(result.unwrap().answer, "Done: earlier.");
+        }
+        assert!(provider.requests().is_empty());
+    }
+}
+
+/// A provider can reuse a call ID in a later reply. Only results following that reply settle it.
+#[tokio::test]
+async fn recovery_does_not_take_an_old_result_for_a_reused_tool_call_id() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, id) = crashed_session(home.path(), work.path(), "Check the fixture", true);
+    let mut session = SessionStore::open(&path).unwrap();
+    let last = session.context().messages.last().unwrap().clone();
+    let result = Message::ToolResult(nypi_ai::ToolResultMessage {
+        tool_call_id: "c1".into(),
+        tool_name: "bash".into(),
+        content: vec![ContentBlock::text("first reply only")],
+        details: None,
+        is_error: false,
+        timestamp: nypi_ai::now_ms(),
+        duration_ms: None,
+    });
+    session.append_message(result).unwrap();
+    session.append_message(last).unwrap();
+    let provider = FauxProvider::new(vec![FauxResponse::text("Done: recovered.")]);
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Open(path));
+    let (tx, _events) = mpsc::unbounded_channel();
+    run.resume_task(&id, &tx).await.unwrap();
+    let reqs = provider.requests();
+    let messages = &reqs[0].messages;
+    let index = messages.iter().rposition(|m| matches!(m, Message::Assistant(_))).unwrap();
+    assert!(
+        messages[index + 1..].iter().any(|m| matches!(m,Message::ToolResult(r)
+        if r.tool_call_id=="c1" && r.is_error && text_of(&r.content).contains("Interrupted:"))),
+        "the reused call was missing its own interruption result"
+    );
+}
+
+/// If its recovery evidence cannot be saved, an interrupted tool never causes a new model submission.
+#[tokio::test]
+async fn an_unwritable_interruption_receipt_stops_recovery_before_the_model() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, id) = crashed_session(home.path(), work.path(), "Check the fixture", true);
+    let provider = FauxProvider::new(vec![FauxResponse::text("Done: would have run.")]);
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Open(path.clone()));
+    let backup = path.with_extension("paused");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (tx, _events) = mpsc::unbounded_channel();
+    let outcome = run.resume_task(&id, &tx).await;
+    assert!(provider.requests().is_empty(), "work ran before its interruption evidence was saved");
+    assert!(outcome.is_err());
+}
+
+/// A persisted dispatch proves an effect may already exist, even if its session lines were lost.
+#[tokio::test]
+async fn recovery_with_a_dispatch_but_no_matching_session_evidence_does_not_resubmit() {
+    for retain_prompt in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (path, id) = crashed_session(home.path(), work.path(), "Check the outstanding operation", true);
+        let content = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<_> = content
+            .lines()
+            .filter(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["type"] != "message" || retain_prompt && row["message"]["role"] == "user"
+            })
+            .collect();
+        std::fs::write(&path, kept.join("\n") + "\n").unwrap();
+        let provider = FauxProvider::new(vec![FauxResponse::text("Done: would have run.")]);
+        let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Open(path));
+        let (tx, _events) = mpsc::unbounded_channel();
+        assert!(run.resume_task(&id, &tx).await.is_err());
+        assert!(provider.requests().is_empty());
+        assert_eq!(run.ledger().get(&id).unwrap().state, TaskState::Failed);
+    }
+}
+
+/// A completed model answer cannot settle a task unless the ledger accepted its final state.
+#[tokio::test]
+async fn a_failed_settlement_write_reaches_the_caller() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ledger = Paths { home: home.path().into() }.ledger();
+    let provider = FauxProvider::answering(move |_| {
+        // Admission has reached disk. Make only the later state append fail.
+        std::fs::rename(&ledger, ledger.with_extension("saved")).unwrap();
+        std::fs::create_dir(&ledger).unwrap();
+        Some(FauxResponse::text("Done: checked."))
+    });
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::New);
+    let (tx, _events) = mpsc::unbounded_channel();
+    let result = run.prompt("Check once", &tx).await;
+    assert!(result.unwrap_err().to_string().contains("record task settlement"));
+    assert_eq!(provider.requests().len(), 1);
+}
+
+/// A second crash just after the first resume claim leaves the original tool's effects uncertain.
+#[tokio::test]
+async fn two_crashes_preserve_a_dispatched_tools_interruption_receipt() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, id) = crashed_session(home.path(), work.path(), "Check the outstanding operation", true);
+    let ledger = Ledger::new(Paths { home: home.path().into() }.ledger());
+    // The first replacement died immediately after it recorded its claim.
+    ledger.append(&LedgerEvent::Resumed { task: id.clone(), at: now(), pid: DEAD_PID, pulse: None }).unwrap();
+    let provider = FauxProvider::new(vec![FauxResponse::text("Done: verified.")]);
+    let mut run = runtime(home.path(), work.path(), &provider, SessionMode::Open(path.clone()));
+    let (tx, _events) = mpsc::unbounded_channel();
+    run.resume_task(&id, &tx).await.unwrap();
+    let req = &provider.requests()[0];
+    assert!(req.messages.iter().any(|m| matches!(m, Message::ToolResult(r) if r.tool_call_id=="c1" && text_of(&r.content).starts_with("Interrupted:"))),
+        "the prior process had dispatched c1, and its effects are still uncertain");
+    assert!(req.messages.iter().any(
+        |m| matches!(m, Message::ToolResult(r) if r.tool_call_id=="c2" && text_of(&r.content).starts_with("Not run:"))
+    ));
 }
 
 #[tokio::test]
@@ -366,4 +601,70 @@ async fn a_failed_ledger_acceptance_runs_no_model_or_tool() {
     std::fs::remove_dir(log).unwrap();
     assert!(runtime.prompt("write the receipt", &tx).await.unwrap().task.is_some());
     assert_eq!(std::fs::read_to_string(work.path().join("receipt")).unwrap(), "executed");
+}
+
+/// The synchronous pulse tap models a cancellation arriving after the resume read and just
+/// before the worker claims the task. The model must never see that cancelled work.
+#[tokio::test]
+async fn a_user_cancellation_wins_before_the_worker_claims_a_resume() {
+    use nypi_core::ledger::TaskId;
+    use nypi_core::pulse::{Pulse, PulsePayload, PulseTap};
+    struct CancelOnResume {
+        ledger: Ledger,
+        task: TaskId,
+    }
+    impl PulseTap for CancelOnResume {
+        fn observe(&self, pulse: &Pulse) {
+            if matches!(pulse.payload, PulsePayload::Delegated { .. }) {
+                self.ledger
+                    .append(&LedgerEvent::State {
+                        task: self.task.clone(),
+                        at: now(),
+                        state: TaskState::Cancelled,
+                        note: "cancelled by the user".into(),
+                    })
+                    .unwrap();
+            }
+        }
+    }
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (session, task) = crashed_session(home.path(), work.path(), "check the outstanding receipt", true);
+    let model = FauxProvider::new(vec![FauxResponse::text("Done: checked.")]);
+    let mut run = runtime(home.path(), work.path(), &model, SessionMode::Open(session));
+    let paths = Paths { home: home.path().into() };
+    run.pulses().tap(std::sync::Arc::new(CancelOnResume { ledger: Ledger::new(paths.ledger()), task: task.clone() }));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = run.resume_task(&task, &tx).await;
+    assert!(model.requests().is_empty(), "the worker contacted its model after cancellation");
+    assert!(outcome.is_err());
+    assert_eq!(run.ledger().get(&task).unwrap().state, TaskState::Cancelled);
+}
+
+/// Recovery rechecks the live policy before restoring a task to the native driver.
+#[tokio::test]
+async fn a_crashed_task_cannot_resume_on_a_disabled_native_driver() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (session, task) = crashed_session(home.path(), work.path(), "check once", true);
+    let native = FauxProvider::new(vec![]);
+    let mut run = runtime(home.path(), work.path(), &native, SessionMode::Open(session));
+    let paths = Paths { home: home.path().into() };
+    nypi_core::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["codex", "agy"])).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert!(run.resume_task(&task, &tx).await.is_err());
+    assert_eq!(run.ledger().get(&task).unwrap().state, TaskState::Failed);
+    assert!(native.requests().is_empty());
+}
+
+/// A lost external session cannot be reconstructed from its transcript, even with native enabled.
+#[tokio::test]
+async fn a_crashed_external_task_cannot_replay_on_an_enabled_native_driver() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (session, task) = crashed_session(home.path(), work.path(), "check once", true);
+    let native = FauxProvider::new(vec![]);
+    let mut run = runtime(home.path(), work.path(), &native, SessionMode::Open(session));
+    run.ledger().append(&LedgerEvent::Harness { task: task.clone(), at: now(), agent: Some("codex".into()) }).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert!(run.resume_task(&task, &tx).await.is_err());
+    assert_eq!(run.ledger().get(&task).unwrap().state, TaskState::Failed);
+    assert!(native.requests().is_empty());
 }

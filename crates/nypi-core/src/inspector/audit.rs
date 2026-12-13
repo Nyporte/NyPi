@@ -41,6 +41,29 @@ struct Moment {
     work: Option<Work>,
 }
 
+/// The session and work that initiated one service request, kept until every reply is recorded.
+pub(crate) struct ServiceOrigin {
+    session: String,
+    moment: Moment,
+}
+
+impl ServiceOrigin {
+    /// Services shared by several planes have no single worker to charge.
+    pub(crate) fn without_task(mut self) -> Self {
+        self.moment = Moment::default();
+        self
+    }
+
+    /// A delayed observer pulse or a harness permission belongs only to the named task.
+    pub(crate) fn for_task(self, task: Option<&str>) -> Self {
+        if self.moment.work.as_ref().is_some_and(|work| Some(work.task.0.as_str()) == task) {
+            self
+        } else {
+            self.without_task()
+        }
+    }
+}
+
 /// Whether a record linked to the cause of the moment is the run's own, by who wrote it. The
 /// conversation's Inspector is shared: chat, the Principal, the channels, and the hub record
 /// through it while its worker runs something of another trace, and their records would be
@@ -133,13 +156,34 @@ impl AuditWriter {
         self.append(source, payload, cause, None);
     }
 
-    fn append(&self, source: &str, mut payload: Value, cause: Option<&PulseId>, work: Option<Work>) {
+    /// Bind a provider call to the session and run that started it.
+    pub(super) fn service_origin(&self) -> ServiceOrigin {
+        ServiceOrigin { session: self.session_id.lock().unwrap().clone(), moment: self.moment.lock().unwrap().clone() }
+    }
+
+    /// A response can arrive after the next task or session starts.
+    pub(super) fn service_receipt(&self, origin: &ServiceOrigin, payload: Value) {
+        self.append_at(
+            &origin.session,
+            "model_service",
+            payload,
+            origin.moment.cause.as_ref(),
+            origin.moment.work.as_ref(),
+        );
+    }
+
+    fn append(&self, source: &str, payload: Value, cause: Option<&PulseId>, work: Option<Work>) {
+        let session = self.session_id.lock().unwrap().clone();
+        self.append_at(&session, source, payload, cause, work.as_ref());
+    }
+
+    fn append_at(&self, session: &str, source: &str, mut payload: Value, cause: Option<&PulseId>, work: Option<&Work>) {
         // Scrubbed as a value: in JSON text a secret holding a newline or a quote is escaped
         // and no longer matches.
         self.scrubber.scrub_value(&mut payload);
         let mut record = json!({
             "ts": chrono::Utc::now().to_rfc3339(),
-            "session": *self.session_id.lock().unwrap(),
+            "session": session,
             "seq": self.seq.fetch_add(1, Ordering::SeqCst),
             "source": source,
             "payload": payload,

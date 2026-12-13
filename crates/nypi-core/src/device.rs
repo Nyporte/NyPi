@@ -203,10 +203,17 @@ impl nypi_node::HarnessHost for LocalHarnessHost {
                 enabled: profile.enabled,
                 model: profile.model.clone(),
                 thinking: profile.thinking.clone(),
-                fallback: profile.fallback_to_native,
+                // The node protocol reports its own effective settings. The active hub alone
+                // determines the order of executors on a remote worker's task.
+                fallback: settings
+                    .tasks
+                    .order(&crate::config::WorkerRunner::Acp(declaration.name.clone()))
+                    .is_ok_and(|order| order.contains(&crate::config::WorkerRunner::Native)),
                 checked_at: check.map(|c| c.at.clone()),
+                account_checked_at: check.and_then(|c| c.account_at.clone()),
                 // Older successful records included a real model reply. A generic failure says nothing about login.
                 signed_in: check.and_then(|c| c.signed_in.or(c.passed.then_some(true))),
+                unavailable: check.and_then(|c| c.unavailable),
                 passed: check.map(|c| c.passed),
             });
         }

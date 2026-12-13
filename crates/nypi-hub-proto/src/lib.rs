@@ -229,6 +229,8 @@ mod tests {
             json!({ "type": "daemon_lagged", "missed": 3 }),
             json!({ "type": "focused", "focus": { "device": "mini", "cwd": "/srv" } }),
             json!({ "type": "admin_result", "output": "ok\n", "code": 0 }),
+            json!({ "type": "admin_result", "output": "notice\n", "code": 0, "confirmDisplay": true }),
+            json!({ "type": "missed_notice", "id": "n-one", "at": "2026-01-01T10:00:00Z", "source": "scheduler", "text": "remember" }),
             json!({ "type": "user_said", "text": "hi" }),
             json!({ "type": "sourced_prompt", "origin": "timer", "source": { "type": "timer", "schedule": "s-1" }, "text": "x" }),
             json!({ "type": "approval_request", "id": "a1", "tool": "bash", "summary": "git push", "reason": "remote", "listened": false }),

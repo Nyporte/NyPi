@@ -22,8 +22,8 @@ export type Action =
   | { "action": "refuse", code: string, }
   | { "action": "setModel", key: string, model: string | null, }
   | { "action": "setThinking", key: string, level: string, }
-  | { "action": "setPrincipalRunner", runner: string, }
-  | { "action": "setPrincipalFallback", enabled: boolean, }
+  | { "action": "setRunnerOrder", role: RunnerRole, expectedOrder: Array<string>, order: Array<string>, }
+  | { "action": "setRunnerModel", role: RunnerRole, runner: string, model: string | null, }
   | { "action": "savePrompt", name: string, text: string, }
   | { "action": "resetPrompt", name: string, }
   | { "action": "setGlobalReview", enabled: boolean, };
@@ -279,6 +279,8 @@ export type DailyBucket = {
   chatCost: number,
   principalCost: number,
   workerCost: number,
+  /** Cost of auxiliary provider calls on this local day. */
+  serviceCost: number,
   inputTokens: number,
   cacheReadTokens: number,
   cacheWriteTokens: number,
@@ -393,7 +395,7 @@ export type Focus = {
   device: string | null,
 };
 
-/** The Global Duty Review on the Settings page (decision D145): the one switch there is to set, and beside it what the review does by itself, to read and never to set. The day's count is a count and no more: no limit stands beside it (decision D146). */
+/** The user's review switch and the clocks it controls. The review view owns the observed history. */
 export type GlobalReviewSetting = {
   /** `globalReview.enabled`: on unless the user turned it off. On, the hub's Principal reviews by the two clocks; off, a review comes only when the user asks for one. */
   enabled: boolean,
@@ -401,12 +403,6 @@ export type GlobalReviewSetting = {
   quietMinutes: number,
   /** Minutes from one review to the next while tasks keep running. */
   periodicMinutes: number,
-  /** Reviews so far today, those asked for by hand among them. */
-  reviewsToday: number,
-  /** When the last review ended (RFC 3339); None when there was none yet. */
-  lastAt?: string,
-  /** What came of it. */
-  lastOutcome?: ReviewOutcome,
 };
 
 export type GoalCard = {
@@ -436,6 +432,14 @@ export type GoalGroup = {
 /** How far ahead a goal looks. */
 export type GoalTerm = "short" | "medium" | "long";
 
+/** Identity-free account details from this visit. A usage percentage by itself cannot establish a refusal. */
+export type HarnessAccount = {
+  signedIn: boolean,
+  unavailable: HarnessUnavailable | null,
+  primaryUsedPercent: number | null,
+  secondaryUsedPercent: number | null,
+};
+
 /** A coding agent a device hosts, and whether it can start there now (decision D111). */
 export type HarnessBadge = {
   /** Open logical sessions held by the hub for this device and profile. */
@@ -446,6 +450,7 @@ export type HarnessBadge = {
 };
 
 export type HarnessCheck = {
+  unavailable?: HarnessUnavailable,
   at: string,
   passed: boolean,
 };
@@ -458,7 +463,14 @@ export type HarnessHealth = {
   check?: HarnessCheck,
 };
 
+export type HarnessModels =
+  | { "state": "ready", models: Array<string>, account?: HarnessAccount | null, }
+  | { "state": "unavailable", detail: string, unavailable?: HarnessUnavailable | null, };
+
 export type HarnessReadiness = "disabled" | "missing" | "installed";
+
+/** Account state reported by a protocol check or a refused task. */
+export type HarnessUnavailable = "quota" | "rateLimited" | "signedOut";
 
 /** Something that waits on the user. A task's own question or standstill is never one (decisions D146, D152): it is the Principal's to decide, or to ask as a `Decision`, and what the watchdog finds of a task comes as an `Alert`. */
 export type InboxItem = { key: string, } & (
@@ -531,6 +543,9 @@ export type ModelMetrics = {
   avgLatencyMs: number | null,
   errors: number,
 };
+
+/** Purpose of a model call made outside the three conversation planes. */
+export type ModelService = "reflection" | "portrait" | "observer" | "guardian" | "compaction";
 
 /** One model a part of Lucia runs on. The card says which part, what runs without a model of its own, and when a choice takes effect as facts; the page has the words for each (decision D148). */
 export type ModelSetting = {
@@ -611,14 +626,14 @@ export type Outcome =
   | { "code": "interrupting" }
   | { "code": "steered" }
   | { "code": "cleared" }
-  | { "code": "clearedUnsaved" }
   | { "code": "sent" }
   | { "code": "admitted", name: string, execOnly: boolean, }
   | { "code": "turnedAway", name: string, }
   | { "code": "modelSaved", slot: ModelSlot, model: string | null, }
   | { "code": "thinkingSaved", slot: ModelSlot, level: string, }
-  | { "code": "runnerSaved", agent: string | null, }
-  | { "code": "fallbackSaved", enabled: boolean, }
+  | { "code": "executorSaved" }
+  | { "code": "invalidRunnerOrder" }
+  | { "code": "runnerOrderChanged" }
   | { "code": "reviewSaved", enabled: boolean, }
   | { "code": "promptSaved" }
   | { "code": "promptReset" }
@@ -636,6 +651,8 @@ export type Outcome =
   | { "code": "placeRefused" }
   | { "code": "attachmentsMissing" }
   | { "code": "attachmentsRefused" }
+  | { "code": "decisionClosed" }
+  | { "code": "dismissalFailed" }
   | { "code": "failed" }
   | { "code": "notAModelSetting" }
   | { "code": "needsModel", slot: ModelSlot, }
@@ -657,12 +674,12 @@ export type Outcome =
 /** Facts specific to the operational overview, read only while that view is open. */
 export type Overview = {
   chatModel: string | null,
-  workerRunner: string,
-  principalFallback: boolean,
+  /** Complete configured routes for new work, before checking executor availability. */
+  principalOrder: Array<string>,
+  workerOrder: Array<string>,
   apiCostToday: number,
   /** Which planes made metered calls today, from the same economics read. */
   apiPlanesToday: Array<Plane>,
-  principalAgent: string | null,
   wechatBound: boolean,
   wechatLastInbound: string | null,
   wechatPush: boolean,
@@ -760,27 +777,10 @@ export type PrincipalCard = {
   /** Waiting, in the order they will run. */
   queued: Array<ActivationCard>,
   decisionsToday: number,
-  costToday: number,
+  /** Unknown while the Principal's journals cannot be read. A quiet day reports zero. */
+  costToday: number | null,
   /** The activation in flight, as it is written (decision D88). */
   live: PlaneLive | null,
-};
-
-/** Who runs the Principal (decision D137): a coding agent over ACP, or NyPi's own loop on the Planning model, and what happens when the agent fails. */
-export type PrincipalSetting = {
-  /** `principal.runner`: `native`, `auto`, or a coding agent's name. */
-  runner: string,
-  /** What it may be set to, and what it is set to when that is none of them. */
-  choices: Array<RunnerChoice>,
-  /** The coding agent that comes to, `auto` followed to what it names; None for NyPi's own loop. */
-  agent?: string,
-  /** The agent's own model (`principal.acpModel`); what it chooses itself without one. */
-  agentModel?: string,
-  /** Why the agent cannot run as the settings are; None when it can. */
-  problem?: RunnerProblem,
-  /** Whether NyPi's own loop takes an activation over when the agent fails. */
-  fallbackToNative: boolean,
-  /** The model of NyPi's own loop: `principal.model`, else the Work model; None when neither is set. */
-  nativeModel?: string,
 };
 
 /** A NyPi process connected to the board. */
@@ -813,9 +813,9 @@ export type ProfileFacts = {
   enabled: boolean,
   model: string | null,
   thinking: string | null,
-  fallback: boolean,
   checkedAt: string | null,
   signedIn: boolean | null,
+  unavailable?: HarnessUnavailable,
   passed: boolean | null,
 };
 
@@ -906,18 +906,22 @@ export type ReviewWhy = "quiet" | "periodic" | "manual" | "idle" | "interval" | 
 /** How one run of a task ended, as its record says. A task runs again when it is sent back or goes on, so this is the run's end, not the task's standing. */
 export type RunEnd = "done" | "blocked" | "failed" | "continuing" | "other";
 
-/** Something the Principal may be set to run on. */
-export type RunnerChoice = {
-  /** What `setPrincipalRunner` takes. */
-  runner: string,
-  /** The coding agent it comes to; None for NyPi's own loop. */
-  agent?: string,
-  /** Whether the settings let it run. Whether the program starts is known when it is tried. */
-  available: boolean,
+/** A settings visit reads these from a fresh session on the hub's device. */
+export type RunnerCatalog = {
+  agents: { [key in string]: HarnessModels },
 };
 
 /** Why the settings do not let a coding agent run. */
 export type RunnerProblem = "notSetUp" | "off";
+
+/** Only the two planes that execute work have an executor order. */
+export type RunnerRole = "principal" | "worker";
+
+/** Plane-specific routing and saved harness model ids, including currently unused harnesses. */
+export type RunnerSettings = {
+  order: Array<string>,
+  models: { [key in string]: string | null },
+};
 
 /** What a schedule does when it fires. */
 export type ScheduleAction = "notify" | "prompt";
@@ -968,6 +972,13 @@ export type SelfView = {
   reflections: Array<ReflectionItem>,
 };
 
+/** Usage recorded for one auxiliary service during the window. */
+export type ServiceMetrics = {
+  service: ModelService,
+  calls: number,
+  cost: number,
+};
+
 export type SettingsView = {
   models: Array<ModelSetting>,
   catalog: Array<ModelChoice>,
@@ -975,7 +986,8 @@ export type SettingsView = {
   /** The thinking levels there are, lowest first. */
   levels: Array<string>,
   prompts: Array<PromptSetting>,
-  principal: PrincipalSetting,
+  principal: RunnerSettings,
+  worker: RunnerSettings,
   /** The Global Duty Review (`globalReview`, decision D145): its one switch, and what it does. */
   globalReview: GlobalReviewSetting,
 };
@@ -1170,6 +1182,8 @@ export type Telemetry = {
   daily: Array<DailyBucket>,
   /** `chat`, `principal`, `worker`, in that order. */
   byPlane: Array<PlaneMetrics>,
+  /** Auxiliary provider calls by purpose, including attempts that returned an error. */
+  byService: Array<ServiceMetrics>,
   /** The costliest first. */
   byModel: Array<ModelMetrics>,
   /** The most called first. */
@@ -1327,6 +1341,8 @@ export type UserAttachment = {
 /** Decision metadata on new user turns. Older records have no input metadata at all. */
 export type UserInput = {
   replyTo: string | null,
+  /** This addressed turn did not finish its decision. It stays available for an answer. */
+  pending?: boolean,
 };
 
 export type VaultFolder = {

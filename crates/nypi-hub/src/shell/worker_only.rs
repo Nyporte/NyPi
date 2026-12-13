@@ -15,7 +15,7 @@ use nypi_core::attachments::UserAttachment;
 use nypi_core::place::Focus;
 use nypi_core::runtime::{InputHandle, Job, RunOutcome, RunRequest, Runtime, RuntimeEvent};
 use nypi_core::session::BashExecution;
-use nypi_hub_proto::{Command, Prompt, Request, StreamingBehavior};
+use nypi_hub_proto::{Command, Prompt, StreamingBehavior};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ type Owning<T> = Pin<Box<dyn Future<Output = (Box<Runtime>, T)> + Send>>;
 /// command is taken: a thread's interrupted tasks, resumed before new work (principle B6).
 pub(crate) async fn serve(
     mut runtime: Runtime,
-    commands: mpsc::UnboundedReceiver<Request>,
+    commands: mpsc::UnboundedReceiver<impl Into<super::Input>>,
     out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     first: Vec<Job>,

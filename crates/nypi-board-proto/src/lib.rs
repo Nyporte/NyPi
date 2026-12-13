@@ -61,6 +61,10 @@ pub struct Focus {
 #[serde(rename_all = "camelCase")]
 pub struct UserInput {
     pub reply_to: Option<String>,
+    /// This addressed turn did not finish its decision. It stays available for an answer.
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// One task in the tree of what is being worked on.
@@ -192,10 +196,12 @@ pub struct ProfileFacts {
     pub enabled: bool,
     pub model: Option<String>,
     pub thinking: Option<String>,
-    pub fallback: bool,
     pub checked_at: Option<String>,
     #[serde(default)]
     pub signed_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub unavailable: Option<HarnessUnavailable>,
     pub passed: Option<bool>,
 }
 
@@ -205,12 +211,12 @@ pub struct ProfileFacts {
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
     pub chat_model: Option<String>,
-    pub worker_runner: String,
-    pub principal_fallback: bool,
+    /// Complete configured routes for new work, before checking executor availability.
+    pub principal_order: Vec<String>,
+    pub worker_order: Vec<String>,
     pub api_cost_today: f64,
     /// Which planes made metered calls today, from the same economics read.
     pub api_planes_today: Vec<Plane>,
-    pub principal_agent: Option<String>,
     pub wechat_bound: bool,
     pub wechat_last_inbound: Option<String>,
     pub wechat_push: bool,
@@ -799,13 +805,17 @@ pub enum Action {
         key: String,
         level: String,
     },
-    /// Choose who runs the Principal (decision D137): one of the Settings page's `choices`.
-    SetPrincipalRunner {
-        runner: String,
+    /// Replace a plane’s executor order if it still matches the editing page.
+    SetRunnerOrder {
+        role: RunnerRole,
+        expected_order: Vec<String>,
+        order: Vec<String>,
     },
-    /// Whether NyPi's own loop takes an activation over when the Principal's coding agent fails.
-    SetPrincipalFallback {
-        enabled: bool,
+    /// A harness model id belongs to one plane and one executor.
+    SetRunnerModel {
+        role: RunnerRole,
+        runner: String,
+        model: Option<String>,
     },
     /// Save the user's version of a prompt.
     SavePrompt {
@@ -869,9 +879,6 @@ pub enum Outcome {
     Steered,
     /// Taken out of the inbox.
     Cleared,
-    /// Taken out of the inbox, but the list of what was cleared could not be written: it is back
-    /// when the board starts again.
-    ClearedUnsaved,
     /// Said in the conversation.
     Sent,
     /// A machine or browser was admitted.
@@ -892,13 +899,11 @@ pub enum Outcome {
         slot: ModelSlot,
         level: String,
     },
-    /// Who runs the Principal: a coding agent, or none for NyPi's own loop.
-    RunnerSaved {
-        agent: Option<String>,
-    },
-    FallbackSaved {
-        enabled: bool,
-    },
+    /// An executor setting was saved for later work.
+    ExecutorSaved,
+    InvalidRunnerOrder,
+    /// A different editor already saved a new order for this plane.
+    RunnerOrderChanged,
     ReviewSaved {
         enabled: bool,
     },
@@ -927,6 +932,10 @@ pub enum Outcome {
     AttachmentsMissing,
     /// The attachments did not pass the check.
     AttachmentsRefused,
+    /// The decision no longer accepts a reply from a previously open page.
+    DecisionClosed,
+    /// The board could not persist the dismissal, so the client keeps the item available.
+    DismissalFailed,
     /// The board failed while doing it; nothing may have changed.
     Failed,
     NotAModelSetting,

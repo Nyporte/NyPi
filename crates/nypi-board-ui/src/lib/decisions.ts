@@ -59,6 +59,8 @@ function isUserSay(turn: DecisionTurn): boolean {
 export function decisions(turns: readonly DecisionTurn[], pending: readonly SentWords[] = []): Map<string, Decision> {
   const out = new Map<string, Decision>();
   const open = new Map<string, DecisionTurn>();
+  // A completed lookup settles the same choice its initiating answer carried.
+  const attemptedWords = new Map<string, string | null>();
   const resolve = (id: string, words: string | null) => {
     const turn = open.get(id);
     if (!turn) return;
@@ -70,7 +72,15 @@ export function decisions(turns: readonly DecisionTurn[], pending: readonly Sent
       open.set(turn.turnId, turn);
       out.set(turn.turnId, OPEN);
     }
+    const target = turn.input?.replyTo;
+    if (turn.origin === "chatLookup" && target && !turn.input?.pending) {
+      resolve(target, attemptedWords.get(target) ?? null);
+    }
     if (!isUserSay(turn)) continue;
+    if (turn.input?.pending) {
+      if (target) attemptedWords.set(target, turn.userText);
+      continue;
+    }
     if (!turn.input) {
       // A recorded legacy user message advanced every decision then open.
       for (const id of open.keys()) resolve(id, turn.userText);

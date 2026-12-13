@@ -26,7 +26,7 @@ use nypi_core::pulse::PulseSource;
 use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use nypi_core::status::StatusKind;
 use nypi_core::task_pool::{TaskBrief, TaskPool};
-use nypi_core::worker::WorkerEvent;
+use nypi_core::worker::{WorkerEvent, WorkerHandle};
 use nypi_node::AcpIncoming;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -44,6 +44,8 @@ enum Step {
     /// Only an acknowledged mid-turn steer releases this prompt.
     WaitForSteer(Arc<Notify>),
     End(&'static str),
+    /// The agy account notice has no model usage.
+    RefusedBeforeInference,
     /// Answer the prompt with a JSON-RPC error, staying alive.
     Fail(&'static str),
 }
@@ -257,12 +259,16 @@ async fn play(
                 }
             }
             Step::WaitForSteer(signal) => signal.notified().await,
+            Step::RefusedBeforeInference => {
+                let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                return;
+            }
             Step::End(stop) => {
                 let _ = out.send(end(stop));
                 return;
             }
             Step::Fail(message) => {
-                let _ = out.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}));
+                let _ = out.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":message}}));
                 return;
             }
         }
@@ -297,6 +303,8 @@ struct Setup {
     home: tempfile::TempDir,
     work: tempfile::TempDir,
     pool: TaskPool,
+    /// The owning runtime can join background reflections after a worker settles.
+    owner: WorkerHandle,
     events: mpsc::UnboundedReceiver<WorkerEvent>,
     approvals: mpsc::UnboundedReceiver<Approval>,
     alerts: Arc<Mutex<Vec<String>>>,
@@ -305,7 +313,12 @@ struct Setup {
 /// A conversation's worker on a scripted model, whose tasks go to the played agent when
 /// `connector` is given; `settings` are the user's own.
 fn setup(connector: Option<AcpConnector>, faux: &FauxProvider, settings: Value) -> Setup {
-    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    setup_in(tempfile::tempdir().unwrap(), connector, faux, settings)
+}
+
+/// A fresh pool over an existing home's recorded checks, as when the hub restarts.
+fn setup_in(home: tempfile::TempDir, connector: Option<AcpConnector>, faux: &FauxProvider, settings: Value) -> Setup {
+    let work = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
     nypi_vault::secrets::SecretStore::open(home.path())
         .unwrap()
@@ -336,8 +349,8 @@ fn setup(connector: Option<AcpConnector>, faux: &FauxProvider, settings: Value) 
         });
     }
     let (worker, events) = nypi_core::worker::spawn(runtime);
-    let pool = TaskPool::new(worker, 4, vault);
-    Setup { home, work, pool, events, approvals, alerts }
+    let pool = TaskPool::new(worker.clone(), 4, vault);
+    Setup { home, work, pool, owner: worker, events, approvals, alerts }
 }
 
 /// The settlement of a task, waiting for it.
@@ -725,14 +738,14 @@ async fn negotiated_live_steering_stays_in_the_original_turn() {
 /// A direct round can omit a status line only after a genuine end_turn.
 #[tokio::test]
 async fn an_unknown_stop_reason_fails_a_direct_task() {
-    let agent = Agent::new(vec![vec![said("finished"), Step::End("quota_exceeded")]]);
+    let agent = Agent::new(vec![vec![said("finished"), Step::End("vendor_stop")]]);
     let mut setup = setup(Some(agent.connector()), &FauxProvider::new(vec![]), json!({}));
     let brief = TaskBrief { review_policy: nypi_core::task_pool::ReviewPolicy::Direct, ..brief("Count files") };
     setup.pool.start(brief, PulseSource::module("test"), None).await.unwrap();
     let (_, outcome) = settled(&mut setup.events).await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.final_stop, Some(nypi_ai::StopReason::Error));
-    assert!(outcome.error.unwrap().contains("quota_exceeded"));
+    assert!(outcome.error.unwrap().contains("vendor_stop"));
 }
 
 /// agy 1.5.26's answer to `session/new`: its model list, and the same as two options.
@@ -811,7 +824,7 @@ async fn an_agents_session_takes_the_model_and_level_its_profile_names() {
 async fn an_agent_that_cannot_start_leaves_the_task_to_nypis_own_worker() {
     let faux = FauxProvider::new(vec![FauxResponse::text("Done: looked it up natively")]);
     let broken: AcpConnector = Arc::new(|_launch| Box::pin(async { Err("agy is not signed in".to_string()) }));
-    let mut s = setup(Some(broken), &faux, json!({}));
+    let mut s = setup(Some(broken), &faux, json!({"tasks":{"agy":{"fallbackToNative":true}}}));
     let started = s.pool.start(brief("Look something up"), PulseSource::module("test"), None).await.unwrap();
     assert_eq!(started.runner, WorkerRunner::Native);
     let (_, outcome) = settled(&mut s.events).await;
@@ -826,9 +839,11 @@ async fn an_agent_that_cannot_start_leaves_the_task_to_nypis_own_worker() {
         &faux,
         json!({ "tasks": { "agy": { "fallbackToNative": false } } }),
     );
+    let refused = s.pool.start(brief("Automatic"), PulseSource::module("test"), None).await.unwrap_err();
+    assert!(refused.contains("agy is not signed in"));
     let named = TaskBrief { runner: WorkerRunner::Acp("agy".into()), ..brief("Look something up") };
     let refused = s.pool.start(named, PulseSource::module("test"), None).await.unwrap_err();
-    assert!(refused.contains("could not take the task"), "{refused}");
+    assert!(refused.contains("agy is not signed in"), "{refused}");
     let _ = &mut s.events;
 }
 
@@ -836,7 +851,7 @@ async fn an_agent_that_cannot_start_leaves_the_task_to_nypis_own_worker() {
 async fn another_device_or_runner_native_goes_to_nypis_own_worker() {
     let faux = FauxProvider::new(vec![FauxResponse::text("Done: a"), FauxResponse::text("Done: b")]);
     let agent = Agent::new(vec![]);
-    let mut s = setup(Some(agent.connector()), &faux, json!({}));
+    let mut s = setup(Some(agent.connector()), &faux, json!({"tasks":{"runnerOrder":["agy","native"]}}));
     let native = TaskBrief { runner: WorkerRunner::Native, ..brief("Use the vault") };
     assert_eq!(s.pool.start(native, PulseSource::module("test"), None).await.unwrap().runner, WorkerRunner::Native);
     let _ = settled(&mut s.events).await;
@@ -856,11 +871,10 @@ async fn another_device_or_runner_native_goes_to_nypis_own_worker() {
 async fn a_scripted_runtime_never_starts_a_real_agent() {
     // No connection given: the default runner is agy, but a test model never reaches a program.
     let faux = FauxProvider::new(vec![FauxResponse::text("Done: native")]);
-    let mut s = setup(None, &faux, json!({}));
-    let started = s.pool.start(brief("Anything"), PulseSource::module("test"), None).await.unwrap();
-    assert_eq!(started.runner, WorkerRunner::Native);
-    let _ = settled(&mut s.events).await;
-    assert!(s.alerts.lock().unwrap().is_empty(), "and nobody is warned about it");
+    let s = setup(None, &faux, json!({}));
+    let refused = s.pool.start(brief("Anything"), PulseSource::module("test"), None).await.unwrap_err();
+    assert!(refused.contains("no scripted connection"));
+    assert!(faux.requests().is_empty());
 }
 
 #[tokio::test]
@@ -963,6 +977,7 @@ fn reviewed(
     // The reviewer's model as the settings name it: what the process started with, which the
     // reviewer resolves at each request (decision D126).
     let mut settings = Settings::default();
+    settings.tasks.agy.fallback_to_native = true;
     settings.approval.guardian = GuardianSettings { model: Some("faux/faux-1".into()), ..Default::default() };
     let live = Arc::new(nypi_core::live_settings::LiveSettings::new(&paths, home.path(), &settings));
     inspector.set_guardian(Arc::new(Guardian::new(GuardianSetup {
@@ -990,7 +1005,7 @@ fn push_call() -> (nypi_ai::ToolCall, Value) {
 
 fn external(command: &str) -> ExternalApprovalRequest {
     ExternalApprovalRequest {
-        origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None },
+        origin: ApprovalOrigin::Acp { native_admitted: true, agent: "agy".into(), task_id: "t-1".into(), device: None },
         call_id: "c1".into(),
         tool: "run_command".into(),
         kind: Some("execute".into()),
@@ -1152,6 +1167,7 @@ impl Driven {
         let faux = FauxProvider::new(vec![]);
         let (home, inspector, approvals) = reviewed(&faux, 30);
         let worker = nypi_core::acp_worker::AcpWorker::new(nypi_core::acp_worker::AcpWorkerSetup {
+            native_admitted: true,
             agent: "agy".into(),
             launch: AcpLaunch {
                 codex: None,
@@ -1500,4 +1516,679 @@ async fn a_tasks_image_goes_as_an_image_only_to_an_agent_that_takes_them() {
             }
         }
     }
+}
+
+/// The observer is separately billed on each look. Drive a real harness tool event after
+/// admission, after revocation, and after native has passed the task to an unfunded harness.
+#[tokio::test]
+async fn the_worker_observer_checks_permission_at_each_look_and_driver_change() {
+    use nypi_core::pulse::PulseKind;
+    for (starts_native, revoke, should_look) in [(false, false, true), (false, true, false), (true, false, false)] {
+        let begin = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let agent = Agent::new(vec![vec![
+            Step::WaitForSteer(begin.clone()),
+            Step::Update(call("check", "read_file", "read", json!({"path":"fixture.txt"}), None)),
+            done("check", "fixture"),
+            Step::WaitForSteer(finish.clone()),
+            said("Done: inspected."),
+            Step::End("end_turn"),
+        ]]);
+        let observed = Arc::new(Notify::new());
+        let counted = observed.clone();
+        let calls = AtomicUsize::new(0);
+        let native = FauxProvider::answering(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 && starts_native {
+                return Some(FauxResponse::error("the provider refused this model"));
+            }
+            counted.notify_one();
+            Some(FauxResponse::text(r#"{"assessment":"Observed","steer":""}"#))
+        });
+        let order = if starts_native { json!(["native", "codex"]) } else { json!(["agy", "native"]) };
+        let config = json!({"tasks":{"runnerOrder":order},"thinking":{"enabled":true,"workerCadenceTurns":1},
+                            "reflection":{"mode":"off"},"retry":{"enabled":false}});
+        let mut s = setup(Some(agent.connector()), &native, config);
+        let started = s.pool.start(brief("Inspect the fixture"), PulseSource::module("test"), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.log.lock().unwrap().prompts.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("harness running");
+        let bus = s.owner.with(|runtime| Box::pin(async { runtime.pulses().root() })).await.unwrap();
+        // An independently opened scope with the same name is another thread. The root subscription
+        // observes the one running task in this isolated home, including a handoff to a new driver.
+        let mut turns = bus.subscribe("test-receipt", &[PulseKind::TurnCompleted]);
+        if revoke {
+            Settings::save_global(&Paths { home: s.home.path().into() }, &["tasks", "runnerOrder"], json!(["agy"]))
+                .unwrap();
+        }
+        begin.notify_one();
+        let pulse =
+            tokio::time::timeout(Duration::from_secs(5), turns.recv()).await.unwrap().expect("actual tool turn");
+        assert!(
+            matches!(pulse.payload, nypi_core::pulse::PulsePayload::TurnCompleted { task: Some(id), ref recent_calls_digest, .. }
+            if id == started.task.0 && !recent_calls_digest.is_empty())
+        );
+        // Keep the real task open so settling it cannot cancel a wrongly submitted look.
+        let limit = if should_look { Duration::from_secs(5) } else { Duration::from_millis(200) };
+        let saw = tokio::time::timeout(limit, observed.notified()).await.is_ok();
+        finish.notify_one();
+        let (_, outcome) = settled(&mut s.events).await;
+        assert_eq!(outcome.unwrap().answer, "Done: inspected.");
+        assert_eq!(saw, should_look, "starts_native={starts_native}, revoke={revoke}");
+        // Account for the observer separately from either worker driver.
+        let paths = Paths { home: s.home.path().into() };
+        let bill = nypi_core::read_model::Economics::over(
+            &Default::default(),
+            &paths,
+            0,
+            chrono::Utc::now().timestamp_millis() + 1,
+        )
+        .unwrap();
+        let observer = bill.services.get(&nypi_core::oneshot::ModelService::Observer);
+        assert_eq!(observer.map_or(0, |row| row.calls), u64::from(should_look));
+    }
+}
+
+/// A tool question can arrive after a settings edit. Only admission and the current suffix
+/// together may spend on an external worker's Guardian.
+#[tokio::test]
+async fn guardian_spending_follows_the_admitted_worker_through_a_live_edit() {
+    for (admitted, current, expected) in [
+        (json!(["agy"]), json!(["agy", "native"]), 0),
+        (json!(["agy", "native"]), json!(["agy", "native"]), 1),
+        (json!(["agy", "native"]), json!(["native", "agy"]), 0),
+    ] {
+        let hold = Arc::new(Notify::new());
+        let query = json!({"toolCallId":"q","name":"call_mcp_tool","kind":"other",
+            "rawInput":{"ServerName":"fixture","ToolName":"lookup","Arguments":{}}});
+        let agent = Agent::new(vec![vec![
+            Step::WaitForSteer(hold.clone()),
+            Step::Ask(query),
+            failed("q"),
+            said("Done: reviewed the request."),
+            Step::End("end_turn"),
+        ]]);
+        // A contacted reviewer also asks the user, so both paths settle the same way.
+        let native = FauxProvider::new(vec![FauxResponse::text("Please ask the user.")]);
+        let mut s = setup(
+            Some(agent.connector()),
+            &native,
+            json!({
+                "tasks":{"runnerOrder":admitted}, "approval":{"guardian":{"model":"faux/faux-1"}},
+                "reflection":{"mode":"off"}, "retry":{"enabled":false},
+            }),
+        );
+        s.pool.start(brief("Look up the fixture"), PulseSource::module("test"), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.log.lock().unwrap().prompts.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker prompt admitted");
+        Settings::save_global(&Paths { home: s.home.path().into() }, &["tasks", "runnerOrder"], current).unwrap();
+        hold.notify_one();
+        let request = tokio::time::timeout(Duration::from_secs(5), s.approvals.recv()).await.unwrap();
+        let Some(Approval::Asked(request)) = request else { panic!("expected a user question") };
+        request.deny(None);
+        let _ = settled(&mut s.events).await;
+        assert_eq!(native.requests().len(), expected);
+    }
+}
+
+/// A provider retry is a second paid request. Revoking native while the first attempt is
+/// in flight must stop a later attempt for each service, even when the runtime remains alive.
+#[tokio::test]
+async fn revoking_native_stops_retries_of_an_admitted_workers_paid_services() {
+    use nypi_ai::providers::faux::FauxStep;
+    use nypi_core::oneshot::ModelService;
+    let mut counts = Vec::new();
+    for service in [ModelService::Reflection, ModelService::Guardian, ModelService::Observer] {
+        let finish = Arc::new(Notify::new());
+        let mut steps = match service {
+            ModelService::Guardian => vec![
+                Step::Ask(json!({"toolCallId":"q", "name":"call_mcp_tool","kind":"other",
+                    "rawInput":{"ServerName":"fixture","ToolName":"lookup","Arguments":{}}})),
+                failed("q"),
+            ],
+            ModelService::Observer => vec![
+                Step::Update(call("checked", "read_file", "read", json!({"path":"fixture.txt"}), None)),
+                done("checked", "fixture"),
+                Step::WaitForSteer(finish.clone()),
+            ],
+            _ => Vec::new(),
+        };
+        steps.extend([said("Done: checked."), Step::End("end_turn")]);
+        let agent = Agent::new(vec![steps]);
+        let release = Arc::new(Notify::new());
+        let mut error = FauxResponse::error("Stream error: error decoding response body");
+        error.steps.push(FauxStep::Hold(release.clone()));
+        let native = FauxProvider::new(vec![error, FauxResponse::text("ask the user")]);
+        let settings = json!({
+            "tasks":{"runnerOrder":["agy","native"]}, "retry":{"maxRetries":1,"baseDelayMs":1},
+            "approval":{"guardian":{"model":"faux/faux-1"}},
+            "reflection":{"mode": if service == ModelService::Reflection {"always"} else {"off"}},
+            "thinking":{"enabled":service == ModelService::Observer, "workerCadenceTurns":1}
+        });
+        let mut s = setup(Some(agent.connector()), &native, settings);
+        let paths = Paths { home: s.home.path().into() };
+        s.pool.start(brief("Check one fixture"), PulseSource::module("test"), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while native.requests().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the admitted paid attempt");
+        Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["agy"])).unwrap();
+        release.notify_one();
+        if service == ModelService::Guardian {
+            let Some(Approval::Asked(request)) =
+                tokio::time::timeout(Duration::from_secs(5), s.approvals.recv()).await.unwrap()
+            else {
+                panic!("the tool question must reach the user");
+            };
+            request.deny(None);
+        }
+        if service == ModelService::Observer {
+            // Keep the task running until the observer has recorded a terminal outcome.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let finished = std::fs::read_dir(paths.audit()).unwrap().flatten().any(|entry| {
+                        std::fs::read_to_string(entry.path())
+                            .unwrap_or_default()
+                            .lines()
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .any(|record| record["source"] == "thinking" && record["payload"]["observed"].is_object())
+                    });
+                    if finished {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("observer finished while the worker was running");
+            finish.notify_one();
+        }
+        let _ = settled(&mut s.events).await;
+        s.owner.with(|runtime| Box::pin(runtime.wait_reflections(Duration::from_secs(5)))).await.unwrap();
+        let bill = nypi_core::read_model::Economics::over(
+            &Default::default(),
+            &paths,
+            0,
+            chrono::Utc::now().timestamp_millis() + 1,
+        )
+        .unwrap();
+        counts.push((service, native.requests().len(), bill.services[&service].calls));
+    }
+    assert_eq!(
+        counts,
+        [(ModelService::Reflection, 1, 1), (ModelService::Guardian, 1, 1), (ModelService::Observer, 1, 1)],
+        "provider requests and usage receipts after revocation"
+    );
+}
+
+/// A role edit applies to a later task. Enabling native during a harness-only task cannot
+/// spend on that task's reflection, and revoking native still stops a pending reflection.
+#[tokio::test]
+async fn paid_worker_services_require_permission_at_admission_and_at_the_call() {
+    let release = Arc::new(Notify::new());
+    let turn = || vec![Step::WaitForSteer(release.clone()), said("Done: reviewed."), Step::End("end_turn")];
+    let agent = Agent::new(vec![turn(), turn(), turn()]);
+    let native = FauxProvider::new(vec![FauxResponse::text(r#"{"lessons":["Check the route"],"skill_proposals":[]}"#)]);
+    let settings = json!({"tasks":{"runnerOrder":["agy"]},"reflection":{"mode":"always"}});
+    let mut s = setup(Some(agent.connector()), &native, settings);
+    let paths = Paths { home: s.home.path().into() };
+    for (round, native_allowed, calls) in [(0, true, 0), (1, true, 1), (2, false, 1)] {
+        let started = s.pool.start(brief("Review the route"), PulseSource::module("test"), None).await.unwrap();
+        // The worker is admitted before the owner changes the policy. Its held prompt prevents settlement.
+        let order = if native_allowed { json!(["agy", "native"]) } else { json!(["agy"]) };
+        Settings::save_global(&paths, &["tasks", "runnerOrder"], order).unwrap();
+        release.notify_one();
+        let (id, outcome) = settled(&mut s.events).await;
+        assert_eq!(id, started.task);
+        assert_eq!(outcome.as_ref().unwrap().answer, "Done: reviewed.");
+        s.pool.settled(&id, &outcome);
+        s.pool.release(&id.0, 0);
+        s.owner.with(|runtime| Box::pin(runtime.wait_reflections(Duration::from_secs(10)))).await.unwrap();
+        assert_eq!(native.requests().len(), calls, "native calls after case {round}");
+    }
+}
+
+/// An unavailable first executor never lets an implicit task escape its ordered allowlist.
+#[tokio::test]
+async fn a_worker_tries_the_next_harness_and_refuses_a_removed_native_executor() {
+    let next = Agent::new(vec![vec![said("Done: reviewed."), Step::End("end_turn")]]);
+    *next.session.lock().unwrap() = Some(agy_session());
+    let working = next.connector();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let connect: AcpConnector = Arc::new(move |launch| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            Box::pin(async { Err("first harness is signed out".into()) })
+        } else {
+            working(launch)
+        }
+    });
+    let config = json!({"tasks":{"runnerOrder":["agy","codex"],"codex":{"model":"gemini-4-neon-xhigh"}}});
+    let native = FauxProvider::new(vec![]);
+    let mut setup = setup(Some(connect), &native, config);
+    let started = setup.pool.start(brief("Check this"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(started.runner, WorkerRunner::Acp("codex".into()));
+    assert_eq!(settled(&mut setup.events).await.0, started.task);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(next.log.lock().unwrap().set.iter().any(|(_, id)| id == "gemini-4-neon-xhigh"));
+    let named = TaskBrief { runner: WorkerRunner::Native, ..brief("Check again") };
+    assert!(setup.pool.start(named, PulseSource::module("test"), None).await.is_err());
+    assert!(native.requests().is_empty());
+}
+
+/// An ordered Worker may reach native before another harness. Only a provider failure on
+/// the untouched first prompt can move to a fresh harness on the same task.
+#[tokio::test]
+async fn a_native_worker_refusal_can_hand_an_untouched_brief_to_a_later_harness() {
+    for (starts_external, acted) in [(false, false), (true, false), (false, true)] {
+        let first = Agent::new(vec![vec![Step::End("quota_exceeded")]]);
+        let last = Agent::new(vec![vec![said("Done: checked by Codex."), Step::End("end_turn")]]);
+        let (a, b) = (first.connector(), last.connector());
+        let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+        let mut replies = Vec::new();
+        if acted {
+            replies.push(FauxResponse::tool_call("file", "write", json!({"path":"original.txt","content":"one"})));
+        }
+        replies.push(FauxResponse::error("the provider refused this model"));
+        let native = FauxProvider::new(replies);
+        let order = if starts_external { json!(["agy", "native", "codex"]) } else { json!(["native", "codex"]) };
+        let config = json!({"tasks":{"runnerOrder":order},"retry":{"enabled":false},"approval":{"mode":"off"}});
+        let mut s = setup(Some(connect), &native, config);
+        let started = s.pool.start(brief("Inspect the plan"), PulseSource::module("test"), None).await.unwrap();
+        let (id, outcome) = settled(&mut s.events).await;
+        assert_eq!(id, started.task);
+        let outcome = outcome.unwrap();
+        if acted {
+            assert_eq!(outcome.final_stop, Some(nypi_ai::StopReason::Error));
+            assert!(last.log.lock().unwrap().prompts.is_empty(), "a dispatched tool prevents replay");
+            assert_eq!(std::fs::read_to_string(s.work.path().join("original.txt")).unwrap(), "one");
+        } else {
+            assert_eq!(outcome.answer, "Done: checked by Codex.", "{:?}", outcome.error);
+            let log = last.log.lock().unwrap();
+            assert_eq!(log.prompts.len(), 1);
+            assert!(log.prompts[0].contains("Inspect the plan"));
+        }
+    }
+}
+
+/// An account refusal on an already opened session stays on the same ledger task and slot.
+/// The next task skips the failed harness. A zero cooldown immediately probes for recovery.
+#[tokio::test]
+async fn worker_account_refusals_follow_both_orders_and_recover() {
+    for (first_name, second_name) in [("agy", "codex"), ("codex", "agy")] {
+        let refusal = if first_name == "agy" {
+            vec![said("⚠ Your AI credits balance "), said("is too low to continue."), Step::RefusedBeforeInference]
+        } else {
+            vec![Step::End("rate_limited")]
+        };
+        let first = Agent::new(vec![refusal, vec![said("Done: recovered"), Step::End("end_turn")]]);
+        let second = Agent::new(vec![
+            vec![said("Done: alternate"), Step::End("end_turn")],
+            vec![said("Done: alternate"), Step::End("end_turn")],
+        ]);
+        let (a, b) = (first.connector(), second.connector());
+        let connector: AcpConnector =
+            Arc::new(move |launch| if launch.program == first_name { a(launch) } else { b(launch) });
+        let native = FauxProvider::new(vec![]);
+        let settings = json!({"tasks":{"runnerOrder":[first_name, second_name]}});
+        let mut s = setup(Some(connector), &native, settings);
+        for n in 0..3 {
+            if n == 2 {
+                nypi_core::config::Settings::save_global(
+                    &Paths { home: s.home.path().into() },
+                    &["principal", "fallbackCooldownSeconds"],
+                    json!(0),
+                )
+                .unwrap();
+            }
+            let started = s.pool.start(brief("Check the report"), PulseSource::module("test"), None).await.unwrap();
+            let (id, outcome) = settled(&mut s.events).await;
+            assert_eq!(id, started.task);
+            let outcome = outcome.unwrap();
+            assert_eq!(
+                outcome.answer,
+                if n == 2 { "Done: recovered" } else { "Done: alternate" },
+                "{:?}",
+                outcome.error
+            );
+        }
+        until_alert(&s.alerts, "is unavailable").await;
+        let alerts = s.alerts.lock().unwrap();
+        assert_eq!(alerts.iter().filter(|a| a.contains("is unavailable")).count(), 1);
+        assert!(alerts.iter().any(|a| a.contains(second_name)));
+        assert_eq!(first.log.lock().unwrap().launches.len(), 2);
+        assert_eq!(second.log.lock().unwrap().launches.len(), 2);
+        assert!(native.requests().is_empty());
+    }
+}
+
+/// A fresh refusal renews the recorded cooldown even when the account reason did not change.
+#[tokio::test]
+async fn a_repeated_account_refusal_survives_restart_and_keeps_its_latest_time() {
+    use nypi_core::acp_worker::HarnessCheck;
+    let first = Agent::new(vec![vec![Step::End("quota_exceeded")], vec![Step::End("quota_exceeded")]]);
+    let alternate = Agent::new(vec![
+        vec![said("Done: alternate"), Step::End("end_turn")],
+        vec![said("Done: alternate"), Step::End("end_turn")],
+    ]);
+    let (a, b) = (first.connector(), alternate.connector());
+    let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = FauxProvider::new(vec![]);
+    let config = json!({"tasks":{"runnerOrder":["agy","codex"]}, "principal":{"fallbackCooldownSeconds":300}});
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("run/harness-checks.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let previous = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let old = json!({"agent":"agy","passed":false,"at":previous,"unavailable":"quota"});
+    std::fs::write(&file, format!("{old}\n")).unwrap();
+    // A more recent diagnostic that never reached the account cannot extend the old refusal.
+    HarnessCheck::record(&Paths { home: home.path().into() }, "agy".into(), false, None).unwrap();
+    let mut pool = setup_in(home, Some(connect.clone()), &native, config.clone());
+    pool.pool.start(brief("Check the report"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(settled(&mut pool.events).await.1.unwrap().answer, "Done: alternate");
+    let paths = Paths { home: pool.home.path().into() };
+    let shown = HarnessCheck::latest(&paths).unwrap().remove("agy").unwrap();
+    let live = HarnessCheck::in_process(&paths.home, None, "agy").unwrap();
+    let disk = std::fs::read(&file).unwrap();
+    // Use the saved bytes in a distinct home so the next pool cannot share the first one's memory.
+    let fresh = tempfile::tempdir().unwrap();
+    let recovered_file = fresh.path().join("run/harness-checks.jsonl");
+    std::fs::create_dir_all(recovered_file.parent().unwrap()).unwrap();
+    std::fs::write(recovered_file, disk).unwrap();
+    let mut restarted = setup_in(fresh, Some(connect), &native, config);
+    restarted.pool.start(brief("Check after restart"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(settled(&mut restarted.events).await.1.unwrap().answer, "Done: alternate");
+    assert_eq!(first.log.lock().unwrap().prompts.len(), 1, "the renewed cooldown must survive restart");
+    assert_eq!(alternate.log.lock().unwrap().prompts.len(), 2);
+    assert_ne!(shown.at, previous, "the settings page must receive the latest refusal time");
+    assert_eq!(shown.at, live.at, "the device card and settings read the same observation");
+    assert!(!pool.alerts.lock().unwrap().iter().any(|a| a.contains("is unavailable")));
+    assert!(native.requests().is_empty());
+}
+
+/// A failed launch is not evidence about the account; a successful self-check is.
+#[tokio::test]
+async fn a_live_worker_obeys_only_conclusive_account_checks() {
+    use nypi_core::acp_worker::HarnessCheck;
+    use nypi_node::proto::HarnessUnavailable;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths { home: home.path().into() };
+    HarnessCheck::observed(&paths, "agy".into(), false, None, Some(HarnessUnavailable::Quota)).unwrap();
+    HarnessCheck::record(&paths, "agy".into(), false, None).unwrap();
+    let first = Agent::new(vec![vec![said("Done: first"), Step::End("end_turn")]]);
+    let alternate = Agent::new(vec![vec![said("Done: alternate"), Step::End("end_turn")]]);
+    let (a, b) = (first.connector(), alternate.connector());
+    let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_in(home, Some(connect), &native, json!({"tasks":{"runnerOrder":["agy","codex"]}}));
+    for expected in ["Done: alternate", "Done: first"] {
+        if expected == "Done: first" {
+            // A real prompt can prove access even if a later Fabric diagnostic failed.
+            HarnessCheck::record(&paths, "agy".into(), false, Some(true)).unwrap();
+        }
+        s.pool.start(brief("Choose an executor"), PulseSource::module("test"), None).await.unwrap();
+        assert_eq!(settled(&mut s.events).await.1.unwrap().answer, expected);
+    }
+    assert_eq!(first.log.lock().unwrap().prompts.len(), 1);
+    assert_eq!(alternate.log.lock().unwrap().prompts.len(), 1);
+    assert!(native.requests().is_empty());
+}
+
+/// Losing the receipt write during recovery must not leave the old refusal on disk forever.
+#[tokio::test]
+async fn a_new_success_repairs_an_unsaved_account_recovery() {
+    use nypi_core::acp_worker::HarnessCheck;
+    let good = || vec![said("Done: first"), Step::End("end_turn")];
+    let first = Agent::new(vec![vec![Step::End("quota_exceeded")], good(), good()]);
+    let alternate = Agent::new(vec![vec![said("Done: alternate"), Step::End("end_turn")]]);
+    let (a, b) = (first.connector(), alternate.connector());
+    let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = FauxProvider::new(vec![]);
+    let config = json!({"tasks":{"runnerOrder":["agy","codex"]},"principal":{"fallbackCooldownSeconds":0}});
+    let mut s = setup(Some(connect), &native, config);
+    let paths = Paths { home: s.home.path().into() };
+    let journal = paths.home.join("run/harness-checks.jsonl");
+    let saved = journal.with_extension("saved");
+    for (n, expected) in ["Done: alternate", "Done: first", "Done: first"].into_iter().enumerate() {
+        if n == 1 {
+            std::fs::rename(&journal, &saved).unwrap();
+            std::fs::create_dir(&journal).unwrap();
+        } else if n == 2 {
+            std::fs::remove_dir(&journal).unwrap();
+            std::fs::rename(&saved, &journal).unwrap();
+        }
+        s.pool.start(brief("Verify this file"), PulseSource::module("test"), None).await.unwrap();
+        assert_eq!(settled(&mut s.events).await.1.unwrap().answer, expected);
+    }
+    let check = HarnessCheck::latest(&paths).unwrap().remove("agy").unwrap();
+    assert!(check.passed && check.unavailable.is_none(), "recovery must survive the next restart");
+    assert_eq!(first.log.lock().unwrap().prompts.len(), 3);
+    assert!(native.requests().is_empty());
+}
+
+/// A quota notice can end a successful protocol exchange while the account cannot serve any work.
+#[tokio::test]
+async fn self_check_records_quota_without_running_another_prompt() {
+    let agent =
+        Agent::new(vec![vec![said("⚠ Your AI credits balance is too low to continue."), Step::RefusedBeforeInference]]);
+    let folder = tempfile::tempdir().unwrap();
+    let launch = AcpLaunch {
+        codex: None,
+        program: "played".into(),
+        args: vec![],
+        env: vec![],
+        env_clear: vec![],
+        cwd: folder.path().into(),
+    };
+    let report = nypi_core::acp_worker::check("agy", launch, agent.connector(), true, None).await;
+    assert_eq!(report.unavailable, Some(nypi_node::proto::HarnessUnavailable::Quota));
+    assert!(report.lines.iter().any(|line| !line.ok));
+    assert_eq!(agent.log.lock().unwrap().prompts.len(), 1);
+}
+
+/// A settled external session cannot take a new round after its harness is disabled.
+#[tokio::test]
+async fn disabling_a_worker_profile_takes_effect_before_its_next_round() {
+    let agent = Agent::new(vec![vec![said("Done: first round"), Step::End("end_turn")]]);
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup(Some(agent.connector()), &native, json!({"tasks":{"runnerOrder":["agy","codex"]}}));
+    let first = s.pool.start(brief("First round"), PulseSource::module("test"), None).await.unwrap();
+    let (id, outcome) = settled(&mut s.events).await;
+    assert_eq!(id, first.task);
+    s.pool.settled(&id, &outcome);
+    nypi_core::config::Settings::save_global(
+        &Paths { home: s.home.path().into() },
+        &["tasks", "agy", "enabled"],
+        json!(false),
+    )
+    .unwrap();
+    let error = s.pool.continue_task(&id.0, "Second round", 2, PulseSource::module("test"), None).await.unwrap_err();
+    assert!(error.contains("turned off"), "{error}");
+    assert_eq!(agent.log.lock().unwrap().prompts.len(), 1);
+    assert!(native.requests().is_empty());
+}
+
+/// A send-back keeps its task and report if the current native executor has been removed.
+#[tokio::test]
+async fn native_send_back_respects_revoked_membership() {
+    let native = FauxProvider::new(vec![FauxResponse::text("Done: first round")]);
+    let mut s = setup(None, &native, json!({"tasks":{"runnerOrder":["native"]}}));
+    let first = s.pool.start(brief("Check once"), PulseSource::module("test"), None).await.unwrap();
+    let (id, outcome) = settled(&mut s.events).await;
+    assert_eq!(id, first.task);
+    s.pool.settled(&id, &outcome);
+    nypi_core::config::Settings::save_global(
+        &Paths { home: s.home.path().into() },
+        &["tasks", "runnerOrder"],
+        json!(["agy", "codex"]),
+    )
+    .unwrap();
+    assert!(s.pool.continue_task(&id.0, "Check again", 2, PulseSource::module("test"), None).await.is_err());
+    assert_eq!(native.requests().len(), 1);
+}
+
+/// A completed tool result makes even a structured service refusal ineligible for fresh replay.
+#[tokio::test]
+async fn quota_after_tool_execution_retains_the_failed_task_and_evidence() {
+    let agent = Agent::new(vec![vec![
+        Step::Update(call("r1", "read_file", "read", json!({"path":"notes"}), None)),
+        done("r1", "Read once"),
+        Step::End("quota_exceeded"),
+    ]]);
+    let called = agent.connector();
+    let connector: AcpConnector = Arc::new(move |launch| {
+        assert_eq!(launch.program, "agy");
+        called(launch)
+    });
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup(Some(connector), &native, json!({"tasks":{"runnerOrder":["agy","codex","native"]}}));
+    s.pool.start(brief("Read once"), PulseSource::module("test"), None).await.unwrap();
+    let (_, result) = settled(&mut s.events).await;
+    let result = result.unwrap();
+    assert_eq!(result.final_stop, Some(nypi_ai::StopReason::Error));
+    assert!(result.new_messages.iter().any(|m| matches!(m, Message::ToolResult(_))));
+    assert!(native.requests().is_empty());
+}
+
+/// A second harness can take time to open and then fail. Recheck the user's native permission
+/// after that wait before letting the next candidate receive a prompt.
+#[tokio::test]
+async fn a_worker_handoff_rechecks_native_permission_after_a_slow_candidate() {
+    for revoked in [true, false] {
+        let first = Agent::new(vec![vec![Step::End("quota_exceeded")]]);
+        let opening = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let connect: AcpConnector = {
+            let (first, opening, release) = (first.connector(), opening.clone(), release.clone());
+            Arc::new(move |launch| {
+                if launch.program == "agy" {
+                    return first(launch);
+                }
+                let (opening, release) = (opening.clone(), release.clone());
+                Box::pin(async move {
+                    opening.notify_one();
+                    release.notified().await;
+                    Err("the second fixture could not launch".into())
+                })
+            })
+        };
+        let native = FauxProvider::new(vec![FauxResponse::text("Done: the native candidate ran.")]);
+        let mut s = setup(
+            Some(connect),
+            &native,
+            json!({"tasks":{"runnerOrder":["agy","codex","native"]},"reflection":{"mode":"off"}}),
+        );
+        s.pool.start(brief("Inspect the fixture"), PulseSource::module("test"), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), opening.notified()).await.expect("second candidate opening");
+        if revoked {
+            Settings::save_global(
+                &Paths { home: s.home.path().into() },
+                &["tasks", "runnerOrder"],
+                json!(["agy", "codex"]),
+            )
+            .unwrap();
+        }
+        release.notify_one();
+        let _ = settled(&mut s.events).await;
+        assert_eq!(native.requests().len(), usize::from(!revoked), "revoked={revoked}");
+    }
+}
+
+/// Startup can wait on a harness before the task is accepted. Revoke native from another
+/// setting write while it waits and verify that the model receives no first prompt.
+#[tokio::test]
+async fn a_worker_handoff_rechecks_native_permission_during_pool_admission() {
+    let opening = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let connect: AcpConnector = {
+        let (opening, release) = (opening.clone(), release.clone());
+        Arc::new(move |_| {
+            let (opening, release) = (opening.clone(), release.clone());
+            Box::pin(async move {
+                opening.notify_one();
+                release.notified().await;
+                Err("fixture startup failed".into())
+            })
+        })
+    };
+    let native = FauxProvider::new(vec![FauxResponse::text("Done: the native candidate ran.")]);
+    let mut s = setup(Some(connect), &native, json!({"tasks":{"runnerOrder":["agy","native"]}}));
+    let paths = Paths { home: s.home.path().into() };
+    let edit = async {
+        tokio::time::timeout(Duration::from_secs(5), opening.notified())
+            .await
+            .expect("admission waits for the harness");
+        Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["agy"])).unwrap();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(s.pool.start(brief("Check the fixture"), PulseSource::module("test"), None), edit);
+    if result.is_ok() {
+        let _ = settled(&mut s.events).await;
+    }
+    assert!(native.requests().is_empty(), "native got a prompt after removal during admission");
+    assert!(result.is_err());
+}
+
+/// An expressly allowed native fallback receives the original worker brief on the same task.
+#[tokio::test]
+async fn a_clean_refusal_can_pass_the_original_brief_to_an_enabled_native_worker() {
+    let agent = Agent::new(vec![vec![Step::End("quota_exceeded")]]);
+    let native = FauxProvider::new(vec![FauxResponse::text("Done: checked")]);
+    let mut s = setup(Some(agent.connector()), &native, json!({"tasks":{"runnerOrder":["agy","native"]}}));
+    let started = s.pool.start(brief("Check this"), PulseSource::module("test"), None).await.unwrap();
+    let (id, outcome) = settled(&mut s.events).await;
+    assert_eq!(id, started.task);
+    assert_eq!(outcome.unwrap().answer, "Done: checked");
+    let requests = native.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(requests[0].messages.last(),Some(Message::User(u)) if text_of(&u.content) == "Topic: Check this"));
+}
+
+/// Both external planes keep the Guard and user approval when a model review would spend native tokens.
+#[tokio::test]
+async fn harness_only_approvals_reach_the_user_without_running_the_native_reviewer() {
+    let native = FauxProvider::new(vec![]);
+    let (home, inspector, mut approvals) = reviewed(&native, 5);
+    let paths = Paths { home: home.path().into() };
+    for plane in ["tasks", "principal"] {
+        Settings::save_global(&paths, &[plane, "runnerOrder"], json!(["agy", "codex"])).unwrap();
+    }
+    let answer = tokio::spawn(async move {
+        let mut asked = 0;
+        while let Some(approval) = approvals.recv().await {
+            if let Approval::Asked(request) = approval {
+                request.deny(None);
+                asked += 1;
+                if asked == 2 {
+                    break;
+                }
+            }
+        }
+        asked
+    });
+    for origin in [
+        ApprovalOrigin::Acp { native_admitted: true, agent: "agy".into(), task_id: "task".into(), device: None },
+        ApprovalOrigin::Principal {
+            native_admitted: true,
+            agent: "codex".into(),
+            activation: "activation".into(),
+            session: "thread".into(),
+        },
+    ] {
+        let request = ExternalApprovalRequest { origin, ..external("git push origin feature") };
+        assert!(matches!(inspector.approve_external(request).await, ExternalDecision::Deny(_)));
+    }
+    assert_eq!(answer.await.unwrap(), 2);
+    assert!(native.requests().is_empty());
 }

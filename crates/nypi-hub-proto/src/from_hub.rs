@@ -120,7 +120,12 @@ pub enum FromHub<E = PlainEvent> {
     AdminResult {
         output: String,
         code: i32,
+        /// The hub has notices in this result. Acknowledge after the terminal accepts the output.
+        #[serde(default, rename = "confirmDisplay", skip_serializing_if = "is_false")]
+        confirm_display: bool,
     },
+    /// An outstanding notice offered only to the terminal that asked for it.
+    MissedNotice(MissedNotice),
     /// The answer to a command, in Pi's envelope.
     Response(Response),
     /// A message of the user's, as the conversation took it.
@@ -224,6 +229,7 @@ pub const OWN_TYPES: &[&str] = &[
     "daemon_lagged",
     "focused",
     "admin_result",
+    "missed_notice",
     "wechat_qr",
     "wechat_delivery",
     "response",
@@ -489,6 +495,15 @@ pub struct AlertRecord {
     /// When it was raised; a reader takes a missing one as empty.
     #[serde(default)]
     pub at: String,
+}
+
+/// The outstanding notice's own id and content. The terminal formats its time in the user's timezone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MissedNotice {
+    pub id: String,
+    pub at: String,
+    pub source: String,
+    pub text: String,
 }
 
 /// Memories recalled for a draft.

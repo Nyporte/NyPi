@@ -3,7 +3,7 @@
 //! telemetry all take their numbers from here. Chat's spending is its turn log's, the
 //! Principal's the model calls its activations' logs name (decision D135; `activations::spent`,
 //! which falls back on the decision journal), and the workers' their model calls in the audit log
-//! (source `agent`). Chat's and the Principal's own model calls are in the
+//! (source `agent`). Auxiliary usage is recorded once per returned provider attempt (D209). Chat's and the Principal's own model calls are in the
 //! audit log too, so counting them from there as well would count them twice.
 
 use std::collections::BTreeMap;
@@ -45,13 +45,20 @@ impl Plane {
     }
 }
 
-/// One spend: a chat turn, or a model call of the Principal's or a worker's.
+/// The three execution planes and separately metered model services share one cost ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendSource {
+    Plane(Plane),
+    Service(crate::oneshot::ModelService),
+}
+
+/// One reported model call or chat turn, attributed to its originating plane or service.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spend {
     /// Harness activity is billed outside the native API.
     pub external: bool,
     pub at: i64,
-    pub plane: Plane,
+    pub source: SpendSource,
     /// The turn it is, or the activation it was made in; empty for a worker's.
     pub of: String,
     /// `provider/model`, or the model alone; empty when the line did not say.
@@ -76,10 +83,11 @@ impl Tally {
     }
 }
 
-/// What the planes spent in a window.
+/// Recorded plane and auxiliary usage in a window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Economics {
     pub planes: BTreeMap<Plane, Tally>,
+    pub services: BTreeMap<crate::oneshot::ModelService, Tally>,
     pub models: BTreeMap<String, Tally>,
     pub total: Tally,
     /// Chat's time to the first character the user saw, of its first replies and its lookups,
@@ -93,7 +101,11 @@ impl Economics {
     pub fn of(spends: &[Spend]) -> Economics {
         let mut economics = Economics::default();
         for spend in spends {
-            economics.planes.entry(spend.plane).or_default().add(&spend.usage);
+            let tally = match spend.source {
+                SpendSource::Plane(plane) => economics.planes.entry(plane).or_default(),
+                SpendSource::Service(service) => economics.services.entry(service).or_default(),
+            };
+            tally.add(&spend.usage);
             if !spend.model.is_empty() {
                 economics.models.entry(spend.model.clone()).or_default().add(&spend.usage);
             }
@@ -104,10 +116,10 @@ impl Economics {
 
     /// What the planes spent from `since` to before `until` (milliseconds since the epoch).
     pub fn over(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Economics> {
-        let turns = crate::chat::turns(paths);
+        let turns = crate::chat::try_turns(paths)?;
         let mut spends = chat_spends(&turns, since, until);
-        spends.extend(principal_spends(reads, paths, since, until));
-        spends.extend(worker_spends(reads, paths, since, until)?);
+        spends.extend(principal_spends(reads, paths, since, until)?);
+        spends.extend(audit_spends(reads, paths, since, until)?);
         let mut economics = Economics::of(&spends);
         for turn in turns.iter() {
             if turn.ttft_ms == 0 || !ms_of(&turn.at).is_some_and(|at| at >= since && at < until) {
@@ -129,11 +141,11 @@ impl Economics {
     }
 }
 
-/// Every spend of the three planes from `since` to before `until`.
+/// Every plane and auxiliary spend from `since` to before `until`.
 pub fn spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
-    let mut spends = chat_spends(&crate::chat::turns(paths), since, until);
-    spends.extend(principal_spends(reads, paths, since, until));
-    spends.extend(worker_spends(reads, paths, since, until)?);
+    let mut spends = chat_spends(&crate::chat::try_turns(paths)?, since, until);
+    spends.extend(principal_spends(reads, paths, since, until)?);
+    spends.extend(audit_spends(reads, paths, since, until)?);
     Ok(spends)
 }
 
@@ -145,7 +157,7 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
             Some(Spend {
                 external: false,
                 at,
-                plane: Plane::Chat,
+                source: SpendSource::Plane(Plane::Chat),
                 of: turn.turn_id.clone(),
                 model: turn.model.clone(),
                 usage: Usage {
@@ -163,39 +175,47 @@ fn chat_spends(turns: &[crate::chat::TurnRecord], since: i64, until: i64) -> Vec
 }
 
 /// The Principal's alone, for its card on the board's home screen.
-pub fn principal_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spend> {
-    super::activations::spent(reads, paths, since, until)
+pub fn principal_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
+    Ok(super::activations::spent(reads, paths, since, until)?
         .into_iter()
         .map(|spent| Spend {
             external: spent.call.external,
             at: spent.call.at,
-            plane: Plane::Principal,
+            source: SpendSource::Plane(Plane::Principal),
             of: spent.activation,
             model: spent.call.model,
             usage: spent.call.usage,
             latency_ms: spent.call.latency_ms,
             error: spent.call.error,
         })
-        .collect()
+        .collect())
 }
 
-fn worker_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
+fn audit_spends(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spend>> {
     let now = chrono::Utc::now().timestamp_millis();
     let days = ((now - since).max(0) / 86_400_000) as usize + 2;
     Ok(reads
         .logged_calls(&paths.audit(), days)?
         .iter()
         .flat_map(|chunk| chunk.iter())
-        .filter(|call| call.source == "agent" && call.at >= since && call.at < until)
-        .map(|call| Spend {
-            external: call.external,
-            at: call.at,
-            plane: Plane::Worker,
-            of: String::new(),
-            model: call.model.clone(),
-            usage: call.usage,
-            latency_ms: call.latency_ms,
-            error: call.error,
+        .filter(|call| call.at >= since && call.at < until)
+        .filter_map(|call| {
+            // Chat and Principal turns already have authoritative journals. A service has only this receipt.
+            let source = match call.service {
+                Some(service) => SpendSource::Service(service),
+                None if call.source == "agent" => SpendSource::Plane(Plane::Worker),
+                None => return None,
+            };
+            Some(Spend {
+                external: call.external,
+                at: call.at,
+                source,
+                of: String::new(),
+                model: call.model.clone(),
+                usage: call.usage,
+                latency_ms: call.latency_ms,
+                error: call.error,
+            })
         })
         .collect())
 }

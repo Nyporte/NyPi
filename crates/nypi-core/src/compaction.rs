@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use anyhow::bail;
 use nypi_ai::retry::{RetryPolicy, RetryProgress, retry_assistant_call};
-use nypi_ai::{ContentBlock, Context, Message, Model, StopReason, StreamFn, StreamOptions, ThinkingLevel, text_of};
+use nypi_ai::{ContentBlock, Context, Message, Model, StopReason, StreamOptions, ThinkingLevel, text_of};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::CompactionSettings;
@@ -133,11 +133,11 @@ pub fn plan(store: &SessionStore, keep_recent_tokens: u64) -> Option<CompactionP
 
 /// Generate the checkpoint summary with `model`.
 #[allow(clippy::too_many_arguments)]
-pub async fn summarize(
+pub async fn summarize<'a>(
     plan: &CompactionPlan,
     prompts: &crate::prompt_book::PromptBook,
     model: &Model,
-    stream_fn: &StreamFn,
+    stream_fn: impl Into<crate::oneshot::ModelCall<'a>>,
     api_key: Option<String>,
     reserve_tokens: u64,
     retry: &RetryPolicy,
@@ -167,8 +167,8 @@ pub async fn summarize(
         ..Default::default()
     };
     // Only the model call is retried (Pi's completeSummarization); a bad summary is not.
-    let message =
-        retry_assistant_call(|| nypi_ai::complete(stream_fn, model, &ctx, &opts), retry, &cancel, progress).await;
+    let call = stream_fn.into();
+    let message = retry_assistant_call(|| call.attempt(model, &ctx, &opts), retry, &cancel, progress).await;
     match message.stop_reason {
         StopReason::Error | StopReason::Aborted => {
             bail!("Compaction failed: {}", message.error_message.unwrap_or_else(|| "unknown error".into()))

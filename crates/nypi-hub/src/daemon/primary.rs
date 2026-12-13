@@ -28,7 +28,7 @@ pub(crate) struct PrimaryStream {
     bus: PulseBus,
     /// The devices whose nodes are connected, for a focus on one of them.
     nodes: Mutex<Option<Arc<crate::nodes::Nodes>>>,
-    paths: Paths,
+    pub(super) paths: Paths,
     /// The folder the hub itself works in: the focus of an interface that names none.
     home: PathBuf,
 }
@@ -78,7 +78,6 @@ impl PrimaryStream {
     /// conversation is closed.
     pub(crate) fn say(&self, mut request: Request, focus: Option<&AmbientFocus>) -> bool {
         let thread = self.thread();
-        thread.hub.note_command(&request.command);
         if let Some(focus) = focus {
             request.command = request.command.from_focus(focus);
         }

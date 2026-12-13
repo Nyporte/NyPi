@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
 use nypi_agent::AgentEvent;
 use nypi_ai::{Message, StreamEvent};
 use nypi_core::config::Paths;
@@ -38,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::{CHANNEL_ID, Port, log};
 use crate::records::{Disposition, FromHub, HubRecord, Response, RunEvent, said_of};
-use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, spawn_poller};
+use api::{Access, Answer, Incoming, TelegramApi, TelegramFile, approval_answer, incoming};
 use live::LiveReply;
 use nypi_core::attachments::{self, UserAttachment};
 use nypi_vault::secrets::LiveScrubber;
@@ -102,7 +103,10 @@ pub fn pairing_help(paths: &Paths) -> Option<String> {
     if !beat.channels.iter().any(|channel| channel == NAME) {
         return None;
     }
-    let chats = Access::load(&paths.telegram_access()).allowed_chat_ids;
+    let chats = match Access::load(&paths.telegram_access()) {
+        Ok(access) => access.allowed_chat_ids,
+        Err(error) => return Some(format!("Telegram pairing data could not be read: {error}")),
+    };
     let mut text = format!("Telegram is a channel of the running hub (pid {}).\n", beat.pid);
     text.push_str(&match chats.len() {
         0 => "No chat is paired yet.\n".to_string(),
@@ -123,6 +127,8 @@ fn new_code() -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Attempt {
     Paired,
+    /// The code matched, but the new binding did not reach disk.
+    NotSaved,
     Wrong,
     /// Wrong, and the code was replaced: the owner should hear.
     WrongAndReplaced,
@@ -158,10 +164,13 @@ impl Pairing {
         self.code = Some(code);
     }
 
-    fn attempt(&mut self, given: &str) -> Attempt {
+    fn attempt(&mut self, given: &str, save: impl FnOnce() -> bool) -> Attempt {
         let Some(code) = &self.code else { return Attempt::Closed };
         if given == code {
-            // A code pairs one chat; the next chat needs the next code.
+            // Only a durable binding spends the code; the same chat can retry a failed save.
+            if !save() {
+                return Attempt::NotSaved;
+            }
             self.replace();
             return Attempt::Paired;
         }
@@ -179,8 +188,17 @@ impl Pairing {
     }
 }
 
+/// The Inspector id survives a receiver restart. A bare answer selects an approval this chat actually saw.
+struct Question {
+    request: String,
+    shown_to: std::collections::BTreeSet<i64>,
+    answered_from: Option<i64>,
+}
+
 struct Channel {
     port: Port,
+    /// Membership and approval delivery live exactly as long as this Telegram loop.
+    registration: crate::daemon::RunningChannel,
     api: TelegramApi,
     access: Access,
     access_path: PathBuf,
@@ -188,10 +206,8 @@ struct Channel {
     agent_name: String,
     /// What each chat asked, followed to its end, and which tasks work.
     exchanges: ExchangeTracker<i64>,
-    /// The approval questions put to the chats: their number there, and their id in the record
-    /// stream.
-    asks: Vec<(u64, String)>,
-    next_ask: u64,
+    /// Questions the channel has shown, until the Inspector reports each result.
+    asks: Vec<Question>,
     /// Chat's reply as it streams into the chats it answers (decision D101).
     live: Vec<LiveReply>,
     scrubber: Arc<LiveScrubber>,
@@ -221,12 +237,6 @@ impl Channel {
         self.api.send_text(chat, &scrubbed).await;
     }
 
-    async fn everyone(&self, text: &str) {
-        for chat in &self.access.allowed_chat_ids {
-            self.send(*chat, text).await;
-        }
-    }
-
     async fn to_each(&self, chats: &[i64], text: &str) {
         for chat in chats {
             self.send(*chat, text).await;
@@ -241,44 +251,93 @@ impl Channel {
 
     /// Records went by too fast to read: what they said is not known, so nothing is followed that
     /// may be over, and what works is read afresh.
-    fn lagged(&mut self) {
+    async fn lagged(&mut self) {
         self.exchanges.lagged();
         self.exchanges.greeted(&self.port.hello());
+        // A lost close cannot establish its verdict. Keep open questions and tell waiting chats.
+        for question in std::mem::take(&mut self.asks) {
+            if self.port.approval_waiting(&question.request) {
+                self.asks.push(question);
+            } else if let Some(chat) = question.answered_from {
+                self.send(
+                    chat,
+                    &format!(
+                        "Approval {} closed. Its result was missed on Telegram.",
+                        nypi_core::inspector::ApprovalRequest::reference(&question.request)
+                    ),
+                )
+                .await;
+            }
+        }
+        self.replay_approvals().await;
     }
 
-    /// Put a question to every paired chat under the next number.
-    async fn ask(&mut self, ask: String, body: String) {
-        self.next_ask += 1;
-        let id = self.next_ask;
-        self.asks.push((id, ask));
-        self.everyone(&format!(
-            "Approval #{id} needed{body}\n\nReply /approve {id}, or /deny {id} with an optional reason."
-        ))
-        .await;
+    /// Subscribe first, then read the hub's open questions. Duplicate live records skip confirmed recipients.
+    async fn replay_approvals(&mut self) {
+        for asked in self.port.waiting_approvals() {
+            self.ask(&asked).await;
+        }
     }
 
-    /// Apply an answer to the named question, or to the oldest one still waiting.
-    fn answer(&mut self, answer: Answer) -> String {
-        let asks = std::mem::take(&mut self.asks);
-        self.asks = asks.into_iter().filter(|(_, ask)| self.port.approval_waiting(ask)).collect();
-        let index = match answer.id {
-            Some(id) => self.asks.iter().position(|(item, _)| *item == id),
-            None => (!self.asks.is_empty()).then_some(0),
+    /// Show the stable reference to each paired chat that has yet to receive this question.
+    async fn ask(&mut self, asked: &nypi_hub_proto::ApprovalAsked) {
+        if self.access.allowed_chat_ids.is_empty() || !self.port.approval_waiting(&asked.id) {
+            return;
+        }
+        let index = self.asks.iter().position(|question| question.request == asked.id).unwrap_or_else(|| {
+            self.asks.push(Question { request: asked.id.clone(), shown_to: Default::default(), answered_from: None });
+            self.asks.len() - 1
+        });
+        let question = &mut self.asks[index];
+        let reference = nypi_core::inspector::ApprovalRequest::reference(&asked.id);
+        let text = self.scrubber.scrub(&format!(
+            "Approval {reference} needed.\n{}: {}\nWhy approval is needed: {}\n\nReply /approve {reference}, or /deny {reference} with an optional reason.",
+            asked.tool, asked.summary, asked.reason
+        ));
+        for &chat in &self.access.allowed_chat_ids {
+            if !question.shown_to.contains(&chat) && self.port.approval_waiting(&asked.id) {
+                match self.api.try_send_text(chat, &text).await {
+                    Ok(()) => {
+                        question.shown_to.insert(chat);
+                        self.registration.presented(&asked.id);
+                    }
+                    Err(error) => log(&format!("Telegram did not accept an approval question: {error:#}")),
+                }
+            }
+        }
+    }
+
+    /// Submit an answer to the named question or the oldest open one. The Inspector's close
+    /// will tell the answering chat what actually happened, including an answer given elsewhere.
+    async fn answer(&mut self, chat: i64, answer: Answer) -> bool {
+        let Answer::Submit { approve, id, reason } = answer else {
+            self.send(chat, "Use the approval reference shown in the question.").await;
+            return true;
         };
-        let Some(index) = index else {
-            return match answer.id {
-                Some(id) => format!("#{id} is not waiting (already answered, timed out, or cancelled)."),
+        let question = self.asks.iter_mut().find(|q| {
+            q.answered_from.is_none()
+                && id.as_deref().map_or_else(|| q.shown_to.contains(&chat), |id| id == q.request)
+                && self.port.approval_waiting(&q.request)
+        });
+        let Some(question) = question else {
+            let text = match id {
+                Some(id) => {
+                    format!(
+                        "{} is not waiting (already answered, timed out, or cancelled).",
+                        nypi_core::inspector::ApprovalRequest::reference(&id)
+                    )
+                }
                 None => "Nothing is waiting for approval.".into(),
             };
+            self.send(chat, &text).await;
+            return true;
         };
-        let (id, ask) = self.asks.remove(index);
-        let answer_is = Command::ApprovalResponse { id: ask, approved: answer.approve, reason: answer.reason };
-        let delivered = self.port.send(nypi_hub_proto::Request::new(None, answer_is));
-        match (delivered, answer.approve) {
-            (false, _) => format!("#{id} stopped waiting before your answer arrived."),
-            (true, true) => format!("Approved #{id}."),
-            (true, false) => format!("Denied #{id}."),
+        let command = Command::ApprovalResponse { id: question.request.clone(), approved: approve, reason };
+        if !self.port.submit(nypi_hub_proto::Request::new(None, command)).await {
+            return false;
         }
+        question.answered_from = Some(chat);
+        true
     }
 
     async fn unpaired(&mut self, message: &Incoming) {
@@ -291,27 +350,25 @@ impl Channel {
             self.send(message.chat_id, text).await;
             return;
         };
-        let attempt = self.pairing.attempt(given);
+        let attempt = self.pairing.attempt(given, || match Access::pair(&self.access_path, message.chat_id) {
+            Ok(access) => {
+                self.access = access;
+                true
+            }
+            Err(error) => {
+                log(&format!("Telegram pairing could not be saved: {error}"));
+                false
+            }
+        });
         inspector
             .record(NAME, json!({ "pairing": format!("{attempt:?}"), "chat": message.chat_id, "from": message.from }));
         let said = match attempt {
             Attempt::Paired => {
-                let first = self.access.allowed_chat_ids.is_empty();
-                self.access.allowed_chat_ids.insert(message.chat_id);
-                match self.access.save(&self.access_path) {
-                    Ok(()) => {
-                        if first {
-                            self.port.asks_approvals(true);
-                        }
-                        log("a Telegram chat was paired");
-                        format!("Paired. I'm {}; what should we work on?", self.agent_name)
-                    }
-                    Err(error) => {
-                        self.access.allowed_chat_ids.remove(&message.chat_id);
-                        format!("Pairing failed: {error}")
-                    }
-                }
+                self.registration.accepts_approvals();
+                log("a Telegram chat was paired");
+                format!("Paired. I'm {}; what should we work on?", self.agent_name)
             }
+            Attempt::NotSaved => "Pairing could not be saved. Check the hub log, then retry the same code.".into(),
             Attempt::WrongAndReplaced => {
                 let text = "Five wrong Telegram pairing codes were sent to your bot; the code was replaced (nypi status shows the new one).";
                 inspector.alert(Alert::new(AlertLevel::Warning, text));
@@ -325,11 +382,17 @@ impl Channel {
             Attempt::Wrong | Attempt::Closed => "That code is not right.".into(),
         };
         self.send(message.chat_id, &said).await;
+        if self.access.allowed_chat_ids.contains(&message.chat_id) {
+            self.replay_approvals().await;
+        }
     }
 
-    async fn message(&mut self, message: Incoming) {
+    /// Whether the channel handled this update or handed it to the hub. An unavailable
+    /// command receiver leaves the update at Telegram for the next hub.
+    async fn message(&mut self, message: Incoming) -> bool {
         if !self.access.allowed_chat_ids.contains(&message.chat_id) {
-            return self.unpaired(&message).await;
+            self.unpaired(&message).await;
+            return true;
         }
         if !message.attachments.is_empty() {
             return self.files(message).await;
@@ -338,28 +401,27 @@ impl Channel {
         let text = message.text.trim().to_string();
         self.port.inspector().record(NAME, json!({ "chat": chat, "from": message.from, "input": text }));
         if let Some(answer) = approval_answer(&text) {
-            let reply = self.answer(answer);
-            return self.send(chat, &reply).await;
+            return self.answer(chat, answer).await;
         }
-        // A join request's answer (decision D93): the file of paired chats is in the NyPi home.
-        if let Some(reply) = crate::commands::join_command(&self.paths(), &text) {
-            return self.send(chat, &reply).await;
-        }
-        let reply = match text.as_str() {
-            "" => return,
-            "/start" => format!("Hi, I'm {}. Send me a task or a question. /help lists commands.", self.agent_name),
-            "/abort" | "/stop" if self.works() => {
-                let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
-                self.port.send(nypi_hub_proto::Request::new(Some(id), Command::Abort));
-                "Stopping.".into()
+        let reply = if let Some(reply) = crate::commands::join_command(&self.paths(), &text) {
+            reply
+        } else {
+            match text.as_str() {
+                "" => return true,
+                "/start" => format!("Hi, I'm {}. Send me a task or a question. /help lists commands.", self.agent_name),
+                "/abort" | "/stop" if self.works() => {
+                    let id = format!("{CHANNEL_ID}{}", uuid::Uuid::now_v7().simple());
+                    if !self.port.send(nypi_hub_proto::Request::new(Some(id), Command::Abort)) {
+                        return false;
+                    }
+                    "Stopping.".into()
+                }
+                "/abort" | "/stop" => "Nothing is running.".into(),
+                _ => return self.prompt(chat, &text, &[]).await,
             }
-            "/abort" | "/stop" => "Nothing is running.".into(),
-            _ => match self.prompt(chat, &text, &[]) {
-                true => return,
-                false => "The hub is stopping; send that again in a moment.".into(),
-            },
         };
         self.send(chat, &reply).await;
+        true
     }
 
     /// NyPi's home: the file of paired chats is in it.
@@ -369,13 +431,13 @@ impl Channel {
 
     /// Say `text` and `attachments` as the user, for `chat` to follow: Lucia's chat answers it,
     /// whatever works. False when the hub is stopping.
-    fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
-        super::prompt(&self.port, &mut self.exchanges, chat, text, attachments)
+    async fn prompt(&mut self, chat: i64, text: &str, attachments: &[UserAttachment]) -> bool {
+        super::prompt(&self.port, &mut self.exchanges, chat, text, attachments).await
     }
 
     /// A paired chat's photo or document (decision D141): fetched, kept in the vault, and said with
     /// its caption as one message. What could not be fetched is told in a line, and the rest goes on.
-    async fn files(&mut self, message: Incoming) {
+    async fn files(&mut self, message: Incoming) -> bool {
         let chat = message.chat_id;
         let text = message.text.trim().to_string();
         // A command takes no file, and a file is never fetched for one.
@@ -383,7 +445,8 @@ impl Channel {
             self.port.inspector().record(NAME, json!({ "chat": chat, "from": message.from, "commandWithFile": text }));
             let reply = "A caption that starts with / is a command, which takes no file: send the file with a plain \
                          caption, or the command on its own.";
-            return self.send(chat, reply).await;
+            self.send(chat, reply).await;
+            return true;
         }
         let (attachments, failed) = self.fetch(&message.attachments).await;
         for line in &failed {
@@ -397,12 +460,7 @@ impl Channel {
             NAME,
             json!({ "chat": chat, "from": message.from, "input": text, "attachments": kept, "notFetched": failed.len() }),
         );
-        if text.is_empty() && attachments.is_empty() {
-            return;
-        }
-        if !self.prompt(chat, &text, &attachments) {
-            self.send(chat, "The hub is stopping; send that again in a moment.").await;
-        }
+        (text.is_empty() && attachments.is_empty()) || self.prompt(chat, &text, &attachments).await
     }
 
     /// Fetch each of `files` (at most `attachments::MAX_PER_MESSAGE`, each within
@@ -496,14 +554,24 @@ impl Channel {
             FromHub::Event(RunEvent::Agent(AgentEvent::MessageEnd { .. })) if chat_said && !self.live.is_empty() => {
                 self.finish_live().await;
             }
-            FromHub::ApprovalRequest(asked) => {
-                let body = format!(".\n{}: {}\nWhy approval is needed: {}", asked.tool, asked.summary, asked.reason);
-                self.ask(asked.id.clone(), body).await;
-            }
+            FromHub::ApprovalRequest(asked) => self.ask(asked).await,
             // A question goes by its own close (answered anywhere, timed out, its asker stopped),
             // never with a run's end: a task beside it may still be waiting on it.
-            FromHub::ApprovalResolved { id, .. } => {
-                self.asks.retain(|(_, asked)| asked != id);
+            FromHub::ApprovalResolved { id, approved } => {
+                if let Some(index) = self.asks.iter().position(|q| &q.request == id) {
+                    let question = self.asks.remove(index);
+                    if let Some(chat) = question.answered_from {
+                        let verdict = if *approved { "Approved" } else { "Denied" };
+                        self.send(
+                            chat,
+                            &format!(
+                                "{verdict} {}.",
+                                nypi_core::inspector::ApprovalRequest::reference(&question.request)
+                            ),
+                        )
+                        .await;
+                    }
+                }
             }
             // A pool task's end that nobody reviews (`chat.review` off) is what a reviewed one's
             // `task_report` is: the answer to the chats that asked for it.
@@ -599,17 +667,18 @@ async fn serve_with(
             return log(&format!("Telegram is off: the bot did not answer ({error:#}); check TELEGRAM_BOT_TOKEN"));
         }
     }
-    let access = Access::load(&access_path);
-    port.joined(NAME);
-    if !access.allowed_chat_ids.is_empty() {
-        port.asks_approvals(true);
-    }
+    let access = match Access::load(&access_path) {
+        Ok(access) => access,
+        Err(error) => return log(&format!("Telegram is off: {error}")),
+    };
+    let registration = port.joined(NAME, !access.allowed_chat_ids.is_empty());
     let mut records = port.records();
-    let mut incoming = spawn_poller(api.clone(), shutdown.clone());
+    let mut incoming = Box::pin(incoming(api.clone()));
     let mut exchanges = ExchangeTracker::new();
     exchanges.greeted(&port.hello());
     let mut channel = Channel {
         port,
+        registration,
         api,
         access,
         access_path,
@@ -617,10 +686,13 @@ async fn serve_with(
         agent_name,
         exchanges,
         asks: Vec::new(),
-        next_ask: 0,
         live: Vec::new(),
         scrubber,
     };
+    tokio::select! {
+        _ = shutdown.cancelled() => return,
+        () = channel.replay_approvals() => {}
+    }
     // Notices on their way out, held here so none outlives the channel.
     let mut sending = tokio::task::JoinSet::new();
     let mut typing = tokio::time::interval(Duration::from_secs(4));
@@ -629,14 +701,19 @@ async fn serve_with(
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            message = incoming.recv() => match message {
-                Some(message) => channel.message(message).await,
-                None => break,
-            },
+            message = incoming.next() => {
+                let Some(message) = message else { break };
+                // Cancellation also drops an unfinished download without confirming the update.
+                let handled = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    handled = channel.message(message) => handled,
+                };
+                if !handled { break; }
+            }
             record = records.recv() => match record {
                 Ok(out) => channel.record(&out.record).await,
                 // Fell behind: what was missed is in the session; go on from here.
-                Err(broadcast::error::RecvError::Lagged(_)) => channel.lagged(),
+                Err(broadcast::error::RecvError::Lagged(_)) => channel.lagged().await,
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             Some(request) = requests.recv() => {
@@ -666,9 +743,6 @@ async fn serve_with(
                 }
             }
         }
-    }
-    if !channel.access.allowed_chat_ids.is_empty() {
-        channel.port.asks_approvals(false);
     }
 }
 
@@ -727,16 +801,22 @@ mod tests {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "a code pairs a chat as the user: theirs alone to read (decision D136)");
 
-        assert_eq!(pairing.attempt(&first), Attempt::Paired);
+        assert_eq!(pairing.attempt(&first, || false), Attempt::NotSaved);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first, "a storage error does not spend the code");
+        assert_eq!(pairing.attempt(&first, || true), Attempt::Paired);
         let second = pairing.code.clone().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), second, "the next chat needs the next code");
         if first != second {
-            assert_eq!(pairing.attempt(&first), Attempt::Wrong, "a used code is dead");
+            assert_eq!(
+                pairing.attempt(&first, || panic!("stale code must not save")),
+                Attempt::Wrong,
+                "a used code is dead"
+            );
         } else {
             pairing.wrong = 1;
         }
 
-        let wrong = |pairing: &mut Pairing| pairing.attempt("not it");
+        let wrong = |pairing: &mut Pairing| pairing.attempt("not it", || panic!("wrong code must not save"));
         for _ in 0..3 {
             assert_eq!(wrong(&mut pairing), Attempt::Wrong);
         }
@@ -746,7 +826,7 @@ mod tests {
         }
         assert_eq!(wrong(&mut pairing), Attempt::WrongAndClosed, "the fifteenth");
         assert!(!file.exists(), "no code to read once pairing is closed");
-        assert_eq!(pairing.attempt("123456"), Attempt::Closed);
+        assert_eq!(pairing.attempt("123456", || panic!("closed pairing must not save")), Attempt::Closed);
     }
 
     /// Behind the trait, the hub can tell the owner something on Telegram without knowing it is
@@ -818,7 +898,7 @@ mod tests {
         assert_eq!(mine[1].trim_end_matches(" ▍"), "Hello from Lucia.", "chat's reply, in the chat that asked");
         assert_eq!(mine.len(), 2, "and nothing else: {sent:?}");
         assert_eq!(
-            Access::load(&home.path().join("telegram.json")).allowed_chat_ids.into_iter().collect::<Vec<_>>(),
+            Access::load(&home.path().join("telegram.json")).unwrap().allowed_chat_ids.into_iter().collect::<Vec<_>>(),
             [42]
         );
         assert_ne!(
@@ -844,9 +924,10 @@ mod tests {
         );
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let updates = vec![
-            ("Approval #1 needed", update(1, 42, "/deny 7")),
-            ("#7 is not waiting", update(2, 42, "/approve")),
-            ("Approved #1", update(3, 42, "/approve")),
+            ("Approval #id-", update(1, 42, "/deny #id-ffffffffffff")),
+            ("#id-ffffffffffff is not waiting", update(2, 42, "/approve #oops")),
+            ("Use the approval reference", update(3, 42, "/approve")),
+            ("Approved #id-", update(4, 42, "/approve")),
         ];
         let base = mock_bot_api(updates, sent.clone()).await;
         let socket = home.path().join("d.sock");
@@ -858,7 +939,7 @@ mod tests {
             Some(setup_for(home.path(), &base, "123456")),
         ));
         let mut terminal = Client::attach(&socket).await;
-        // The channel is up before the run starts, or it would miss the question.
+        // Exercise a live request here; the restart case below covers a request from before registration.
         for _ in 0..50 {
             if terminal.next_of("daemon_hello").await["channels"] == json!(["telegram"]) {
                 break;
@@ -867,6 +948,8 @@ mod tests {
             terminal = Client::attach(&socket).await;
         }
         terminal.send(json!({ "id": "p", "type": "prompt", "message": "push it" })).await;
+        let asked = terminal.next_of("approval_request").await;
+        let reference = format!("#id-{}", asked["id"].as_str().unwrap());
         let settled = terminal.next_of("agent_settled").await;
         assert_eq!(settled["status"]["text"], "pushed after approval.");
         until(&sent, "Nothing is waiting").await;
@@ -875,22 +958,264 @@ mod tests {
 
         let sent: Vec<String> = sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect();
         assert!(
-            sent[0].starts_with("Approval #1 needed.\nbash: echo would git push\nWhy approval is needed:"),
+            sent[0].starts_with(&format!(
+                "Approval {reference} needed.\nbash: echo would git push\nWhy approval is needed:"
+            )),
             "{sent:?}"
         );
-        assert!(sent[0].ends_with("Reply /approve 1, or /deny 1 with an optional reason."));
+        assert!(
+            sent[0].ends_with(&format!("Reply /approve {reference}, or /deny {reference} with an optional reason."))
+        );
         assert_eq!(
             sent[1..],
             [
-                "#7 is not waiting (already answered, timed out, or cancelled).",
-                "Approved #1.",
-                "Nothing is waiting for approval."
+                "#id-ffffffffffff is not waiting (already answered, timed out, or cancelled).".to_string(),
+                "Use the approval reference shown in the question.".to_string(),
+                format!("Approved {reference}."),
+                "Nothing is waiting for approval.".to_string(),
             ]
         );
         assert!(
             !sent.iter().any(|text| text.contains("Pushed.") || text.contains("On it.")),
             "what was asked at the terminal is not relayed: {sent:?}"
         );
+    }
+
+    /// Wait until the polling channel has registered with the live hub before a fixture asks.
+    async fn wait_for_telegram(port: &Port) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !port.hello().channels.iter().any(|name| name == NAME) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Read the Inspector id the same hub has made visible to its other interfaces.
+    async fn next_question(records: &mut tokio::sync::broadcast::Receiver<Arc<crate::records::Outgoing>>) -> String {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let FromHub::ApprovalRequest(asked) = &records.recv().await.unwrap().record.body {
+                    break asked.id.clone();
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    /// An answer to a question shown before reconnect cannot authorize an unrelated call.
+    #[tokio::test]
+    async fn an_old_telegram_question_number_cannot_authorize_a_new_request_after_restart() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let faux = FauxProvider::new(vec![]);
+        let old = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
+        let port = old.thread().port();
+        let mut records = port.records();
+        let sent: Sent = Arc::default();
+        let base = mock_bot_api(vec![], sent.clone()).await;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(port.clone(), setup_for(home.path(), &base, "123456"), stop.clone()));
+        wait_for_telegram(&port).await;
+        let first = crate::daemon::tests::harmless_approval(port.inspector().clone());
+        let id = next_question(&mut records).await;
+        until(&sent, "Approval #").await;
+        let shown = sent.lock().unwrap()[0].1.split_whitespace().nth(1).unwrap().to_owned();
+        assert!(port.inspector().answer(&id, false, None));
+        assert!(first.await.unwrap());
+        stop.cancel();
+        serving.await.unwrap();
+        drop(old);
+        drop(port);
+
+        // The operator replies using exactly what Telegram displayed before the restart.
+        let again = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
+        let port = again.thread().port();
+        let mut records = port.records();
+        let sent: Sent = Arc::default();
+        let updates =
+            vec![("Approval #", update(1, 42, &format!("/approve {shown}"))), ("Approval #", update(2, 42, "/start"))];
+        let base = mock_bot_api(updates, sent.clone()).await;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(port.clone(), setup_for(home.path(), &base, "123456"), stop.clone()));
+        wait_for_telegram(&port).await;
+        let second = crate::daemon::tests::harmless_approval(port.inspector().clone());
+        let new_id = next_question(&mut records).await;
+        assert_ne!(new_id, id);
+        until(&sent, "Send me a task").await;
+        assert!(
+            port.inspector().answer(&new_id, false, None),
+            "the old Telegram reference already decided a different request"
+        );
+        assert!(second.await.unwrap());
+        stop.cancel();
+        serving.await.unwrap();
+    }
+
+    /// A paired receiver starting after a question was posted still offers that actual question.
+    #[tokio::test]
+    async fn a_telegram_receiver_coming_online_shows_a_question_the_hub_already_holds() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        let port = primary.thread().port();
+        let mut records = port.records();
+        let first = crate::daemon::tests::harmless_approval(port.inspector().clone());
+        let id = next_question(&mut records).await;
+        assert!(port.approval_waiting(&id));
+        let sent: Sent = Arc::default();
+        // A newly paired chat also receives this exact question before submitting a named answer.
+        let updates = vec![
+            ("Approval #id-", update(1, 77, "/pair 123456")),
+            ("Paired.", update(2, 77, &format!("/approve #id-{id}"))),
+        ];
+        let base = mock_bot_api(updates, sent.clone()).await;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(port.clone(), setup_for(home.path(), &base, "123456"), stop.clone()));
+        until(&sent, &format!("Approved #id-{id}.")).await;
+        assert!(!first.await.unwrap());
+        let recipients: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, text)| text.starts_with(&format!("Approval #id-{id} needed.")))
+            .map(|(chat, _)| *chat)
+            .collect();
+        assert_eq!(recipients, [42, 77]);
+        stop.cancel();
+        serving.await.unwrap();
+    }
+
+    /// A paired chat's bare confirmation cannot act on a question its provider refused.
+    #[tokio::test]
+    async fn an_undelivered_telegram_question_is_not_selected_by_a_bare_approval() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        let port = primary.thread().port();
+        let mut records = port.records();
+        let check = crate::daemon::tests::harmless_approval(port.inspector().clone());
+        let id = next_question(&mut records).await;
+        let sent: Sent = Arc::default();
+        // The first send during startup is the replayed question. Reject only that send.
+        let limits = Arc::new(Mutex::new(vec![("sendMessage", 1)]));
+        let base = mock_bot_api_with(vec![("", update(1, 42, "/approve"))], sent.clone(), Arc::default(), limits).await;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(port.clone(), setup_for(home.path(), &base, "123456"), stop.clone()));
+        until(&sent, "Nothing is waiting").await;
+        assert!(port.inspector().answer(&id, false, None), "an unseen question must remain answerable elsewhere");
+        assert!(check.await.unwrap());
+        stop.cancel();
+        serving.await.unwrap();
+    }
+
+    /// The Bot API must hear the effective verdict when the board acts before Telegram's command.
+    #[tokio::test]
+    async fn telegram_reports_the_boards_denial_when_its_approval_loses_the_race() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        let live = primary.thread().port();
+        let (paused, _sender, mut held) = crate::daemon::tests::paused_input(live.clone());
+        let sent: Sent = Arc::default();
+        let base = mock_bot_api(vec![("Approval #id-", update(1, 42, "/approve"))], sent.clone()).await;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(paused, setup_for(home.path(), &base, "123456"), stop.clone()));
+        let wait = Duration::from_secs(4);
+        tokio::time::timeout(wait, async {
+            while !live.hello().channels.iter().any(|name| name == NAME) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let check = crate::daemon::tests::harmless_approval(live.inspector().clone());
+        let input = tokio::time::timeout(wait, held.recv()).await.unwrap().unwrap();
+        let Command::ApprovalResponse { id, approved: true, .. } = &input.request.command else {
+            panic!("expected Telegram's approval")
+        };
+        // The board's decision reaches the same Inspector while Telegram's answer is still queued.
+        assert!(live.inspector().answer(id, false, Some("Declined on board".into())));
+        assert!(tokio::time::timeout(wait, check).await.unwrap().unwrap());
+        let denied = format!("Denied #id-{id}.");
+        let approved = format!("Approved #id-{id}.");
+        crate::daemon::tests::resume_input(&live, input);
+        until(&sent, &denied).await;
+        stop.cancel();
+        serving.await.unwrap();
+        let messages = sent.lock().unwrap();
+        assert_eq!(messages.iter().filter(|(_, text)| text == &denied).count(), 1);
+        assert!(!messages.iter().any(|(_, text)| text == &approved));
+    }
+
+    /// Cancelling a paired channel must remove it from a live hub's greeting.
+    #[tokio::test]
+    async fn an_aborted_paired_telegram_channel_leaves_the_running_hub() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let faux = FauxProvider::new(vec![]);
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
+        let port = primary.thread().port();
+        let base = mock_bot_api(vec![], Arc::default()).await;
+        let serving =
+            tokio::spawn(serve(port.clone(), setup_for(home.path(), &base, "123456"), CancellationToken::new()));
+        // Let the real handler complete registration before aborting its poll.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !port.hello().channels.iter().any(|name| name == NAME) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        assert!(port.hello().channels.is_empty(), "the live hub still advertises a stopped channel");
+    }
+
+    /// A paired chat can recover an update whose first shell stopped before dispatch.
+    #[tokio::test]
+    async fn an_undispatched_prompt_remains_at_telegram_for_the_next_hub() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("telegram.json"), r#"{"allowedChatIds":[42]}"#).unwrap();
+        let faux = FauxProvider::new(vec![FauxResponse::text("Read the draft.")]);
+        let sent: Sent = Arc::default();
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let base = mock_bot_api_with(
+            vec![("", update(17, 42, "Check the draft"))],
+            sent.clone(),
+            calls.clone(),
+            Arc::default(),
+        )
+        .await;
+        let hub = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
+        let (port, _sender, mut held) = crate::daemon::tests::paused_input(hub.thread().port());
+        let first = tokio::spawn(serve(port, setup_for(home.path(), &base, "123456"), CancellationToken::new()));
+        // The shell disappears with an input still in its receiver. No higher offset may be polled.
+        let input = tokio::time::timeout(Duration::from_secs(4), held.recv()).await.unwrap().unwrap();
+        assert!(matches!(input.request.command, nypi_hub_proto::Command::Prompt(_)));
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(4), first).await.unwrap().unwrap();
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "getUpdates")
+                .all(|(_, body)| body["offset"].as_i64().unwrap_or(0) <= 17)
+        );
+        assert!(faux.requests().is_empty());
+        drop(hub);
+
+        // A fresh hub reads the same update from the provider and replies through the real channel.
+        let hub = crate::daemon::tests::primary(runtime(home.path(), work.path(), &faux));
+        let stop = CancellationToken::new();
+        let second = tokio::spawn(serve(hub.thread().port(), setup_for(home.path(), &base, "123456"), stop.clone()));
+        until(&sent, "Read the draft").await;
+        stop.cancel();
+        second.await.unwrap();
+        assert_eq!(faux.requests().len(), 1);
     }
 
     #[tokio::test]
@@ -986,8 +1311,10 @@ mod tests {
         let base = mock_bot_api(vec![], sent.clone()).await;
         let primary = crate::daemon::tests::primary(runtime(home, work, &FauxProvider::new(vec![])));
         let Setup { api, access_path, code_path, agent_name, code, scrubber, .. } = setup_for(home, &base, "123456");
+        let port = primary.thread().port();
         Channel {
-            port: primary.thread().port(),
+            registration: port.joined(NAME, true),
+            port,
             api,
             access: Access { allowed_chat_ids: [42].into() },
             access_path,
@@ -995,7 +1322,6 @@ mod tests {
             agent_name,
             exchanges: ExchangeTracker::new(),
             asks: Vec::new(),
-            next_ask: 0,
             live: Vec::new(),
             scrubber,
         }
@@ -1074,9 +1400,13 @@ mod tests {
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let mut channel = channel(home.path(), work.path(), &sent).await;
         let stop = || Incoming { chat_id: 42, from: "the user".into(), text: "/stop".into(), attachments: Vec::new() };
-        channel.message(stop()).await;
+        assert!(channel.message(stop()).await);
         channel.record(&typed(json!({ "type": "task_started", "task": "x", "lane": "t-1", "trace_id": "a-9" }))).await;
-        channel.message(stop()).await;
+        // The fixture's original hub is gone. A closed port cannot claim to have taken a stop.
+        assert!(!channel.message(stop()).await);
+        let primary = crate::daemon::tests::primary(runtime(home.path(), work.path(), &FauxProvider::new(vec![])));
+        channel.port = primary.thread().port();
+        assert!(channel.message(stop()).await);
         let sent: Vec<String> = sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect();
         assert_eq!(sent, ["Nothing is running.", "Stopping."]);
     }

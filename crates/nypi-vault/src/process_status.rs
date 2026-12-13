@@ -51,9 +51,22 @@ impl<T: ProcessRecord> ProcessStatus<T> {
 
     /// What the file says, when the process that it names runs now, and is that process.
     pub fn running(&self) -> Option<T> {
-        let bytes = std::fs::read(&self.path).ok()?;
-        let record: T = serde_json::from_slice(&bytes).ok()?;
-        Process { pid: record.pid(), start: start_in(&bytes) }.alive().then_some(record)
+        self.try_running().ok().flatten()
+    }
+
+    /// A decision about starting another process must distinguish no live writer from a status
+    /// that could not be read. A missing record or the exit of its recorded process is known idle.
+    pub fn try_running(&self) -> std::io::Result<Option<T>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if crate::home::missing_entry(&self.path, &error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let record: T = serde_json::from_slice(&bytes)?;
+        if plain_pid(record.pid()).is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid process id in status"));
+        }
+        Ok(Process { pid: record.pid(), start: start_in(&bytes) }.alive().then_some(record))
     }
 
     /// Write `record` as this process's, whole.
@@ -65,12 +78,8 @@ impl<T: ProcessRecord> ProcessStatus<T> {
     }
 
     fn put(&self, record: &T) -> std::io::Result<()> {
-        let mut value = serde_json::to_value(record).map_err(std::io::Error::other)?;
-        if let (Some(fields), Seen::Process { start, .. }) = (value.as_object_mut(), look(record.pid())) {
-            fields.insert(START_FIELD.into(), start.into());
-        }
-        let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
-        crate::atomic::write_private(&self.path, &bytes)
+        let value = serde_json::to_value(record).map_err(std::io::Error::other)?;
+        write_process_record(&self.path, record.pid(), value)
     }
 
     /// This process's record as it last wrote it.
@@ -101,6 +110,16 @@ impl<T: ProcessRecord> ProcessStatus<T> {
 
 /// Where a record keeps when its process began.
 const START_FIELD: &str = "processStart";
+
+/// Persist an already serialized process record with its OS start identity. Callers that scrub a
+/// record before storing it can pass their scrubbed value through the same writer as run files.
+pub fn write_process_record(path: &Path, pid: u32, mut value: serde_json::Value) -> std::io::Result<()> {
+    if let (Some(fields), Seen::Process { start, .. }) = (value.as_object_mut(), look(pid)) {
+        fields.insert(START_FIELD.into(), start.into());
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+    crate::atomic::write_private(path, &bytes)
+}
 
 fn start_in(record: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(record).ok()?;

@@ -55,6 +55,49 @@ async fn thinking_levels_are_clamped_to_the_model() {
     assert_eq!(thinking_changes(&runtime), ["high", "off", "medium"]);
 }
 
+/// A failed session write cannot change the running selection or consume the user's retry.
+#[tokio::test]
+async fn a_rejected_model_or_level_change_keeps_the_previous_selection() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut runtime = Runtime::new(RuntimeOptions {
+        cwd: work.path().into(),
+        paths: Some(Paths { home: home.path().into() }),
+        extra_model: Some(model("thinker", true)),
+        model: Some("faux/thinker".into()),
+        session: SessionMode::New,
+        ..Default::default()
+    })
+    .unwrap();
+    let alternate = Model { provider: "offline-control-fixture".into(), ..model("plain", false) };
+    let reference = alternate.reference();
+    runtime.registry.add(alternate);
+    runtime.agent.config.api_key = Some("fixture-only".into());
+    let path = runtime.session_path();
+    let backup = home.path().join("initial-session");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(runtime.set_thinking(ThinkingLevel::High).is_err());
+    assert!(runtime.set_model(&reference).is_err());
+    assert_eq!(runtime.thinking(), ThinkingLevel::Medium);
+    assert_eq!(runtime.model().reference(), "faux/thinker");
+    assert!(runtime.has_api_key());
+
+    // Restore the disposable file and verify both the retry and the next model's clamped level on disk.
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+    runtime.set_thinking(ThinkingLevel::High).unwrap();
+    runtime.set_model(&reference).unwrap();
+    assert!(!runtime.has_api_key());
+    assert_eq!(thinking_changes(&runtime), ["high", "off"]);
+    let stored = SessionStore::open(&path).unwrap();
+    let [.., Entry::ModelChange { meta: selection, .. }, Entry::ThinkingLevelChange { meta: level, .. }] =
+        stored.entries()
+    else {
+        panic!("expected a model change followed by its clamped level");
+    };
+    assert_eq!(level.parent_id.as_deref(), Some(selection.id.as_str()));
+}
+
 #[tokio::test]
 async fn models_cycle_through_the_enabled_scope_as_in_pi() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

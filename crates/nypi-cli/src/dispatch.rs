@@ -158,7 +158,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<i32> {
                 true => Way::FullScreen(None),
                 false => Way::Terminal(None),
             };
-            return way.talk(link, &paths, !cli.common.hide_thinking).await;
+            return way.talk(link, !cli.common.hide_thinking).await;
         }
         Some(Command::Trust { action }) => {
             let paths = Paths::discover();
@@ -321,7 +321,7 @@ async fn converse(cli: &Cli, paths: &Paths, cwd: &std::path::Path) -> anyhow::Re
                     flags.join(", ")
                 );
             }
-            way.talk(link, paths, show_thinking).await
+            way.talk(link, show_thinking).await
         }
         Ok(None) if cli.common.on.is_some() => anyhow::bail!(
             "--on works through the hub, which holds the conversation while the device's node does the work. \
@@ -360,7 +360,7 @@ async fn host(cli: &Cli, paths: &Paths, cwd: &std::path::Path, way: Way) -> anyh
             None => return Err(error),
         },
     };
-    way.talk(link, paths, !common.hide_thinking).await
+    way.talk(link, !common.hide_thinking).await
 }
 
 /// How a person's message is taken and answered: one printed answer, the full-screen UI, or the
@@ -400,11 +400,11 @@ impl Way {
         !matches!(self, Way::Print(_))
     }
 
-    async fn talk(self, link: client::Link, paths: &Paths, show_thinking: bool) -> anyhow::Result<i32> {
+    async fn talk(self, link: client::Link, show_thinking: bool) -> anyhow::Result<i32> {
         match self {
             Way::Print(prompt) => client::send(link, &prompt, true).await,
-            Way::FullScreen(first) => tui::run(link, paths, first, show_thinking).await,
-            Way::Terminal(first) => client::attach(link, paths, first, show_thinking).await,
+            Way::FullScreen(first) => tui::run(link, first, show_thinking).await,
+            Way::Terminal(first) => client::attach(link, first, show_thinking).await,
         }
     }
 }

@@ -37,20 +37,21 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::acp::{AcpClient, AcpConnector, AcpLaunch, Incoming};
+use crate::acp::{AcpClient, AcpConnector, AcpLaunch, Incoming, RequestError};
 use crate::guardian::{ApprovalOrigin, ExternalApprovalRequest};
 use crate::inspector::{Alert, AlertLevel, ExternalDecision, Inspector};
 use crate::ledger::TaskId;
 
 mod open_sessions;
 pub use open_sessions::OpenSession;
+pub(crate) mod availability;
 mod check;
 mod launch;
 pub(crate) mod mcp_call;
 mod session;
 mod translate;
 
-pub use check::{CheckLine, CheckReport, HarnessCheck, check};
+pub use check::{CheckLine, CheckReport, HarnessCheck, ModelProbe, ModelProbeError, ProbeAccount, check, probe_models};
 pub use launch::{LaunchInputs, LaunchRole, launch, resolve_binary};
 pub use session::SessionWants;
 pub(crate) use session::{CANCEL_GRACE, configure, handshake, new_session};
@@ -104,6 +105,8 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// What a runtime needs to run its turns in an ACP agent.
 pub struct AcpWorkerSetup {
+    /// Whether native is a later candidate in this session's admitted route.
+    pub native_admitted: bool,
     pub agent: String,
     pub launch: AcpLaunch,
     pub connector: AcpConnector,
@@ -145,6 +148,8 @@ struct Live {
 
 pub struct AcpWorker {
     setup: AcpWorkerSetup,
+    /// The credential of the link that provided the current harness connection.
+    peer_key: Mutex<Option<String>>,
     live: tokio::sync::Mutex<Option<Live>>,
     /// The model the agent named for its session, for the board and the session file.
     model: Mutex<String>,
@@ -159,7 +164,25 @@ impl AcpWorker {
     pub fn new(setup: AcpWorkerSetup) -> AcpWorker {
         let scrubber = crate::shared::live_scrubber(&setup.home);
         let model = Mutex::new(setup.agent.clone());
-        AcpWorker { setup, live: tokio::sync::Mutex::new(None), model, scrubber, unmet: Mutex::default() }
+        AcpWorker {
+            setup,
+            peer_key: Mutex::default(),
+            live: tokio::sync::Mutex::new(None),
+            model,
+            scrubber,
+            unmet: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn account(&self) -> Option<availability::RemoteAccount> {
+        self.device().map(|name| availability::RemoteAccount {
+            device: name.to_string(),
+            peer_key: self.peer_key.lock().unwrap().clone(),
+        })
+    }
+
+    pub(crate) fn device(&self) -> Option<&str> {
+        self.setup.target.as_ref().and_then(|t| t.device.as_deref())
     }
 
     pub fn agent(&self) -> &str {
@@ -177,22 +200,49 @@ impl AcpWorker {
     }
 
     /// Start the agent and open its session, unless that is done; bounded by the startup
-    /// timeout. The error says why, for the user and for a fallback to NyPi's own worker.
+    /// timeout. The error says why, for the user and the pool's next admission candidate.
     pub async fn connect(&self) -> Result<(), String> {
+        self.connect_reporting(&self.setup.inspector, None).await
+    }
+
+    /// During admission the worker has no event receiver yet. Send its outage to the caller
+    /// that owns the task and knows which executor can be tried next.
+    pub(crate) async fn connect_reporting(&self, inspector: &Inspector, next: Option<&str>) -> Result<(), String> {
+        self.connected().await.map_err(|error| {
+            if let Some(reason) = availability::rpc_refusal(error.code) {
+                availability::Outages::for_home(&self.setup.home).observe(
+                    self.account().as_ref(),
+                    &self.setup.agent,
+                    Some(reason),
+                    next,
+                    inspector,
+                );
+            }
+            error.message
+        })
+    }
+
+    /// Keep the protocol code if the session closed between pool admission and prompt dispatch.
+    async fn connected(&self) -> Result<(), RequestError> {
         let mut live = self.live.lock().await;
         if live.as_ref().is_some_and(|live| live.client.is_alive()) {
             return Ok(());
         }
         *live = None;
-        let opened = tokio::time::timeout(self.setup.startup_timeout, self.open()).await.unwrap_or_else(|_| {
-            Err(format!("{} did not start within {} s", self.setup.agent, self.setup.startup_timeout.as_secs()))
-        })?;
+        let opened = tokio::time::timeout(self.setup.startup_timeout, self.open()).await.map_err(|_| {
+            before_prompt(format!(
+                "{} did not start within {} s",
+                self.setup.agent,
+                self.setup.startup_timeout.as_secs()
+            ))
+        })??;
         *live = Some(opened);
         Ok(())
     }
 
-    async fn open(&self) -> Result<Live, String> {
-        let connection = (self.setup.connector)(self.setup.launch.clone()).await?;
+    async fn open(&self) -> Result<Live, RequestError> {
+        let connection = (self.setup.connector)(self.setup.launch.clone()).await.map_err(before_prompt)?;
+        *self.peer_key.lock().unwrap() = connection.incoming.peer_key().map(str::to_owned);
         // The servers the setup names, and the ones the connection brought (the task's Fabric
         // server, served by the agent's node).
         let mut mcp_servers = self.setup.mcp_servers.clone();
@@ -201,9 +251,10 @@ impl AcpWorker {
         let client = Arc::new(client);
         let init = handshake(&client, &self.setup.agent).await?;
         let params = json!({ "cwd": self.setup.launch.cwd.display().to_string(), "mcpServers": mcp_servers });
-        let opened = new_session(&client, params)
-            .await
-            .map_err(|error| format!("{} could not open a session: {}", self.setup.agent, error.message))?;
+        let opened = new_session(&client, params).await.map_err(|mut error| {
+            error.message = format!("{} could not open a session: {}", self.setup.agent, error.message);
+            error
+        })?;
         if !opened.passed.is_empty() {
             let passed: Vec<String> = opened.passed.iter().map(|error| self.scrubber.scrub(error)).collect();
             self.setup
@@ -214,7 +265,7 @@ impl AcpWorker {
         let id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("{} opened a session without an id", self.setup.agent))?
+            .ok_or_else(|| before_prompt(format!("{} opened a session without an id", self.setup.agent)))?
             .to_string();
         let configured = configure(&client, &id, &self.setup.agent, &session, &self.setup.wants).await;
         *self.model.lock().unwrap() = configured.model;
@@ -251,14 +302,32 @@ impl AcpWorker {
     fn origin(&self) -> ApprovalOrigin {
         let task = self.setup.task.lock().unwrap().as_ref().map(|task| task.0.clone()).unwrap_or_default();
         let device = self.setup.target.as_ref().and_then(|target| target.device.clone());
-        ApprovalOrigin::Acp { agent: self.setup.agent.clone(), task_id: task, device }
+        ApprovalOrigin::Acp {
+            native_admitted: self.setup.native_admitted,
+            agent: self.setup.agent.clone(),
+            task_id: task,
+            device,
+        }
     }
+}
+
+/// A local failure during session setup precedes the prompt's dispatch.
+fn before_prompt(message: String) -> RequestError {
+    RequestError { dispatch: crate::acp::Dispatch::NotDispatched, code: None, message }
+}
+
+/// The account declined this prompt. Earlier actions can still prevent replay.
+#[derive(Clone, Copy)]
+pub(crate) struct Refusal {
+    pub(crate) reason: nypi_node::proto::HarnessUnavailable,
+    pub(crate) safe_to_replay: bool,
 }
 
 /// How one prompt ended.
 enum Ended {
     /// The transport never accepted the prompt. A fresh session can safely take it.
     NotDispatched(String),
+    Unavailable(Refusal),
     /// The agent did not end its turn when told to stop: the session is let go.
     Unresponsive,
     /// The agent finished its turn, or stopped at the user's request.
@@ -275,6 +344,7 @@ struct Run<'a> {
     cancel: &'a CancellationToken,
     handle: &'a AgentHandle,
     observers: Vec<Arc<dyn ToolObserver>>,
+    unavailable: Option<Refusal>,
 }
 
 /// The handle says a run is under way until this is dropped, however the run ends.
@@ -357,10 +427,21 @@ impl AcpWorker {
         scope: &RunScope,
         sink: &EventSink,
     ) -> Vec<Message> {
+        self.run_with_status(agent, prompts, scope, sink).await.0
+    }
+
+    /// Keep the account outcome beside the transcript. Only the pool can select another driver.
+    pub(crate) async fn run_with_status(
+        &self,
+        agent: &mut Agent,
+        prompts: Vec<Message>,
+        scope: &RunScope,
+        sink: &EventSink,
+    ) -> (Vec<Message>, Option<Refusal>) {
         let (handle, observers) = (agent.handle(), agent.config.observers.clone());
         let running = Running::begin(&handle);
         let turn = AcpTurn { messages: &mut agent.messages, new_messages: Vec::new(), sink, turn_open: false };
-        let mut run = Run { turn, cancel: &scope.cancel, handle: &handle, observers };
+        let mut run = Run { turn, cancel: &scope.cancel, handle: &handle, observers, unavailable: None };
         run.turn.emit(AgentEvent::AgentStart);
         run.turn.open_turn();
         for message in prompts {
@@ -370,7 +451,20 @@ impl AcpWorker {
         let new_messages = std::mem::take(&mut run.turn.new_messages);
         drop(running);
         let _ = sink.send(AgentEvent::AgentEnd { new_messages: new_messages.clone() });
-        new_messages
+        (new_messages, run.unavailable)
+    }
+
+    /// An account refusal while opening is safe to retry under the same history checks as a refused turn.
+    fn open_failed(&self, run: &mut Run<'_>, error: RequestError) {
+        if let Some(reason) = availability::rpc_refusal(error.code) {
+            run.unavailable = Some(Refusal {
+                reason,
+                safe_to_replay: run.handle.steering.is_empty() && run.handle.follow_up.is_empty(),
+            });
+        } else {
+            self.setup.inspector.alert(Alert::new(AlertLevel::Error, error.message.clone()));
+        }
+        finish_failed(&mut run.turn, &self.model(), &error.message);
     }
 
     async fn drive(&self, run: &mut Run<'_>) {
@@ -393,9 +487,8 @@ impl AcpWorker {
                 .into_iter()
                 .collect();
         }
-        if let Err(error) = self.connect().await {
-            self.setup.inspector.alert(Alert::new(AlertLevel::Error, error.clone()));
-            finish_failed(&mut run.turn, &self.model(), &error);
+        if let Err(error) = self.connected().await {
+            self.open_failed(run, error);
             return;
         }
         self.tell_unmet();
@@ -408,14 +501,18 @@ impl AcpWorker {
             let Some(mut session) = live.take() else { break };
             let prompt = crate::attachments::acp_prompt(&text, &asked, session.capabilities);
             let ended = self.prompt(&mut session, prompt, run).await;
+            if let Ended::Unavailable(refusal) = ended {
+                run.unavailable = Some(refusal);
+                break;
+            }
             if let Ended::NotDispatched(why) = &ended {
                 // Its harness ended since the last turn: once, a new session takes the prompt.
                 drop(session);
                 let opened = match reopened {
-                    true => Err(why.clone()),
-                    false => tokio::time::timeout(self.setup.startup_timeout, self.open())
-                        .await
-                        .unwrap_or_else(|_| Err(format!("{} did not start again in time", self.setup.agent))),
+                    true => Err(before_prompt(why.clone())),
+                    false => tokio::time::timeout(self.setup.startup_timeout, self.open()).await.unwrap_or_else(|_| {
+                        Err(before_prompt(format!("{} did not start again in time", self.setup.agent)))
+                    }),
                 };
                 reopened = true;
                 match opened {
@@ -425,7 +522,7 @@ impl AcpWorker {
                         continue;
                     }
                     Err(error) => {
-                        finish_failed(&mut run.turn, &self.model(), &error);
+                        self.open_failed(run, error);
                         break;
                     }
                 }
@@ -585,6 +682,7 @@ impl AcpWorker {
         }
         drop(calls);
         // Keep accepted steering outside tool spans, before the assistant's terminal reply.
+        let had_steering = !steered.is_empty();
         for message in steered {
             run.turn.append(message);
         }
@@ -598,6 +696,26 @@ impl AcpWorker {
             self.setup.inspector.alert(Alert::new(AlertLevel::Error, message.clone()));
             tr.close(turn, StopReason::Error, Some(message), usage);
             return over;
+        }
+        if !aborted && cancel_sent.is_none() {
+            let reason = match &result {
+                Ok(answer) => tr.refusal(answer),
+                Err(error) => availability::rpc_refusal(error.code),
+            };
+            if let Some(reason) = reason {
+                let safe = asked.is_empty()
+                    && run.handle.steering.is_empty()
+                    && run.handle.follow_up.is_empty()
+                    && !had_steering
+                    && !self
+                        .setup
+                        .fabric_session
+                        .as_ref()
+                        .is_some_and(|fabric| fabric.dispatched.load(std::sync::atomic::Ordering::SeqCst))
+                    && !turn.new_messages.iter().any(|m| matches!(m, Message::ToolResult(_)));
+                tr.close(turn, StopReason::Error, Some(reason.to_string()), usage);
+                return Ended::Unavailable(Refusal { reason, safe_to_replay: safe });
+            }
         }
         match result {
             // Silence after dispatch says nothing about effects on the device.

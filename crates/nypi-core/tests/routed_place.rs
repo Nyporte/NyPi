@@ -57,6 +57,7 @@ impl DeviceLookup for Devices {
                 DeviceInfo {
                     connected: !away.contains(&report.identity.name),
                     name: report.identity.name,
+                    peer_key: None,
                     kind: format!("{:?}", report.identity.kind).to_lowercase(),
                     system: report.identity.system,
                     home: report.identity.home,
@@ -262,7 +263,11 @@ async fn a_task_started_through_chat_works_where_the_message_came_from() {
     use nypi_core::chat::{self, ChatOptions, ModuleEvent};
     use nypi_core::worker::WorkerEvent;
     let (home, own, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    write(home.path(), "settings.json", r#"{ "sandbox": "off" }"#);
+    write(
+        home.path(),
+        "settings.json",
+        r#"{ "sandbox": "off", "tasks":{"runnerOrder":["native"]}, "principal":{"runnerOrder":["native"]} }"#,
+    );
     write(own.path(), "notes.txt", "from the hub's own folder");
     write(other.path(), "notes.txt", "from where the owner is");
     let devices = Arc::new(Devices { nodes: Vec::new(), away: Mutex::default() });
@@ -334,7 +339,11 @@ async fn a_trusted_folder_on_a_device_lends_its_skills_and_native_specialists_to
         tempfile::tempdir().unwrap(),
     );
     for dir in [home.path(), mini_home.path()] {
-        write(dir, "settings.json", r#"{ "sandbox": "off" }"#);
+        write(
+            dir,
+            "settings.json",
+            r#"{ "sandbox": "off", "tasks":{"runnerOrder":["native"]}, "principal":{"runnerOrder":["native"]} }"#,
+        );
     }
     write(site.path(), "notes.txt", "from the site on mini");
     write(
@@ -629,6 +638,9 @@ async fn two_chat_handoffs_start_tasks_on_their_own_devices() {
     let (home, work, node_home) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().into() };
+    // Both destination fixtures use the native test provider; neither device hosts an ACP agent.
+    nypi_core::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["native"])).unwrap();
+    nypi_core::config::Settings::save_global(&paths, &["principal", "runnerOrder"], json!(["native"])).unwrap();
     let folder = work.path().join("notes on lab");
     std::fs::create_dir(&folder).unwrap();
     let node_paths = Paths { home: node_home.path().into() };

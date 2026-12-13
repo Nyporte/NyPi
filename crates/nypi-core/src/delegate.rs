@@ -92,6 +92,14 @@ impl DelegateTool {
     /// One delegation of `task` to the specialist `name`, ready to run where the delegating run
     /// works (at `focus`), or why it cannot be.
     fn work(&self, name: &str, task: &str, args: &Value, focus: Option<crate::place::Focus>) -> Result<Work, String> {
+        // A model's request for a specialist cannot authorize the specialist's native API.
+        self.beside
+            .live_settings
+            .as_ref()
+            .ok_or("No worker execution policy")?
+            .settings()
+            .tasks
+            .order(&crate::config::WorkerRunner::Native)?;
         let found = self.specialists.read().unwrap().iter().find(|s| s.name == name).cloned();
         let Some(specialist) = found else {
             let specialists = self.specialists.read().unwrap();

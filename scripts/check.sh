@@ -143,6 +143,10 @@ macos() {
     "$root/scripts/check-macos-contract.sh"
     say "macos: NyPi.app compiles"
     swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -o "$out/NyPiApp" apps/macos/*.swift
+    say "macos: a WebKit window recovers when its board starts listening late"
+    swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -o "$out/late-board" \
+        apps/macos/{BoardWire,Home,MainWindow,Words}.swift scripts/macos-contract/late-board/main.swift
+    "$out/late-board"
     say "macos: the icons render"
     swift scripts/make-icon.swift --app "$out/icons"
     local icon

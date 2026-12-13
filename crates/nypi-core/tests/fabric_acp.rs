@@ -39,6 +39,8 @@ enum Step {
     /// Call a tool of the session's Fabric MCP server over HTTP, as an MCP client does.
     Mcp(&'static str, Value),
     End,
+    /// A service refusal before this request carried out any work.
+    Quota,
     /// The harness ends: its stdout closes, as a process that exits.
     Exit,
 }
@@ -49,6 +51,8 @@ struct Seen {
     new_session: Option<Value>,
     spawned_in: Option<String>,
     spawned: usize,
+    /// Detect a Codex launch even when its session cannot complete.
+    codex_spawned: usize,
     answers: Vec<Value>,
     mcp_results: Vec<Value>,
 }
@@ -56,6 +60,8 @@ struct Seen {
 /// The vps's harness host: an ACP agent played in memory, which runs the scripts it is given.
 #[derive(Clone)]
 struct PlayedAgent {
+    /// The node's private self-check journal is separate from the hub's account.
+    paths: Paths,
     prompts: Arc<Mutex<VecDeque<Vec<Step>>>>,
     seen: Arc<Mutex<Seen>>,
 }
@@ -63,13 +69,20 @@ struct PlayedAgent {
 #[async_trait]
 impl HarnessHost for PlayedAgent {
     fn declarations(&self) -> Vec<HarnessDeclaration> {
-        vec![HarnessDeclaration {
-            profile: None,
-            name: "agy".into(),
-            protocol: "acp".into(),
-            available: true,
-            mcp_transport: Some(nypi_node::proto::FabricTransport::Http),
-        }]
+        ["agy", "codex"]
+            .map(|name| HarnessDeclaration {
+                profile: None,
+                name: name.into(),
+                protocol: "acp".into(),
+                available: true,
+                mcp_transport: Some(nypi_node::proto::FabricTransport::Http),
+            })
+            .to_vec()
+    }
+
+    /// Put the real local host's self-check results on this node's fleet report.
+    fn describe_device(&self, report: &mut nypi_node::proto::Report) {
+        nypi_core::device::LocalHarnessHost::new(self.paths.clone()).describe_device(report);
     }
 
     /// The vps's own settings say how its agy reaches the fabric: the hub does not (D111).
@@ -78,6 +91,21 @@ impl HarnessHost for PlayedAgent {
     }
 
     async fn spawn(&self, agent: &str, cwd: &str, _task: Option<&str>) -> Result<HarnessProcess, String> {
+        if agent == "codex" {
+            self.seen.lock().unwrap().codex_spawned += 1;
+            // Only this deterministic protocol peer is spawned, on the node that owns the Fabric endpoint.
+            return nypi_core::acp::spawn(&nypi_core::acp::AcpLaunch {
+                codex: Some(nypi_core::acp::CodexMode::Inspect),
+                program: "node".into(),
+                args: vec![
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/app-server.mjs").into(),
+                    "worker".into(),
+                ],
+                env: vec![],
+                env_clear: vec![],
+                cwd: std::env::current_dir().unwrap(),
+            });
+        }
         assert_eq!(agent, "agy", "the hub names the harness, never a program");
         {
             let mut seen = self.seen.lock().unwrap();
@@ -194,6 +222,9 @@ async fn play(
                 .await;
                 seen.lock().unwrap().mcp_results.push(result);
             }
+            Step::Quota => {
+                let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"quota_exceeded"}}));
+            }
             Step::End => {
                 let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
             }
@@ -233,9 +264,10 @@ impl DeviceLookup for Devices {
         self.0
             .iter()
             .map(|node| {
-                let report = node.report();
+                let report = node.fleet_report();
                 DeviceInfo {
                     name: report.identity.name,
+                    peer_key: None,
                     kind: "computer".into(),
                     system: report.identity.system,
                     home: report.identity.home,
@@ -280,7 +312,11 @@ fn setup_with(faux: &FauxProvider, hub_settings: Value) -> Setup {
         .set(&nypi_vault::secrets::Handle::parse("api/main").unwrap(), SECRET)
         .unwrap();
     std::fs::write(laptop_work.path().join("notes.txt"), format!("the deploy key is {SECRET}")).unwrap();
-    let agent = PlayedAgent { prompts: Arc::default(), seen: Arc::default() };
+    let agent = PlayedAgent {
+        paths: Paths { home: hub.path().join("remote-home") },
+        prompts: Arc::default(),
+        seen: Arc::default(),
+    };
     let vps = Node::new(Identity {
         name: "vps".into(),
         kind: DeviceKind::Computer,
@@ -491,7 +527,8 @@ async fn an_agent_on_another_device_is_judged_at_that_device() {
 #[tokio::test]
 async fn a_device_without_the_agent_leaves_the_task_to_nypis_own_worker() {
     let faux = FauxProvider::new(vec![nypi_ai::providers::faux::FauxResponse::text("Done: natively")]);
-    let mut s = setup(&faux);
+    // The hub's executor list explicitly authorizes native when the target has no harness.
+    let mut s = setup_with(&faux, json!({"sandbox":"off","tasks":{"runnerOrder":["agy","native"]}}));
     let on_laptop =
         TaskBrief { place: Some(Focus { device: Some("laptop".into()), folder: "/".into() }), ..on_vps("Look") };
     let started = s.pool.start(on_laptop, PulseSource::module("test"), None).await.unwrap();
@@ -510,6 +547,118 @@ async fn a_device_without_the_agent_leaves_the_task_to_nypis_own_worker() {
     };
     let refused = s.pool.start(named, PulseSource::module("test"), None).await.unwrap_err();
     assert!(refused.contains("laptop has the coding agent agy, but it cannot start there"), "{refused}");
+}
+
+/// The hub admits a task using the target's latest account evidence, even before it has
+/// opened any sessions there. A diagnostic that never reached the service cannot renew a refusal.
+#[tokio::test]
+async fn remote_admission_tracks_the_hosting_nodes_self_checks() {
+    use nypi_core::acp_worker::HarnessCheck;
+    use nypi_node::proto::HarnessUnavailable;
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_with(&native, json!({"tasks":{"runnerOrder":["agy"]},"sandbox":"off"}));
+    let paths = &s.agent.paths;
+    let file = paths.home.join("run/harness-checks.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let run = || {
+        vec![
+            Step::Update(json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"Done: on the node"}})),
+            Step::End,
+        ]
+    };
+    *s.agent.prompts.lock().unwrap() = [run(), run()].into();
+    HarnessCheck::observed(paths, "agy".into(), false, None, Some(HarnessUnavailable::Quota)).unwrap();
+    HarnessCheck::record(paths, "agy".into(), false, None).unwrap();
+    let blocked = s.pool.start(on_vps("Use the node"), PulseSource::module("test"), None).await;
+    assert!(blocked.is_err(), "a node-confirmed refusal must prevent the harness from starting");
+    assert_eq!(s.agent.seen.lock().unwrap().spawned, 0);
+
+    // A subsequent successful account check re-admits this node even if the hub's own agy is depleted.
+    HarnessCheck::observed(
+        &Paths { home: s.hub.path().into() },
+        "agy".into(),
+        false,
+        None,
+        Some(HarnessUnavailable::Quota),
+    )
+    .unwrap();
+    HarnessCheck::record(paths, "agy".into(), true, Some(true)).unwrap();
+    // A second process can finish appending an earlier refusal after the successful check was saved.
+    let recovered = HarnessCheck::latest(paths).unwrap().remove("agy").unwrap().at;
+    let at = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    let stale = json!({"agent":"agy","at":at,"passed":false,"unavailable":"quota"});
+    nypi_vault::jsonl::append(&file, &stale).unwrap();
+    let shown = HarnessCheck::latest(paths).unwrap().remove("agy").unwrap();
+    assert_eq!(shown.at, recovered, "a delayed journal append must not rewind the device diagnostic");
+    assert!(shown.unavailable.is_none());
+    s.pool.start(on_vps("Try after signing in"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(settled(&mut s.events).await.1.unwrap().answer, "Done: on the node");
+
+    // A fresh hub sees an hour-old remote refusal followed by a launch failure today.
+    let mut fresh = setup_with(&native, json!({"tasks":{"runnerOrder":["agy"]},"sandbox":"off"}));
+    let paths = &fresh.agent.paths;
+    let file = paths.home.join("run/harness-checks.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let old = json!({"agent":"agy","at":at,"passed":false,"unavailable":"quota"});
+    std::fs::write(file, format!("{old}\n")).unwrap();
+    HarnessCheck::record(paths, "agy".into(), false, None).unwrap();
+    *fresh.agent.prompts.lock().unwrap() = [run()].into();
+    fresh.pool.start(on_vps("Check after the cooldown"), PulseSource::module("test"), None).await.unwrap();
+    assert_eq!(settled(&mut fresh.events).await.1.unwrap().answer, "Done: on the node");
+    assert!(native.requests().is_empty());
+}
+
+/// A refusal on the first executor must not start a second exhausted account on the node.
+#[tokio::test]
+async fn remote_failover_checks_the_next_executors_account_before_launch() {
+    use nypi_core::acp_worker::HarnessCheck;
+    use nypi_node::proto::HarnessUnavailable;
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_with(&native, json!({"tasks":{"runnerOrder":["agy","codex"]},"sandbox":"off"}));
+    HarnessCheck::observed(&s.agent.paths, "codex".into(), false, None, Some(HarnessUnavailable::Quota)).unwrap();
+    *s.agent.prompts.lock().unwrap() = [vec![Step::Quota]].into();
+    s.pool.start(on_vps("Inspect the node"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    assert_eq!(
+        s.agent.seen.lock().unwrap().codex_spawned,
+        0,
+        "falling through the order still needs a current account check"
+    );
+    assert!(outcome.is_err() || outcome.unwrap().error.is_some());
+    assert!(native.requests().is_empty());
+}
+
+/// A review round stays on its original executor. A newly exhausted account leaves it retryable.
+#[tokio::test]
+async fn remote_review_round_waits_for_its_original_account_to_recover() {
+    use nypi_core::acp_worker::HarnessCheck;
+    use nypi_node::proto::HarnessUnavailable;
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_with(&native, json!({"tasks":{"runnerOrder":["agy","codex"]},"sandbox":"off"}));
+    let answer = || {
+        vec![
+            Step::Update(json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"Done: checked"}})),
+            Step::End,
+        ]
+    };
+    *s.agent.prompts.lock().unwrap() = [answer(), answer()].into();
+    s.pool.start(on_vps("Check the notes"), PulseSource::module("test"), None).await.unwrap();
+    let (task, outcome) = settled(&mut s.events).await;
+    s.pool.settled(&task, &outcome).unwrap();
+    HarnessCheck::observed(&s.agent.paths, "agy".into(), false, None, Some(HarnessUnavailable::Quota)).unwrap();
+    let again = s.pool.continue_task(&task.0, "Check one more line", 2, PulseSource::module("test"), None).await;
+    assert!(again.is_err(), "feedback must not be dispatched while its executor is in cooldown");
+    assert_eq!(s.agent.prompts.lock().unwrap().len(), 1);
+    HarnessCheck::record(&s.agent.paths, "agy".into(), true, Some(true)).unwrap();
+    s.pool.continue_task(&task.0, "Check one more line", 2, PulseSource::module("test"), None).await.unwrap();
+    let (resumed, outcome) = settled(&mut s.events).await;
+    assert_eq!(resumed, task);
+    assert_eq!(outcome.unwrap().answer, "Done: checked");
+    assert_eq!(s.agent.seen.lock().unwrap().codex_spawned, 0);
+    assert!(native.requests().is_empty());
 }
 
 #[test]
@@ -717,4 +866,66 @@ async fn dispatch_without_a_reply_never_starts_a_second_harness() {
     assert_eq!(outcome.unwrap().final_stop, Some(nypi_ai::StopReason::Error));
     let seen = s.agent.seen.lock().unwrap();
     assert_eq!((seen.spawned, seen.mcp_results.len()), (1, 1));
+}
+
+/// A node-hosted Codex task must both reach the hub's Fabric and report its local native command.
+#[tokio::test]
+async fn codex_worker_uses_fabric_and_records_its_native_command() {
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_with(&native, json!({"tasks":{"runnerOrder":["codex"]},"approval":{"mode":"off"}}));
+    let brief = TaskBrief { runner: WorkerRunner::Auto, ..on_vps("Check both tools") };
+    let started = s.pool.start(brief, PulseSource::module("test"), None).await.unwrap();
+    let (id, outcome) = settled(&mut s.events).await;
+    assert_eq!(id, started.task);
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.answer, "Done: checked both tools", "{:?}", outcome.error);
+    let calls: Vec<_> = outcome
+        .new_messages
+        .iter()
+        .filter_map(|m| match m {
+            nypi_ai::Message::ToolResult(result) => Some(result.tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.contains(&"commandExecution"));
+    assert!(calls.iter().any(|name| name.ends_with("nypi_devices")));
+    assert!(native.requests().is_empty());
+}
+
+/// Agy's native command and its Fabric call both enter the same worker transcript.
+#[tokio::test]
+async fn agy_worker_uses_fabric_and_records_its_native_command() {
+    let native = FauxProvider::new(vec![]);
+    let mut s = setup_with(&native, json!({"approval":{"mode":"off"},"tasks":{"runnerOrder":["agy"]}}));
+    let native_call = tool_call("cmd", "run_command", "execute", json!({"command":"pwd"}));
+    *s.agent.prompts.lock().unwrap() = [vec![
+        Step::Update(native_call.clone()),
+        Step::Ask(native_call),
+        bare_completion("cmd"),
+        Step::Update(tool_call("mcp", "mcp_SERVER_nypi_devices", "other", json!({}))),
+        Step::Mcp("nypi_devices", json!({})),
+        bare_completion("mcp"),
+        Step::Update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done: checked both tools"}}),
+        ),
+        Step::End,
+    ]]
+    .into();
+    s.pool.start(on_vps("Check both tools"), PulseSource::module("test"), None).await.unwrap();
+    let (_, outcome) = settled(&mut s.events).await;
+    let outcome = outcome.unwrap();
+    let names: Vec<_> = outcome
+        .new_messages
+        .iter()
+        .filter_map(|message| match message {
+            nypi_ai::Message::ToolResult(r) => Some(r.tool_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(names.contains(&"run_command") && names.iter().any(|name| name.ends_with("nypi_devices")), "{names:?}");
+    let log = s.agent.seen.lock().unwrap();
+    assert_eq!(log.answers[0]["outcome"]["optionId"], "allow");
+    assert_ne!(log.mcp_results[0]["isError"], true);
+    assert!(native.requests().is_empty());
 }

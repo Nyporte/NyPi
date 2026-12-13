@@ -42,7 +42,7 @@ wire_types! {
     // What the API answers and the live stream carries.
     Now, TaskDetail, LiveEvent, ActivityRow, ChatView, ActivationDetail, VaultView, VaultNoteText,
     TraceList, TraceDetail, BrainSummary, MemoryList, PortraitView, SelfView, ReviewView, AssetsView, SchedulesView,
-    Telemetry, SettingsView, Overview, DeviceRole, MachineKind, DeviceAdmission, FleetApproval, ActionResult,
+    Telemetry, SettingsView, Overview, DeviceRole, MachineKind, DeviceAdmission, FleetApproval, RunnerRole, RunnerCatalog, HarnessModels, ActionResult,
     // What the page and NyPi.app send.
     Action,
     // What the fixture also holds on its own.
@@ -51,7 +51,7 @@ wire_types! {
     // The facts the page has words for (decision D148): every tag of each is in the fixture.
     Plane, ToolStatus, TaskStanding, RunEnd, TurnOrigin, ActivationPriority, ActivationKind, ActivationState,
     TraceOrigin, TraceStatus, SpanKind, OutboxStatus, ScheduleTrigger, ScheduleAction, Weekday, CommandWhen,
-    ModelSlot, AppliesFrom, RunnerProblem, HarnessReadiness, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
+    ModelService, ModelSlot, AppliesFrom, RunnerProblem, HarnessUnavailable, HarnessReadiness, ActivityKind, GoalTerm, BriefingKind, SpecialistKind, ApprovalDecision,
     ReviewWhy, ReviewOutcome,
     // The facts the page words in place of the service's sentences (decision D158).
     SpanLabel, Busy, Topic, ActivityWhat, AlertLevel, NoteWhat, Outcome,
@@ -199,7 +199,7 @@ fn tidy(decl: &str) -> String {
         members.iter().map(|member| format!("\n{indent}| {}", member.trim())).collect()
     };
     let members = split_top(body, " | ");
-    if members.len() > 1 && body.len() > 100 {
+    if members.len() > 1 && (body.len() > 100 || body.starts_with('{')) {
         return format!("{head} ={};", union(members, "  "));
     }
     if let Some(inner) = body.strip_prefix("{ ").and_then(|inner| inner.strip_suffix("}")) {

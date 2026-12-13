@@ -479,14 +479,17 @@ fn health(sources: &Sources, hours: i64) -> String {
         Err(error) => drop(write!(text, "\n\nSettings: {error}")),
         Ok(settings) => {
             let _ = write!(text, "\n\nThe Principal runs on: {}", sources.principal.describe_runner(&settings));
-            let (reviews, tokens) =
-                crate::review_log::PassLog::new(sources.paths.dmn_passes()).today(chrono::Utc::now());
             let _ = write!(
                 text,
-                "\n\nGlobal Duty Review: {} ({}); today: {reviews} review(s), {tokens} token(s)",
+                "\n\nGlobal Duty Review: {} ({}); ",
                 if settings.global_review.enabled { "on" } else { "off" },
                 crate::global_review::cadence(),
             );
+            // Report the switch independently of the journal so a failed read cannot invent a day total.
+            match crate::review_log::PassLog::new(sources.paths.dmn_passes()).day(chrono::Utc::now()) {
+                Ok(day) => drop(write!(text, "today: {} review(s), {} token(s)", day.count, day.tokens)),
+                Err(error) => drop(write!(text, "could not read the review journal: {error}")),
+            }
         }
     }
     let now = chrono::Utc::now().timestamp_millis();
@@ -538,10 +541,13 @@ pub fn spending(reads: &ReadCache, paths: &Paths, hours: i64) -> String {
             let _ = write!(text, "\n{}", spent_line(plane.title(), tally));
         }
     }
-    if spent.planes.is_empty() {
+    for (service, tally) in &spent.services {
+        let _ = write!(text, "\n{}", spent_line(service.name(), tally));
+    }
+    if spent.total.calls == 0 {
         text.push_str("\n(nothing spent)");
     } else {
-        let _ = write!(text, "\n{}", spent_line("All planes", &spent.total));
+        let _ = write!(text, "\n{}", spent_line("All model calls", &spent.total));
     }
     text.push_str("\n\nBy model:");
     for (name, tally) in &spent.models {
@@ -632,26 +638,15 @@ fn config(sources: &Sources) -> String {
         );
     }
     let schedules = crate::schedule::ScheduleStore::new(sources.paths.schedules()).active().len();
-    let runner = serde_json::to_value(&settings.tasks.default_runner).unwrap_or(Value::Null);
+    let sequence = |order: Vec<crate::config::WorkerRunner>| {
+        order.iter().map(|runner| runner.name()).collect::<Vec<_>>().join(" → ")
+    };
+    let workers = settings.tasks.order(&crate::config::WorkerRunner::Auto).expect("auto selects the entire order");
     let _ = write!(
         text,
-        "\n\n## Work\nActive schedules: {schedules}\nTasks go to: {}",
-        runner.as_str().map(str::to_string).unwrap_or_else(|| runner.to_string())
-    );
-    let principal = &settings.principal;
-    let goes_to = principal.runner_for(&settings.tasks).unwrap_or_else(|| "NyPi's own loop".into());
-    let _ = write!(
-        text,
-        "\nThe Principal runs on: {goes_to} (principal.runner {}){}; when it fails: {}",
-        principal.runner.name(),
-        principal.acp_model.as_deref().map(|model| format!(", its model {model}")).unwrap_or_default(),
-        match principal.fallback_to_native {
-            true => format!(
-                "NyPi's own loop takes over on principal.model, and the agent is left alone for {} s or longer",
-                principal.fallback_cooldown_seconds
-            ),
-            false => "the activation fails (principal.fallbackToNative is off)".into(),
-        }
+        "\n\n## Work\nActive schedules: {schedules}\nTasks go to: {}\nThe Principal runs on: {}",
+        sequence(workers),
+        sequence(settings.principal.order(&settings.tasks))
     );
     // What it and each task run on now, beside what the settings say (decision D144).
     let _ = write!(text, "\nThe Principal now: {}", sources.principal.describe_runner(&settings));

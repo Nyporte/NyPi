@@ -317,7 +317,7 @@ fn draw_worker(renderer: &mut Renderer, record: &HubRecord) {
 
 /// What a terminal says when it opens a thread: who is there, how to use it, and what the user
 /// was not told while no interface was open (decision D57).
-fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str, String)> {
+fn open_lines(link: &Link) -> Vec<(&'static str, String)> {
     let hello = &link.hello;
     let mut lines = Vec::new();
     let help = match link.hosts() {
@@ -343,19 +343,18 @@ fn open_lines(link: &Link, paths: &Paths, front_end: &str) -> Vec<(&'static str,
                     it is open. To keep them going after you close it: nypi hub up";
         lines.push(("2", hint.to_string()));
     }
-    for notice in crate::notify::missed(paths, front_end) {
-        lines.push(("33", format!("[{}]", crate::notify::missed_line(&notice))));
-    }
     lines
 }
 
 /// A conversation over `link` until the user leaves; `first` is sent at once.
-pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
+pub async fn attach(mut link: Link, first: Option<String>, show_thinking: bool) -> anyhow::Result<i32> {
     let mut renderer = Renderer::new(show_thinking);
     println!("{} {}", renderer.paint("1;35", "NyPi"), greeting(&link.hello));
-    for (color, line) in open_lines(&link, paths, "the terminal") {
+    for (color, line) in open_lines(&link) {
         println!("{}", renderer.paint(color, &line));
     }
+    // Outstanding notices come from the hub this terminal is actually attached to.
+    link.send(&Request::new(None, Command::ReadMissedNotices)).await?;
     // Chat's replies are drawn as she writes them, a task as compact lines and its report.
     let hosts = link.hosts();
     let mut conversation = Conversation::new(&link.hello);
@@ -382,6 +381,17 @@ pub async fn attach(mut link: Link, paths: &Paths, first: Option<String>, show_t
                     renderer.note("31", gone);
                     break 1;
                 };
+                if let FromHub::MissedNotice(notice) = &record.body {
+                    use std::io::Write as _;
+                    let mut output = std::io::stdout();
+                    writeln!(output, "{}", renderer.paint("33", &format!("[{}]", crate::notify::missed_line(notice))))?;
+                    output.flush()?;
+                    link.send(&Request::new(None, Command::NoticeDisplayed { notice: notice.id.clone() })).await?;
+                    if conversation.ready() {
+                        prompt(&renderer);
+                    }
+                    continue;
+                }
                 let observed = conversation.observe(&record);
                 if draw(&mut renderer, &record, &observed) && conversation.ready() {
                     prompt(&renderer);
@@ -543,57 +553,70 @@ pub async fn hub_socket(paths: &Paths) -> Option<tokio::net::UnixStream> {
     tokio::net::UnixStream::connect(paths.hub_socket()).await.ok()
 }
 
-/// Run `argv` on the hub over a talk link from this personal machine (decision D96): its text and
-/// exit code. `input` is the value of a `secrets set`, read here unseen by the caller.
+/// Run a command through a personal machine's talk link, delivering its text to `output`.
 pub async fn admin(
     paths: &Paths,
     reach: &nypi_mesh::reach::Reach,
     argv: Vec<String>,
     input: Option<String>,
-) -> anyhow::Result<(String, i32)> {
+    output: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
     let settings = nypi_hub::mesh::read(paths);
     let linked = nypi_mesh::reach::connect(paths, &settings, nypi_mesh::pairing::Purpose::Talk, reach).await?;
-    carry(linked.read, linked.write, Command::Admin { argv, input: input.map(Hidden), cwd: None }).await
+    carry(linked.read, linked.write, Command::Admin { argv, input: input.map(Hidden), cwd: None }, output).await
 }
 
-/// Run `argv` on the hub of this machine over its socket (decision D153), as typed in `cwd`.
+/// Run a command on this machine's hub socket, in the folder where it was typed.
 pub async fn admin_over(
     socket: tokio::net::UnixStream,
     argv: Vec<String>,
     input: Option<String>,
     cwd: Option<&std::path::Path>,
-) -> anyhow::Result<(String, i32)> {
+    output: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
     let (read, write) = socket.into_split();
     let command = Command::Admin { argv, input: input.map(Hidden), cwd: cwd.map(std::path::Path::to_path_buf) };
-    carry(tokio::io::BufReader::new(read), write, command).await
+    carry(tokio::io::BufReader::new(read), write, command, output).await
 }
 
-/// Say `command` and read until the hub's answer: its text and exit code.
+/// Keep the authenticated link open until any requested display receipt has been committed by the hub.
 async fn carry(
     mut read: impl tokio::io::AsyncBufRead + Unpin,
     mut write: impl tokio::io::AsyncWrite + Unpin,
     command: Command,
-) -> anyhow::Result<(String, i32)> {
-    use tokio::io::AsyncWriteExt;
-    let line = serde_json::to_string(&Request::new(None, command))?;
-    write.write_all(format!("{line}\n").as_bytes()).await?;
-    write.flush().await?;
-    loop {
-        let Some(line) = read_line(&mut read, MAX_RECORD).await? else {
-            anyhow::bail!("the hub closed the link without an answer");
-        };
-        if let Some(result) = admin_result(&line) {
-            return Ok(result);
+    output: &mut impl std::io::Write,
+) -> anyhow::Result<i32> {
+    async fn send(write: &mut (impl tokio::io::AsyncWrite + Unpin), command: Command) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let line = serde_json::to_string(&Request::new(None, command))?;
+        write.write_all(format!("{line}\n").as_bytes()).await?;
+        write.flush().await?;
+        Ok(())
+    }
+    send(&mut write, command).await?;
+    let (text, code, confirm) = admin_result(&mut read).await?;
+    output.write_all(text.as_bytes())?;
+    output.flush()?;
+    if confirm {
+        send(&mut write, Command::NoticesDisplayed).await?;
+        let (diagnostic, receipt_code, _) = admin_result(&mut read).await?;
+        if receipt_code != 0 {
+            anyhow::bail!("{}", diagnostic.trim_end());
         }
     }
+    Ok(code)
 }
 
-/// An admin command's text and exit code, when `line` is its result.
-fn admin_result(line: &str) -> Option<(String, i32)> {
-    match serde_json::from_str::<HubRecord>(line).ok()?.body {
-        FromHub::AdminResult { output, code } => Some((output, code)),
-        _ => None,
+/// The next typed result on this command's connection.
+async fn admin_result(read: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> anyhow::Result<(String, i32, bool)> {
+    while let Some(line) = read_line(read, MAX_RECORD).await? {
+        match serde_json::from_str::<HubRecord>(&line)?.body {
+            FromHub::AdminResult { output, code, confirm_display } => return Ok((output, code, confirm_display)),
+            FromHub::HubRefused { reason } => anyhow::bail!("{reason}"),
+            _ => {}
+        }
     }
+    anyhow::bail!("the hub closed the link without an answer")
 }
 
 #[cfg(test)]
@@ -739,6 +762,15 @@ mod tests {
         work: &std::path::Path,
         faux: &FauxProvider,
     ) -> nypi_core::runtime::Runtime {
+        // Both scripted planes run on the in-process faux provider.
+        for plane in ["tasks", "principal"] {
+            nypi_core::config::Settings::save_global(
+                &Paths { home: home.into() },
+                &[plane, "runnerOrder"],
+                serde_json::json!(["native"]),
+            )
+            .unwrap();
+        }
         nypi_core::runtime::Runtime::new(nypi_core::runtime::RuntimeOptions {
             cwd: work.to_path_buf(),
             paths: Some(Paths { home: home.to_path_buf() }),
@@ -791,7 +823,9 @@ mod tests {
         // were typed in (decision D153).
         let socket = hub_socket(&paths).await.expect("the hub's socket answers");
         let argv = ["schedule", "add", "--every", "60", "--prompt", "look at it"].map(String::from).to_vec();
-        let (said, code) = admin_over(socket, argv, None, Some(work.path())).await.unwrap();
+        let mut bytes = Vec::new();
+        let code = admin_over(socket, argv, None, Some(work.path()), &mut bytes).await.unwrap();
+        let said = String::from_utf8(bytes).unwrap();
         assert_eq!(code, 0, "{said}");
         let set = nypi_core::schedule::ScheduleStore::new(paths.schedules()).active();
         let folders: Vec<_> = set.iter().map(|schedule| std::fs::canonicalize(&schedule.cwd).unwrap()).collect();

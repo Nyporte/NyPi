@@ -5,9 +5,9 @@ use super::*;
 impl Runtime {
     /// Start configured MCP servers and add their tools. Returns one message per failed server
     /// (also raised as alerts), so a broken server never prevents the agent from starting. An
-    /// ACP agent's runtime has none to start: its settings carry no servers (decision D124).
+    /// ACP driver never starts these servers, including when native is allowed later (decision D111).
     pub async fn connect_mcp(&mut self) -> Vec<String> {
-        if self.settings.mcp_servers.is_empty() {
+        if matches!(self.driver, Driver::Acp(_)) || self.settings.mcp_servers.is_empty() {
             return Vec::new();
         }
         let connections = crate::mcp::connect_all(&self.settings.mcp_servers, &self.sandbox).await;

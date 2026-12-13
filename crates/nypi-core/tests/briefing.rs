@@ -240,16 +240,26 @@ fn a_global_duty_review_is_briefed_with_its_own_material_each_thing_once() {
     assert!(shown.contains("### upkeep · keeping the vault in order\nYour vault is yours"), "{shown}");
 
     // What the reviews before it came to, and the last thing one had the user told.
+    // Anchor at local noon so subtracting 30 minutes never crosses midnight.
+    let review_now = now
+        .with_timezone(&chrono::Local)
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .unwrap()
+        .with_timezone(&chrono::Utc);
     let log = PassLog::new(paths.dmn_passes());
-    let earlier = (now - chrono::Duration::minutes(30)).to_rfc3339();
+    let earlier = (review_now - chrono::Duration::minutes(30)).to_rfc3339();
     let told = Pass {
         at: earlier,
         note: Some("The cart is built:\napply it or drop it.".into()),
         ..Pass::now(Why::Quiet, Outcome::Note)
     };
     log.append(&told).unwrap();
-    log.append(&Pass { at: now.to_rfc3339(), ..Pass::now(Why::Periodic, Outcome::Nothing) }).unwrap();
-    let briefed = pack(&sources, &review, &[], Some(&found), now);
+    log.append(&Pass { at: review_now.to_rfc3339(), ..Pass::now(Why::Periodic, Outcome::Nothing) }).unwrap();
+    let briefed = pack(&sources, &review, &[], Some(&found), review_now);
     let said = &briefed.items.last().unwrap().text;
     let (first, second) = said.split_once('\n').expect("two lines");
     assert!(

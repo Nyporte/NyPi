@@ -71,6 +71,74 @@ fn failed_replies(messages: &[Message]) -> usize {
     messages.iter().filter(|m| matches!(m, Message::Assistant(a) if a.stop_reason == StopReason::Error)).count()
 }
 
+/// A slow post-task reflection can return while a later task owns the same runtime.
+#[tokio::test]
+async fn a_reflection_receipt_keeps_its_original_task_round_trace_and_pulse() {
+    use nypi_ai::providers::faux::FauxStep;
+    use nypi_core::pulse::{Delivery, PulsePayload, PulseSource};
+    use nypi_core::runtime::RunRequest;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (reflect, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let lesson = r#"{"lessons":[],"skill_proposals":[]}"#;
+    let held = |gate: Arc<Notify>, text: &str| {
+        let mut reply = FauxResponse::text(text);
+        reply.steps.insert(0, FauxStep::Hold(gate));
+        reply
+    };
+    let provider = FauxProvider::new(vec![
+        FauxResponse::text("Done: first."),
+        held(reflect.clone(), lesson),
+        held(finish.clone(), "Done: second."),
+        FauxResponse::text(lesson),
+    ]);
+    let mut runtime = runtime(home.path(), work.path(), &provider, json!({"reflection":{"mode":"always"}}));
+    let (tx, _events) = mpsc::unbounded_channel();
+    let first = runtime.pulses().publish(
+        PulseSource::user("test"),
+        None,
+        PulsePayload::UserMessage { delivery: Delivery::Prompt, text: "First task".into() },
+    );
+    let request = RunRequest { round: 3, trace_id: Some("trace-first".into()), ..Default::default() };
+    let outcome = runtime.prompt_caused(Message::user_text("First task"), first.clone(), request, &tx).await.unwrap();
+    // Start a second real run before the first one's usage receipt reaches the audit writer.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = runtime.prompt("Second task", &tx);
+    let overlap = async {
+        while provider.requests().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        reflect.notify_one();
+        let receipt = loop {
+            if let Some(receipt) = audit_log(home.path())
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|row| row["source"] == "model_service" && row["payload"]["service"] == "reflection")
+            {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        finish.notify_one();
+        receipt
+    };
+    let (second, receipt) =
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(second, overlap) }).await.unwrap();
+    assert!(second.is_ok());
+    assert_eq!(receipt["cause"], json!(first), "the first reflection was charged to the later pulse");
+    assert_eq!(receipt["taskId"], json!(outcome.task.unwrap()));
+    assert_eq!(receipt["round"], 3);
+    assert_eq!(receipt["traceId"], "trace-first");
+}
+
 #[tokio::test]
 async fn a_dropped_connection_is_retried_and_the_run_succeeds() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -219,7 +287,23 @@ async fn a_compaction_summary_is_retried() {
 
     assert_eq!(faux.requests().len(), 3);
     assert_eq!(retry_events(&mut rx), ["summary 1/3", "summary again: compaction, manual", "summary finished"]);
-    assert!(audit_log(home.path()).contains("summarization_retry_scheduled"));
+    let audit = audit_log(home.path());
+    assert!(audit.contains("summarization_retry_scheduled"));
+    // Retrying the provider produced two distinct bills, both carrying metadata alone.
+    let receipts: Vec<serde_json::Value> = audit
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["source"] == "model_service")
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for (receipt, failed) in receipts.iter().zip([true, false]) {
+        let payload = &receipt["payload"];
+        assert_eq!(payload["service"], "compaction");
+        assert_eq!(payload["error"], failed);
+        assert!(payload["usage"].is_object());
+        assert_eq!(payload.as_object().unwrap().len(), 5, "only service, model, usage, outcome and elapsed time");
+        assert!(!payload.to_string().contains("hello"));
+    }
 }
 
 #[tokio::test]

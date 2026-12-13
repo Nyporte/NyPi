@@ -7,6 +7,24 @@
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 
+/// A missing store can start empty only beneath a reachable directory. A broken link at the
+/// entry or along the path also yields NotFound from open, but its records are unavailable.
+pub fn missing_entry(path: &Path, error: &std::io::Error) -> bool {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return false;
+    }
+    for (depth, part) in path.ancestors().enumerate() {
+        // The parent of a bare relative filename denotes the current directory.
+        let part = if part.as_os_str().is_empty() { Path::new(".") } else { part };
+        match std::fs::symlink_metadata(part) {
+            Ok(meta) => return depth > 0 && (meta.is_dir() || (meta.is_symlink() && part.is_dir())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Locations of NyPi's files.
 #[derive(Clone, Debug)]
 pub struct Paths {

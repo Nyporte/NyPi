@@ -14,6 +14,7 @@ use tokio::net::UnixListener;
 use super::link::PROBE_WAIT;
 use super::*;
 
+mod accounts;
 mod acp;
 mod routing;
 

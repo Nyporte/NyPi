@@ -323,13 +323,16 @@ async fn a_dispatched_prompt_survives_disconnect_without_a_second_dispatch() {
         tokio::spawn(nypi_node::link::serve(node.clone(), read, write));
         let (read, write) = tokio::io::split(hub);
         let nodes = nodes.clone();
-        tokio::spawn(async move { nodes.link_as(read, write, Some("vps")).await })
+        tokio::spawn(async move {
+            nodes.link_until(read, write, Some("vps"), Some("same-device"), CancellationToken::new()).await
+        })
     };
     let first = connect();
     until("first link", || nodes.get("vps").is_some()).await;
     let mut session = nodes
         .open_acp_on(
             "vps",
+            Some("same-device"),
             nypi_node::AcpOpenRequest {
                 session_id: "s".into(),
                 agent: "agy".into(),

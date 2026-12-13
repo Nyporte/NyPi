@@ -70,8 +70,8 @@ pub(super) struct Activation {
     pub(super) work: Arc<Mutex<Touched>>,
     /// Its session in the ACP agent, while it has one: kept through a suspension.
     pub(super) acp: Option<super::acp::AcpSession>,
-    /// NyPi's own loop has it, and keeps it.
-    pub(super) native: bool,
+    /// Snapshot of the current executor and all permitted successors during suspension.
+    pub(super) engines: Option<std::collections::VecDeque<Engine>>,
     /// What joined it just before it was suspended, for when it comes back.
     pub(super) joined: Vec<Message>,
 }
@@ -219,7 +219,7 @@ impl Activation {
             spent: Spent::default(),
             work,
             acp: None,
-            native: false,
+            engines: None,
             joined: Vec::new(),
         }
     }
@@ -1014,7 +1014,7 @@ impl Runner {
         let handle = agent.handle();
         // What it runs on, and what a fallback starts over from: the transcript and the step count
         // as they are now, and what it is asked from here on (the nudge is not).
-        let mut engine = self.engine(&mut activation, &mut agent);
+        let mut engines = activation.engines.take().unwrap_or_else(|| self.engines(&activation, &agent));
         let (kept, kept_steps) = (agent.messages.len(), activation.steps.load(Ordering::SeqCst));
         let mut asked = prompts.clone();
         // One reporter for the whole activation, so the board keeps all it wrote (decision D101);
@@ -1024,7 +1024,14 @@ impl Runner {
         // do (decision D104), instead of ending the activation.
         let retry = RetryState::default();
         loop {
-            if let Engine::Acp(acp) = &engine
+            let Some(engine) = engines.front() else {
+                agent.messages.append(&mut prompts);
+                agent
+                    .messages
+                    .push(Message::Assistant(failed_reply("principal", "No configured executor is available".into())));
+                break;
+            };
+            if let Engine::Acp(acp) = engine
                 && activation.acp.is_none()
             {
                 let opened = self.open_session(&acp.plan, &activation, waking, open, &mut suspended_by, &handle).await;
@@ -1037,15 +1044,15 @@ impl Runner {
                         break;
                     }
                     Some(Err(error)) => {
-                        self.agent_failed(acp, &activation, &agent.config.model.reference(), &error);
+                        self.agent_failed(acp, &activation, &error);
                         if !acp.fallback {
                             prompts.extend(handle.steering.take_all());
                             agent.messages.append(&mut prompts);
                             agent.messages.push(Message::Assistant(failed_reply(&acp.plan.agent, error)));
                             break;
                         }
-                        self.go_native(&mut activation, &mut agent);
-                        engine = Engine::Native;
+                        self.advance_executor(&mut engines);
+                        continue;
                     }
                 }
             }
@@ -1081,6 +1088,8 @@ impl Runner {
                 prompts.extend(joined);
             }
             let wire = session.as_ref().map(|session| self.wire(session, &agent, &prompts)).unwrap_or_default();
+            // Native may drain newly accepted user messages after the supplied batch.
+            let supplied = prompts.len();
             let (added, ended) = {
                 let prompts = std::mem::take(&mut prompts);
                 let run = async {
@@ -1103,6 +1112,12 @@ impl Runner {
                     }
                 }
             };
+            if ended.is_none() {
+                // Only the native loop takes steering internally. The supplied batch is already
+                // accounted for, and may include a disposition nudge that is local to this turn.
+                asked
+                    .extend(added.iter().skip(supplied).filter(|message| matches!(message, Message::User(_))).cloned());
+            }
             activation.acp = session;
             drop(tx);
             reporter = logger.await.ok();
@@ -1121,7 +1136,7 @@ impl Runner {
                     }
                 }
             }
-            if let (Some((end, terminated)), Engine::Acp(acp)) = (ended, &engine) {
+            if let (Some((end, terminated)), Engine::Acp(acp)) = (ended, engine) {
                 // A turn that only fell silent left what woke it undone: the agent did not work.
                 let silent = !added.iter().any(|message| match message {
                     Message::Assistant(reply) => !reply.tool_calls().is_empty() || !reply.text().trim().is_empty(),
@@ -1129,7 +1144,8 @@ impl Runner {
                 });
                 let disposed = activation.work.lock().unwrap().disposed();
                 let failed = match &end {
-                    End::Failed(error) => Some(error.clone()),
+                    End::Failed(error) | End::Unknown(error) => Some(error.clone()),
+                    End::Unavailable(why) => Some(why.to_string()),
                     End::Done if silent && !disposed && activation.trigger.needs_disposition() => {
                         Some(format!("{} ended its turn without a word", acp.plan.agent))
                     }
@@ -1139,14 +1155,17 @@ impl Runner {
                 if let Some(error) = failed {
                     // The harness may have acted before it could report a tool.
                     let sent_prompt = activation.acp.take().is_some_and(|session| !session.fresh);
-                    self.agent_failed(acp, &activation, &agent.config.model.reference(), &error);
+                    if let End::Unavailable(reason) = end {
+                        self.account_state(&acp.plan.agent, Some(reason), engines.get(1));
+                    }
+                    self.agent_failed(acp, &activation, &error);
                     if terminated && !joined {
                         // Its last call had ended the activation: what failed is only the goodbye.
                         suspended_by = None;
                         drop_unfinished(&mut agent.messages);
                         break;
                     }
-                    if !acp.fallback {
+                    if !acp.fallback || matches!(end, End::Unknown(_)) {
                         // Failed for good, a user's signal meanwhile or not: there is no session to
                         // come back to, and the user's activation is next either way.
                         suspended_by = None;
@@ -1154,16 +1173,28 @@ impl Runner {
                         agent.messages.push(Message::Assistant(failed_reply(&acp.plan.agent, error)));
                         break;
                     }
+                    self.advance_executor(&mut engines);
+                    super::acp::readable_by_native(&mut agent.messages);
+                    // A new external session has no history of previously dispatched work. Never
+                    // rerun it there. Native can continue from the recorded tool results.
+                    let had_calls = agent.messages.iter().any(|m| matches!(m, Message::ToolResult(_)));
+                    let refused_cleanly = matches!(end, End::Unavailable(_)) && !had_calls && !disposed;
+                    if (matches!(end, End::Unavailable(_)) && !refused_cleanly)
+                        || ((disposed || had_calls || sent_prompt && !refused_cleanly)
+                            && matches!(engines.front(), Some(Engine::Acp(_))))
+                    {
+                        agent.messages.push(Message::Assistant(failed_reply("principal", error)));
+                        suspended_by = None;
+                        break;
+                    }
                     if suspended_by.is_some() {
-                        // It goes on in NyPi's own loop when it comes back.
                         activation.joined = handle.steering.take_all();
-                        self.go_native(&mut activation, &mut agent);
                         break;
                     }
                     if let Some(mut plane) = reporter.take() {
                         plane.cancel();
                     }
-                    if disposed || sent_prompt {
+                    if disposed || sent_prompt && !refused_cleanly {
                         // What it did stands: NyPi's own loop goes on from there.
                         let why = one_line(&error, 300);
                         let prompts_book = crate::prompt_book::PromptBook::new(&self.parts.paths);
@@ -1173,15 +1204,15 @@ impl Runner {
                         agent.messages.truncate(kept);
                         activation.steps.store(kept_steps, Ordering::SeqCst);
                         nudged = false;
-                        prompts = std::mem::take(&mut asked);
+                        prompts = asked.clone();
                     }
-                    self.go_native(&mut activation, &mut agent);
-                    engine = Engine::Native;
+
                     self.publish(Some(&activation));
                     continue;
                 }
                 if matches!(end, End::Done) {
                     self.agent_worked(&acp.plan.agent);
+                    self.account_state(&acp.plan.agent, None, None);
                 }
                 if terminated && suspended_by.is_some() {
                     // Already disposed of when the user's signal came: it ends, and theirs is next.
@@ -1197,12 +1228,31 @@ impl Runner {
                         crate::retry::drop_failed_reply(&mut agent);
                         // What joined meanwhile goes into the same request.
                         prompts = handle.steering.take_all();
+                        asked.extend(prompts.iter().cloned());
                         continue;
                     }
                     if let Some(notice) = retry.cancelled() {
                         self.retry_notice(&activation.id, notice);
                     }
                 }
+            }
+            // A provider error before any tool ran is safe to hand to the next executor. Never
+            // replay a native action, or a user cancellation, on a fresh harness.
+            if matches!(engine, Engine::Native)
+                && engines.len() > 1
+                && suspended_by.is_none()
+                && matches!(added.last(), Some(Message::Assistant(reply)) if reply.stop_reason == StopReason::Error)
+                && !activation.work.lock().unwrap().disposed()
+                // A fresh harness cannot see tool results, including any from before suspension.
+                && !agent.messages.iter().any(|message| matches!(message, Message::ToolResult(_)))
+            {
+                self.advance_executor(&mut engines);
+                agent.messages.truncate(kept);
+                prompts = asked.clone();
+                if let Some(mut plane) = reporter.take() {
+                    plane.cancel();
+                }
+                continue;
             }
             // What joined too late for the run goes on in the same activation.
             let left = handle.steering.take_all();
@@ -1238,6 +1288,7 @@ impl Runner {
             }
             _ => None,
         };
+        activation.engines = Some(engines);
         activation.messages = std::mem::take(&mut agent.messages);
         self.agent = Some(agent);
         *self.current.lock().unwrap() = None;

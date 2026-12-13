@@ -6,6 +6,9 @@
 //! ends in silence, each task the Principal starts begins with a clean transcript, and a steer
 //! can stop the command a worker is stuck on.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -27,6 +30,7 @@ fn runtime(home: &std::path::Path, work: &std::path::Path) -> Runtime {
 
 /// A runtime under the settings already in `home`.
 fn runtime_as_set(home: &std::path::Path, work: &std::path::Path) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -43,6 +47,7 @@ fn runtime_as_set(home: &std::path::Path, work: &std::path::Path) -> Runtime {
 
 /// A runtime under the settings already in `home`, whose worker answers with `worker`.
 fn runtime_working(home: &std::path::Path, work: &std::path::Path, worker: &FauxProvider) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -1339,6 +1344,8 @@ fn hub_restart_reconciles_spawned_tasks_queued_requests_and_held_reviews() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     review_settings(home.path());
     let paths = Paths { home: home.path().to_owned() };
+    // This recovery fixture explicitly assigns its tasks to the native worker.
+    nypi_core::config::Settings::save_global(&paths, &["tasks", "runnerOrder"], json!(["native"])).unwrap();
     let boot = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let inbound = || Trigger::Inbound { source: "fixture".into(), note: "incoming".into(), text: "Material".into() };
     let (parent, queued, decided, held_id, sibling) = boot().block_on(async {

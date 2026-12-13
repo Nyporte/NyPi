@@ -7,7 +7,7 @@
 //! through the same Inspector as a worker's. Both routes feed the activation's transcript.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +42,8 @@ const QUIET: Duration = Duration::from_secs(5 * 60);
 /// What the agent is started and spoken to as, read from the settings at the start of an activation.
 #[derive(Clone)]
 pub(super) struct Plan {
+    /// Permission fixed at activation admission for a paid review during this session.
+    pub(super) native_admitted: bool,
     pub(super) agent: String,
     pub(super) cwd: PathBuf,
     pub(super) inspector: Arc<Inspector>,
@@ -49,7 +51,7 @@ pub(super) struct Plan {
     pub(super) logs: super::journal::Logs,
     pub(super) startup: Duration,
     pub(super) transport: FabricTransport,
-    /// The agent's own model (`principal.acpModel`); what it chooses without one.
+    /// This harness's model selection on the Principal plane.
     pub(super) model: Option<String>,
     /// The Principal's slot's level (`principal.thinking`), set as far as the agent offers levels.
     pub(super) thinking: ThinkingLevel,
@@ -57,10 +59,23 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// A sign-in or quota refusal can arrive before a session exists.
+    fn observe_open_error(&self, code: Option<i64>) {
+        if let Some(reason) = crate::acp_worker::availability::rpc_refusal(code) {
+            crate::acp_worker::availability::Outages::for_home(&self.logs.paths.home).observe(
+                None,
+                &self.agent,
+                Some(reason),
+                None,
+                &self.inspector,
+            );
+        }
+    }
+
     fn wants(&self) -> SessionWants {
         SessionWants {
             model: self.model.clone(),
-            model_setting: "principal.acpModel".into(),
+            model_setting: format!("principal.runnerModels.{}", self.agent),
             thinking: Some(self.thinking),
             thinking_setting: "principal.thinking".into(),
             thinking_by_default: true,
@@ -143,7 +158,7 @@ async fn open(
                 Some(daemon) => (daemon.clone(), true),
                 None => {
                     *slot = None;
-                    let daemon = Arc::new(Daemon::start(&connector, &plan.agent, &plan.cwd).await?);
+                    let daemon = Arc::new(Daemon::start(&connector, &plan).await?);
                     *slot = Some(daemon.clone());
                     (daemon, false)
                 }
@@ -170,7 +185,8 @@ struct Daemon {
 }
 
 impl Daemon {
-    async fn start(connector: &AcpConnector, agent: &str, cwd: &Path) -> Result<Daemon, String> {
+    async fn start(connector: &AcpConnector, plan: &Plan) -> Result<Daemon, String> {
+        let (agent, cwd) = (plan.agent.as_str(), plan.cwd.as_path());
         let launch = AcpLaunch {
             codex: None,
             program: agent.into(),
@@ -187,7 +203,10 @@ impl Daemon {
                 let _ = out.send(answer.to_string());
             }
         });
-        let init = handshake(&client, agent).await?;
+        let init = handshake(&client, agent).await.map_err(|error| {
+            plan.observe_open_error(error.code);
+            error.message
+        })?;
         let capabilities = crate::attachments::PromptCapabilities::of(&init);
         Ok(Daemon { agent: agent.to_string(), client, sessions, cwd: cwd.to_owned(), capabilities })
     }
@@ -347,6 +366,10 @@ pub(super) enum End {
     Stopped,
     /// The agent failed, or may not go on. Scrubbed.
     Failed(String),
+    /// A sent prompt lost its outcome. Starting it on another executor could repeat effects.
+    Unknown(String),
+    /// Account refusal with an answered prompt. The runner checks for prior effects.
+    Unavailable(nypi_node::proto::HarnessUnavailable),
 }
 
 pub(super) struct Ended {
@@ -356,7 +379,7 @@ pub(super) struct Ended {
     pub(super) terminated: bool,
 }
 
-type Answer = AbortOnDropHandle<Result<Value, String>>;
+type Answer = AbortOnDropHandle<Result<Value, crate::acp::RequestError>>;
 
 /// One activation's session in the agent. Dropped, it is closed there.
 pub(super) struct AcpSession {
@@ -400,9 +423,10 @@ impl AcpSession {
         let relay = std::env::current_exe().ok();
         let config = bridge.endpoint.mcp_server(&server, plan.transport, relay.as_deref()).to_value();
         let params = json!({ "cwd": plan.cwd.display().to_string(), "mcpServers": [config] });
-        let opened = new_session(&daemon.client, params)
-            .await
-            .map_err(|error| format!("{} could not open a session: {}", plan.agent, error.message))?;
+        let opened = new_session(&daemon.client, params).await.map_err(|error| {
+            plan.observe_open_error(error.code);
+            format!("{} could not open a session: {}", plan.agent, error.message)
+        })?;
         let answer = opened.answer;
         let id = answer["sessionId"]
             .as_str()
@@ -429,10 +453,6 @@ impl AcpSession {
         let configured = configure(&session.daemon.client, &session.id, &plan.agent, &answer, &plan.wants()).await;
         (session.model, session.unmet) = (configured.model, configured.unmet);
         Ok(session)
-    }
-
-    pub(super) fn agent(&self) -> &str {
-        &self.daemon.agent
     }
 
     /// The agent and its model, as the board and the journal name them: `agy/<model>`.
@@ -482,6 +502,7 @@ impl AcpSession {
                 } else {
                     let agent = &self.daemon.agent;
                     let origin = ApprovalOrigin::Principal {
+                        native_admitted: self.plan.native_admitted,
                         agent: agent.clone(),
                         activation: self.plan.activation.clone(),
                         session: self.id.clone(),
@@ -544,9 +565,10 @@ impl AcpSession {
             }
         };
         let (reason, error) = match &end {
+            End::Unavailable(why) => (StopReason::Error, Some(why.to_string())),
             End::Done => (StopReason::Stop, None),
             End::Stopped => (StopReason::Aborted, None),
-            End::Failed(error) => (StopReason::Error, Some(error.clone())),
+            End::Failed(error) | End::Unknown(error) => (StopReason::Error, Some(error.clone())),
         };
         tr.close(&mut turn, reason, error, usage);
         let added = std::mem::take(&mut turn.new_messages);
@@ -605,7 +627,9 @@ impl AcpSession {
         self.fresh = false;
         let mut answer: Answer = {
             let (daemon, params) = (daemon.clone(), json!({ "sessionId": self.id, "prompt": prompt }));
-            AbortOnDropHandle::new(tokio::spawn(async move { daemon.client.request("session/prompt", params).await }))
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                daemon.client.request_with_code("session/prompt", params).await
+            }))
         };
         let mut running: Option<Running<'_>> = None;
         let mut heard = Instant::now();
@@ -615,7 +639,7 @@ impl AcpSession {
             Closed,
             Failed(String),
             Quiet,
-            Answered(Result<Value, String>),
+            Answered(Result<Value, crate::acp::RequestError>),
         }
         let ended = loop {
             tokio::select! {
@@ -647,7 +671,7 @@ impl AcpSession {
                     break Break::Quiet;
                 }
                 done = &mut answer => {
-                    break Break::Answered(done.unwrap_or_else(|error| Err(format!("the prompt was lost: {error}"))));
+                    break Break::Answered(done.unwrap_or_else(|error| Err(crate::acp::RequestError::ended(format!("the prompt was lost: {error}")))));
                 }
             }
         };
@@ -686,7 +710,7 @@ impl AcpSession {
                 if tokio::time::timeout(CANCEL_GRACE, &mut answer).await.is_err() {
                     daemon.client.terminate();
                 }
-                (scrubbed(format!("{} said nothing for {} s", daemon.agent, QUIET.as_secs())), Usage::default())
+                (End::Unknown(format!("{} said nothing for {} s", daemon.agent, QUIET.as_secs())), Usage::default())
             }
             Break::Failed(why) => (scrubbed(why), Usage::default()),
             Break::Closed => {
@@ -700,11 +724,24 @@ impl AcpSession {
                 };
                 (late.map_or(End::Done, scrubbed), usage)
             }
-            Break::Answered(Err(error)) => (scrubbed(late.unwrap_or(error)), Usage::default()),
+            Break::Answered(Err(error)) => {
+                if late.is_none()
+                    && let Some(reason) = crate::acp_worker::availability::rpc_refusal(error.code)
+                {
+                    return (End::Unavailable(reason), Usage::default());
+                }
+                let why = self.scrubber.scrub(&late.unwrap_or(error.message));
+                let end = match error.dispatch {
+                    crate::acp::Dispatch::DispatchedOutcomeUnknown => End::Unknown(why),
+                    _ => End::Failed(why),
+                };
+                (end, Usage::default())
+            }
             Break::Answered(Ok(answer)) => {
                 let usage = usage_of(&answer["usage"]);
                 let end = match crate::acp::TurnStop::read(&answer) {
                     _ if late.is_some() => scrubbed(late.unwrap_or_default()),
+                    _ if let Some(why) = tr.refusal(&answer) => End::Unavailable(why),
                     crate::acp::TurnStop::EndTurn => End::Done,
                     _ => scrubbed(format!("{} ended its turn early ({})", daemon.agent, answer["stopReason"])),
                 };

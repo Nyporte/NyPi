@@ -4,6 +4,9 @@
 //! secret that JSON text would escape included, and the tools that write what a later prompt
 //! reads (memory, the self prompt, goals) or send it on (`http_request`) refuse a raw one.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
@@ -127,6 +130,7 @@ async fn secrets_are_kept_out_of_results_the_session_and_the_audit_log() {
 }
 
 fn runtime_at(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+    native::enable(home, &["tasks"]);
     Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

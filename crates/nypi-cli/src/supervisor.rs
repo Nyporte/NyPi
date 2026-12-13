@@ -775,14 +775,13 @@ fn principal_busy(saved: Option<&nypi_core::principal::SavedStatus>) -> bool {
 
 /// Whether this machine is idle enough to be updated unasked: no activation of the Principal,
 /// no task running, no call or coding harness under way on its node.
-fn idle(paths: &Paths) -> bool {
-    let principal = principal_busy(nypi_core::principal::saved_status(paths).as_ref());
-    let tasks_running = ledger::Ledger::new(paths.ledger())
-        .load()
-        .values()
-        .any(|task| task.state == ledger::TaskState::Running && process_alive(task.pid));
-    let calls = crate::node::running(paths).map_or(0, |status| status.running);
-    !principal && !tasks_running && calls == 0
+pub(super) fn idle(paths: &Paths) -> bool {
+    // A failed read leaves work unaccounted for. Only three successful idle observations allow the swap.
+    nypi_core::principal::try_saved_status(paths).is_ok_and(|saved| !principal_busy(saved.as_ref()))
+        && ledger::Ledger::new(paths.ledger()).try_snapshot().is_ok_and(|tasks| {
+            !tasks.values().any(|task| task.state == ledger::TaskState::Running && process_alive(task.pid))
+        })
+        && crate::node::try_running(paths).is_ok_and(|node| node.is_none_or(|status| status.running == 0))
 }
 
 /// How long one background check may take, its download included, before it is given up.

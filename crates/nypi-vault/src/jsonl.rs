@@ -234,7 +234,7 @@ impl Position {
     pub fn advance(&mut self, path: &Path) -> io::Result<Appended> {
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if crate::home::missing_entry(path, &error) => {
                 let change = if self.file.is_none() { FileChange::Missing } else { FileChange::Removed };
                 *self = Self::default();
                 return Ok(Appended { change, lines: Vec::new(), partial_tail: false });
@@ -346,11 +346,14 @@ pub struct Folded<S> {
 
 impl<S: LogFold> Folded<S> {
     pub fn shared(path: &Path) -> Self {
-        let path = canonical(path);
+        // Use the resolved path for sharing, but open the path the caller named on every read.
+        // Keeping only its old target hides a disconnection or a later remount.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let key = (TypeId::of::<S>(), canonical(&path));
         let mut table = FOLDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let folds = table.get_or_insert_with(Folds::default);
         folds.clock += 1;
-        let (clock, key) = (folds.clock, (TypeId::of::<S>(), path.clone()));
+        let clock = folds.clock;
         let made = !folds.entries.contains_key(&key);
         let (entry, used) = folds
             .entries
@@ -393,10 +396,21 @@ impl<S: LogFold> Folded<S> {
     /// `decide` returns the events and what the caller gets back; it must not come back to this
     /// log.
     pub fn append_with<E: serde::Serialize, R>(&self, decide: impl FnOnce(&S) -> (Vec<E>, R)) -> std::io::Result<R> {
-        let lock = write_lock(&self.path);
+        // Choose one reachable destination for the entire decision and append, even if the
+        // visible link is changed concurrently. Only a genuinely absent journal can start empty.
+        let target = match std::fs::canonicalize(&self.path) {
+            Ok(target) => target,
+            Err(error) if crate::home::missing_entry(&self.path, &error) => canonical(&self.path),
+            Err(error) => return Err(error),
+        };
+        let lock = write_lock(&target);
         let _held = hold(&lock);
-        let (events, out) = self.read(decide)?;
-        append_unlocked(&self.path, &events, true)?;
+        let (events, out) = {
+            let mut fold = self.fold();
+            fold.refresh(&target)?;
+            decide(&fold.state)
+        };
+        append_unlocked(&target, &events, true)?;
         Ok(out)
     }
 }
@@ -551,6 +565,44 @@ mod tests {
         let all = lines(&Folded::<Lines>::shared(&path));
         let numbers: Vec<usize> = all.iter().map(|(_, line)| line.parse().unwrap()).collect();
         assert_eq!(numbers, (0..200).collect::<Vec<_>>(), "no two writers decided from the same state");
+    }
+
+    /// A disconnected volume must not erase a cursor or authorize creating a replacement journal.
+    #[test]
+    fn disconnected_journal_links_preserve_the_cursor_until_storage_returns() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("mounted");
+        let parked = dir.path().join("disconnected");
+        std::fs::create_dir(&volume).unwrap();
+        let link = dir.path().join("records");
+        symlink(&volume, &link).unwrap();
+        let journal = link.join("log");
+        let target = volume.join("log");
+        let mut position = Position::default();
+        assert_eq!(position.advance(&journal).unwrap().change, FileChange::Missing);
+        write(&target, b"one\n");
+        let fold = Folded::<Lines>::shared(&journal);
+        assert_eq!(position.advance(&journal).unwrap().lines, b"one\n");
+        assert_eq!(lines(&fold).len(), 1);
+        let before = position.clone();
+        std::fs::rename(&volume, &parked).unwrap();
+        assert!(position.advance(&journal).is_err());
+        assert_eq!(position, before);
+        assert!(fold.read(|_| ()).is_err());
+        std::fs::rename(&parked, &volume).unwrap();
+
+        // Break only the journal link. A conditional append must leave its target absent.
+        let saved = volume.join("saved");
+        std::fs::rename(&target, &saved).unwrap();
+        symlink(&parked, &target).unwrap();
+        assert!(fold.append_with::<u8, ()>(|_| panic!("disconnected journal")).is_err());
+        assert!(!parked.exists());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::rename(&saved, &target).unwrap();
+        write(&target, b"two\n");
+        assert_eq!(position.advance(&journal).unwrap().lines, b"two\n");
+        assert_eq!(lines(&fold), [(0, "one".into()), (1, "two".into())]);
     }
 
     /// Losing access after a successful read preserves the cursor and fold. A writer whose

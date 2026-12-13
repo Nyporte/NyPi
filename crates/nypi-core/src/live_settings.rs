@@ -228,6 +228,7 @@ struct State {
 }
 
 pub struct LiveSettings {
+    pub(crate) outages: Arc<crate::acp_worker::availability::Outages>,
     paths: Paths,
     cwd: PathBuf,
     state: Mutex<State>,
@@ -240,6 +241,7 @@ impl LiveSettings {
         let value = serde_json::to_value(settings).unwrap_or(Value::Null);
         let started = followed().map(|key| (key, value_at(&value, key).clone())).collect();
         LiveSettings {
+            outages: crate::acp_worker::availability::Outages::for_home(&paths.home),
             paths: paths.clone(),
             cwd: cwd.to_path_buf(),
             state: Mutex::new(State {
@@ -328,6 +330,27 @@ impl LiveSettings {
         Resolution::Unnamed
     }
 
+    /// Resolve the model a plane would use, honoring the runtime's initial flag or session choice
+    /// until the work setting changes. Used both at a turn and when an interface asks what will run.
+    pub(crate) fn target(
+        &self,
+        slot: SlotId,
+        models: &nypi_ai::models::ModelRegistry,
+        work: &str,
+    ) -> Option<Result<nypi_ai::Model, (SlotId, String)>> {
+        let resolved = self.resolve(slot, models);
+        let by_work = match &resolved {
+            Resolution::Model { by, .. } | Resolution::Unknown { by, .. } => *by == SlotId::Work,
+            Resolution::Unnamed => true,
+        };
+        match resolved {
+            _ if by_work && self.changed(SlotId::Work.key()).is_none() => models.find(work).cloned().map(Ok),
+            Resolution::Model { model, .. } => Some(Ok(*model)),
+            Resolution::Unknown { by, reference } => Some(Err((by, reference))),
+            Resolution::Unnamed => models.find(work).cloned().map(Ok),
+        }
+    }
+
     /// `resolve`, with the key the home has for the model; None when no setting names a model
     /// NyPi knows.
     pub fn pick(
@@ -405,7 +428,7 @@ pub fn set_thinking_setting(settings: &mut Settings, slot: SlotId, text: String)
 
 /// What one plane has taken from `LiveSettings`, so it takes each change once: a model the user
 /// then picks another way (`/model` in the terminal) is not put back at the next turn.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LiveCursor {
     seen: BTreeMap<String, Value>,
 }
@@ -471,19 +494,7 @@ impl SlotLive {
     /// the process started, the model is the runtime's own (`work`): what it started on may be
     /// a flag's, a session's, or the first model with a key, and none of those is in the files.
     pub fn follow(&mut self, config: &mut nypi_agent::AgentConfig, auth: &Path) -> Option<String> {
-        let resolved = self.settings.resolve(self.slot, &self.models);
-        let by_work = match &resolved {
-            Resolution::Model { by, .. } | Resolution::Unknown { by, .. } => *by == SlotId::Work,
-            Resolution::Unnamed => true,
-        };
-        let target = match resolved {
-            _ if by_work && self.settings.changed(SlotId::Work.key()).is_none() => {
-                self.models.find(&self.work).cloned().map(Ok)
-            }
-            Resolution::Model { model, .. } => Some(Ok(*model)),
-            Resolution::Unknown { by, reference } => Some(Err((by, reference))),
-            Resolution::Unnamed => self.models.find(&self.work).cloned().map(Ok),
-        };
+        let target = self.settings.target(self.slot, &self.models, &self.work);
         let reference = match &target {
             Some(Ok(model)) => model.reference(),
             Some(Err((_, reference))) => reference.clone(),

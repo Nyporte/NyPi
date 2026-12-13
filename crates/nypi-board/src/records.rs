@@ -228,13 +228,41 @@ fn device_card(
                     enabled: p.enabled,
                     model: p.model.clone(),
                     thinking: p.thinking.clone(),
-                    fallback: p.fallback,
                     checked_at: p.checked_at.clone(),
                     signed_in: p.signed_in,
+                    unavailable: p.unavailable.map(unavailable),
                     passed: p.passed,
                 }),
             })
             .collect(),
+    }
+}
+
+/// Reconcile account evidence separately from a diagnostic that may never have reached the service.
+fn observed_accounts(
+    paths: &nypi_core::config::Paths,
+    device: Option<&str>,
+    peer_key: Option<&str>,
+    report: &mut nypi_node::proto::Report,
+) {
+    for harness in &mut report.harnesses {
+        let Some(profile) = &mut harness.profile else { continue };
+        let Some(check) = nypi_core::acp_worker::HarnessCheck::for_peer(&paths.home, device, peer_key, &harness.name)
+        else {
+            continue;
+        };
+        if check.at_or_after(profile.account_time()).is_some() {
+            profile.signed_in = check.signed_in;
+            profile.unavailable = check.unavailable;
+            profile.account_checked_at = Some(check.at.clone());
+        }
+        // An equally dated device diagnostic can cover additional checks beyond the account.
+        if profile.checked_at.as_deref() != Some(check.at.as_str())
+            && check.at_or_after(profile.checked_at.as_deref()).is_some()
+        {
+            profile.checked_at = Some(check.at);
+            profile.passed = Some(check.passed);
+        }
     }
 }
 
@@ -255,6 +283,9 @@ pub fn fleet(paths: &nypi_core::config::Paths, now: DateTime<Utc>) -> Vec<Device
             }
         });
     }
+    for (name, known) in &mut register {
+        observed_accounts(paths, Some(name), known.peer_key.as_deref(), &mut known.report);
+    }
     let mut cards = devices(&register, &peers, alive);
     if alive {
         for link in nypi_hub::daemon::links_up(paths) {
@@ -266,8 +297,9 @@ pub fn fleet(paths: &nypi_core::config::Paths, now: DateTime<Utc>) -> Vec<Device
         }
     }
     if let Some(beat) = beat
-        && let Some(report) = beat.local
+        && let Some(mut report) = beat.local
     {
+        observed_accounts(paths, None, None, &mut report);
         let mut local = device_card(&report.identity.name, &report, alive, beat.started, Some(beat.beat));
         local.role = nypi_board_proto::DeviceRole::Hub;
         local.hub_pid = Some(beat.pid);
@@ -503,6 +535,16 @@ pub(super) fn standing(standing: Standing) -> TaskStanding {
         Standing::Recorded(TaskState::Done) => TaskStanding::Done,
         Standing::Recorded(TaskState::Failed) => TaskStanding::Failed,
         Standing::Recorded(TaskState::Cancelled) => TaskStanding::Cancelled,
+    }
+}
+
+/// Translate a device's typed account observation to the board wire.
+pub(crate) fn unavailable(reason: nypi_node::proto::HarnessUnavailable) -> nypi_board_proto::HarnessUnavailable {
+    use nypi_node::proto::HarnessUnavailable::*;
+    match reason {
+        Quota => nypi_board_proto::HarnessUnavailable::Quota,
+        RateLimited => nypi_board_proto::HarnessUnavailable::RateLimited,
+        SignedOut => nypi_board_proto::HarnessUnavailable::SignedOut,
     }
 }
 
@@ -803,7 +845,7 @@ mod tests {
         };
         let register = BTreeMap::from([(
             "mini".to_string(),
-            nypi_hub::nodes::Known { report, heartbeat: None, connected: true, since: at(3) },
+            nypi_hub::nodes::Known { peer_key: None, report, heartbeat: None, connected: true, since: at(3) },
         )]);
         use nypi_mesh::pairing::{Peer, PeerKind, Trust};
         let peer =

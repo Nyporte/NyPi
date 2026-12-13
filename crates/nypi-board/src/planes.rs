@@ -21,9 +21,9 @@ use nypi_core::read_model::activations::{self, Act};
 use nypi_core::read_model::traces::Store;
 use nypi_core::read_model::{Inputs, ReadCache, economics};
 use nypi_vault::secrets::SecretScrubber;
-use nypi_vault::vault::{ATTACHMENTS, LAYOUT, NoteFile, Vault, VaultError};
+use nypi_vault::vault::{ATTACHMENTS, LAYOUT, NoteFile, Vault};
 
-use super::failure::ReadError;
+use super::failure::{ReadError, optional_vault_read};
 
 /// Turns `/api/chat` sends at most.
 pub const CHAT_TURNS: usize = 200;
@@ -117,7 +117,7 @@ pub(super) fn principal_card(
         suspended: status.suspended.iter().map(|view| card_of(reads, paths, view)).collect(),
         queued: status.queued.iter().map(|view| card_of(reads, paths, view)).collect(),
         decisions_today: activations::decisions_since(paths, start.timestamp_millis()) as u32,
-        cost_today: spends.iter().map(|spend| spend.usage.cost).sum(),
+        cost_today: spends.ok().map(|calls| calls.iter().map(|call| call.usage.cost).sum()),
         live: None,
     }
 }
@@ -134,7 +134,7 @@ fn chat_view_reading(reads: &ReadCache, paths: &Paths, limit: usize, inputs: &mu
     inputs.read(paths.chat_turns());
     let acknowledged = super::acknowledged_file(paths);
     inputs.read(acknowledged);
-    let dismissed: std::collections::HashSet<_> = super::read_acknowledged(paths)?.into_iter().collect();
+    let dismissed = super::acknowledged_keys(reads, paths)?;
     inputs.read(paths.ledger());
     let ledger = nypi_core::ledger::Ledger::new(paths.ledger()).try_snapshot()?;
     // Read only: a board with no vault yet does not make one.
@@ -337,7 +337,10 @@ pub(super) fn chat_turn(turn: &nypi_core::chat::TurnRecord) -> ChatTurn {
         parent_turn_id: turn.parent_turn_id.clone(),
         ttft_ms: turn.ttft_ms,
         focus: turn.focus.as_ref().map(wire_focus),
-        input: turn.input.as_ref().map(|i| nypi_board_proto::UserInput { reply_to: i.reply_to.clone() }),
+        input: turn
+            .input
+            .as_ref()
+            .map(|i| nypi_board_proto::UserInput { reply_to: i.reply_to.clone(), pending: i.pending }),
         user_text: turn.user_text.clone(),
         user_attachments: turn
             .user_attachments
@@ -649,30 +652,25 @@ pub fn vault_view(paths: &Paths) -> Result<VaultView, ReadError> {
         goals.push(goal_card(paths, &goal, &ledger.for_goal(&goal.id)?));
     }
     goals.sort_by_key(|goal| goal.done);
-    let vault = match Vault::open_existing(&paths.vault()) {
-        Ok(vault) => Some(vault),
-        Err(VaultError::NotFound(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
+    let vault = optional_vault_read(Vault::open_existing(&paths.vault()))?;
     let folders = LAYOUT
         .iter()
         .filter(|folder| **folder != ATTACHMENTS)
         .map(|folder| {
-            let notes = vault.as_ref().map(|vault| vault.note_files(folder)).unwrap_or_default();
+            let notes = match &vault {
+                Some(vault) => optional_vault_read(vault.try_note_files(folder))?.unwrap_or_default(),
+                None => Vec::new(),
+            };
             let notes = listed(notes).into_iter().map(super::records::vault_note).collect();
-            VaultFolder { name: folder.to_string(), notes }
+            Ok(VaultFolder { name: folder.to_string(), notes })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ReadError>>()?;
     Ok(VaultView { goals, folders })
 }
 
 /// Search every indexed note, including custom folders and files outside the browse window.
 pub fn search_vault(reads: &ReadCache, paths: &Paths, query: &str) -> Result<Vec<VaultFolder>, ReadError> {
-    let vault = match Vault::open_existing(&paths.vault()) {
-        Ok(vault) => vault,
-        Err(VaultError::NotFound(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let Some(vault) = optional_vault_read(Vault::open_existing(&paths.vault()))? else { return Ok(Vec::new()) };
     // Hold one connection for this reader. Refresh reconciles Markdown written by other tools.
     let shared = reads
         .view(&paths.home, "vault-index", "", |_| {

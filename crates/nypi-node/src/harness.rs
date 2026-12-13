@@ -105,20 +105,33 @@ pub type FabricReply = (String, Option<Value>, Option<FabricError>);
 pub enum AcpInput {
     Hosted(mpsc::Receiver<AcpIncoming>),
     Registered(mpsc::UnboundedReceiver<AcpIncoming>),
+    /// A registered stream whose hosting machine the hub authenticated at session open.
+    Paired {
+        key: String,
+        input: mpsc::UnboundedReceiver<AcpIncoming>,
+    },
 }
 
 impl AcpInput {
+    /// The hub supplies the fingerprint out of band; the harness cannot write this field.
+    pub fn peer_key(&self) -> Option<&str> {
+        match self {
+            Self::Paired { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<AcpIncoming> {
         match self {
             Self::Hosted(input) => input.recv().await,
-            Self::Registered(input) => input.recv().await,
+            Self::Registered(input) | Self::Paired { input, .. } => input.recv().await,
         }
     }
 
     pub fn try_recv(&mut self) -> Result<AcpIncoming, mpsc::error::TryRecvError> {
         match self {
             Self::Hosted(input) => input.try_recv(),
-            Self::Registered(input) => input.try_recv(),
+            Self::Registered(input) | Self::Paired { input, .. } => input.try_recv(),
         }
     }
 }

@@ -4,6 +4,9 @@
 //! (or, for a `direct` task, its delivery), and the turn that tells the user all carry the
 //! turn's id, and the read model puts them in one trace by those ids alone.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +22,7 @@ use nypi_core::runtime::{Runtime, RuntimeOptions, SessionMode};
 use serde_json::json;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, worker: &FauxProvider) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

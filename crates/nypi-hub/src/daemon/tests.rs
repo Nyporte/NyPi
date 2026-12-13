@@ -9,6 +9,18 @@ use nypi_core::runtime::{RuntimeOptions, SessionMode};
 use super::*;
 use tokio::io::AsyncBufReadExt;
 
+/// These offline harnesses deliberately assign their scripts to the two native planes.
+pub(crate) fn native_planes(home: &Path) {
+    for plane in ["tasks", "principal"] {
+        nypi_core::config::Settings::save_global(
+            &Paths { home: home.into() },
+            &[plane, "runnerOrder"],
+            serde_json::json!(["native"]),
+        )
+        .unwrap();
+    }
+}
+
 pub(crate) fn runtime(home: &Path, work: &Path, faux: &FauxProvider) -> Runtime {
     runtime_on(home, work, faux, None)
 }
@@ -26,6 +38,7 @@ pub(crate) fn runtime_at(
     pulses: Option<PulseBus>,
     place: Option<nypi_core::place::Remote>,
 ) -> Runtime {
+    native_planes(home);
     Runtime::new(RuntimeOptions {
         pulses,
         place,
@@ -48,6 +61,41 @@ pub(crate) fn primary(runtime: Runtime) -> Arc<PrimaryStream> {
     PrimaryStream::new(runtime, &Outlets::default())
 }
 
+/// A channel port whose input can be observed before any runtime is allowed to handle it.
+pub(crate) fn paused_input(
+    mut port: super::Port,
+) -> (
+    super::Port,
+    tokio::sync::mpsc::UnboundedSender<crate::shell::Input>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::shell::Input>,
+) {
+    let (commands, queue) = tokio::sync::mpsc::unbounded_channel();
+    port.commands = commands.downgrade();
+    (port, commands, queue)
+}
+
+/// Release an intercepted delivery, with its original receipt, to the hub shell.
+pub(crate) fn resume_input(port: &super::Port, input: crate::shell::Input) {
+    port.commands.upgrade().unwrap().send(input).unwrap();
+}
+
+/// Ask the real Inspector about a harmless echo without running any subprocess. Return its denial.
+pub(crate) fn harmless_approval(inspector: Arc<nypi_core::inspector::Inspector>) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let arguments = json!({ "command": "echo would git push" });
+        let call = nypi_ai::ToolCall {
+            id: "check".into(),
+            name: "bash".into(),
+            arguments: arguments.clone(),
+            arguments_error: None,
+        };
+        inspector
+            .before_tool_call_as(&nypi_core::guardian::ApprovalOrigin::Nypi, &call, &arguments, None)
+            .await
+            .is_some()
+    })
+}
+
 /// A notifier with no way out but the hub's channels, of which there are none.
 pub(crate) fn nowhere(paths: &Paths) -> Notifier {
     Notifier::of_outlets(paths, Outlets::default())
@@ -59,6 +107,7 @@ pub(crate) fn typed(record: Value) -> Outgoing {
 }
 
 pub(crate) fn routed(home: &Path, work: &Path, faux: &FauxProvider, nodes: &Arc<crate::nodes::Nodes>) -> Runtime {
+    native_planes(home);
     Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -78,6 +127,52 @@ pub(crate) fn routed(home: &Path, work: &Path, faux: &FauxProvider, nodes: &Arc<
 /// the device's to offer (decision D110): the hub names NyPi's own worker, so no test starts a
 /// real agent wherever it runs.
 pub(crate) const ON_THE_NATIVE_WORKER: &str = r#"{ "sandbox": "off", "tasks": { "defaultRunner": "native" } }"#;
+
+/// A connection previews only the edits the worker's next turn would consume. It never consumes
+/// them for the worker and an unknown reference cannot replace the last actual selection.
+#[tokio::test]
+async fn a_reconnected_terminal_describes_the_next_models_without_consuming_a_change() {
+    use nypi_ai::ThinkingLevel::{High, Off};
+
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths { home: home.path().into() };
+    let save = |key: &[&str], value: &str| nypi_core::config::Settings::save_global(&paths, key, json!(value)).unwrap();
+    // The runtime helper supplies an explicit startup model, even when the file names another.
+    save(&["defaultModel"], "fixture/unavailable-at-startup");
+    let mut runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+    runtime.agent.config.api_key = Some("fixture-only".into());
+    let mut alternate = faux_model();
+    alternate.provider = "offline-greeting-fixture".into();
+    alternate.reasoning = true;
+    let alternate_id = alternate.reference();
+    runtime.registry.add(alternate);
+    let hub = Hub::new(Hello::default(), &mut runtime, false);
+    let first = hub.hello();
+    assert_eq!((first.model(), first.chat.as_deref(), first.has_key), ("faux/faux-1", Some("faux/faux-1"), true));
+
+    save(&["defaultModel"], &alternate_id);
+    save(&["defaultThinking"], "high");
+    let changed = hub.hello();
+    assert_eq!(changed.model(), alternate_id);
+    assert_eq!(changed.thinking.as_deref(), Some("high"));
+    assert!(!changed.has_key);
+    assert_eq!(runtime.model().reference(), "faux/faux-1");
+    let (events, _receiver) = mpsc::unbounded_channel();
+    runtime.refresh_live(&events).unwrap();
+    assert_eq!((runtime.model().reference(), runtime.thinking()), (alternate_id.clone(), High));
+
+    // A later terminal selection wins over file edits that this runtime has already applied.
+    runtime.set_model("faux/faux-1").unwrap();
+    assert_eq!(hub.hello().model(), "faux/faux-1");
+    assert_eq!(runtime.thinking(), Off);
+    save(&["defaultModel"], "missing/worker");
+    save(&["chat", "model"], "missing/chat");
+    assert_eq!(hub.hello().model(), runtime.model().reference());
+    assert_eq!(hub.hello().chat.as_deref(), Some("faux/faux-1"));
+    // A job reports no conversation plane.
+    let mut job = runtime_on(home.path(), work.path(), &FauxProvider::new(vec![]), None);
+    assert!(Hub::new(Hello::default(), &mut job, true).hello().chat.is_none());
+}
 
 /// Which plane of a conversation asks the scripted model. A thread started as the hub starts it
 /// gives all three the runtime's one model (decision D152), so they are told apart by what each
@@ -570,8 +665,7 @@ async fn a_message_is_answered_by_chat_whatever_the_settings_name() {
 async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_not() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub =
-        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
+    let hub = Hub::new(Hello::default(), &mut runtime(home.path(), work.path(), &FauxProvider::new(vec![])), false);
     let (out, records) = mpsc::unbounded_channel();
     let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
     let mut watching = hub.lines.subscribe();
@@ -624,8 +718,7 @@ async fn a_chat_reply_nobody_saw_reaches_the_user_and_one_followed_by_work_does_
 async fn with_nobody_attached_results_and_questions_go_to_the_user() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub =
-        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
+    let hub = Hub::new(Hello::default(), &mut runtime(home.path(), work.path(), &FauxProvider::new(vec![])), false);
     let (out, records) = mpsc::unbounded_channel();
     let pumping = tokio::spawn(pump(hub.clone(), records, Teller::new(paths.clone(), nowhere(&paths)), None));
     let mut watching = hub.lines.subscribe();
@@ -675,8 +768,7 @@ async fn with_nobody_attached_results_and_questions_go_to_the_user() {
 async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    let hub =
-        Hub::new(Hello::default(), runtime(home.path(), work.path(), &FauxProvider::new(vec![])).inspector(), false);
+    let hub = Hub::new(Hello::default(), &mut runtime(home.path(), work.path(), &FauxProvider::new(vec![])), false);
     let mut teller = Teller::new(paths.clone(), nowhere(&paths));
     teller.notify.stall_seconds = 600;
     teller.notify.approval_seconds = 60;
@@ -712,19 +804,44 @@ async fn a_run_gone_quiet_and_a_question_nobody_answers_reach_the_owner() {
             ..Default::default()
         },
         since: Instant::now() - since,
-        escalated: false,
+        next_reminder: Some(Instant::now() - since + Duration::from_secs(60)),
+        presented_by: Vec::new(),
     };
     hub.approvals.lock().unwrap().insert("approval-1".into(), ask(Duration::from_secs(5)));
     watch(&hub, &teller, None).await;
-    assert!(!hub.approvals.lock().unwrap()["approval-1"].escalated, "not yet");
+    assert!(hub.approvals.lock().unwrap()["approval-1"].next_reminder.unwrap() > Instant::now(), "not yet");
     hub.approvals.lock().unwrap().insert("approval-1".into(), ask(Duration::from_secs(61)));
     // A channel with the owner on it has put the question to them already.
-    hub.approvers.store(1, Ordering::SeqCst);
+    let port = Port { hub: hub.clone(), commands: teller.commands.clone() };
+    let paired = port.joined("telegram", true);
+    // An online receiver can fail its Bot API send. Only the question actually shown is covered.
+    let mut missed = ask(Duration::from_secs(61));
+    missed.asked.id = "missed".into();
+    hub.approvals.lock().unwrap().insert(missed.asked.id.clone(), missed);
+    paired.presented("approval-1");
+    let receiving = port.joined("telegram", false);
+    assert_eq!(port.hello().channels, ["telegram"]);
     watch(&hub, &teller, None).await;
-    assert!(!hub.approvals.lock().unwrap()["approval-1"].escalated);
-    hub.approvers.store(0, Ordering::SeqCst);
+    assert!(hub.approvals.lock().unwrap()["approval-1"].next_reminder.unwrap() < Instant::now());
+    assert!(
+        hub.approvals.lock().unwrap()["missed"].next_reminder.unwrap() > Instant::now(),
+        "with no outlet accepting it the reminder stays owed"
+    );
+    drop(paired);
+    // The other instance still receives messages but cannot hold back the unanswered question.
+    assert_eq!(port.hello().channels, ["telegram"]);
+    let mut settings = nypi_core::config::Settings::default();
+    settings.notify.channels = vec![nypi_core::config::NotifyChannel::Desktop];
+    teller.notifier = Notifier::build(&settings, &paths, home.path(), false);
+    // A missed attempt must not hold back another pending question when an outlet recovers.
     watch(&hub, &teller, None).await;
-    assert!(hub.approvals.lock().unwrap()["approval-1"].escalated);
+    assert!(hub.approvals.lock().unwrap()["approval-1"].next_reminder.is_none());
+    // Move the retry into the past instead of sleeping through a real watcher interval.
+    hub.approvals.lock().unwrap().get_mut("missed").unwrap().next_reminder = Some(Instant::now());
+    watch(&hub, &teller, None).await;
+    assert!(hub.approvals.lock().unwrap().remove("missed").unwrap().next_reminder.is_none());
+    drop(receiving);
+    assert!(port.hello().channels.is_empty());
 
     // Whoever answers, the question stops waiting for everyone.
     let (out, records) = mpsc::unbounded_channel();

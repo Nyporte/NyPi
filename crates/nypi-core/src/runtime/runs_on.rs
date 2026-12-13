@@ -9,6 +9,108 @@ use std::sync::{Arc, Mutex};
 
 use nypi_ai::ThinkingLevel;
 
+/// The basis of a native worker's next selection, including file edits this runtime already saw.
+/// Only credential presence leaves the runtime.
+#[derive(Clone)]
+struct WorkChoice {
+    model: String,
+    level: ThinkingLevel,
+    has_key: bool,
+    default_thinking: Option<ThinkingLevel>,
+    cursor: crate::live_settings::LiveCursor,
+}
+
+impl WorkChoice {
+    fn observed(runtime: &super::Runtime) -> Self {
+        Self {
+            model: runtime.model().reference(),
+            level: runtime.thinking(),
+            has_key: runtime.has_api_key(),
+            default_thinking: ThinkingLevel::parse(&runtime.settings.default_thinking),
+            cursor: runtime.live_cursor.clone(),
+        }
+    }
+}
+
+/// A connection can describe the next selection without borrowing a running agent or consuming its edits.
+#[derive(Clone)]
+pub struct ThreadModels {
+    live: Arc<crate::live_settings::LiveSettings>,
+    registry: nypi_ai::models::ModelRegistry,
+    auth: std::path::PathBuf,
+    initial_work: String,
+    follows_work: bool,
+    work: Arc<Mutex<WorkChoice>>,
+    chat: Option<Arc<Mutex<String>>>,
+}
+
+impl super::Runtime {
+    /// Let an interface follow this runtime's actual choices and the settings pending for its next run.
+    pub fn observe_thread_models(&mut self, conversation: bool) -> ThreadModels {
+        if let Some(view) = &self.thread_models {
+            return view.clone();
+        }
+        let view = ThreadModels {
+            live: self.live_settings(),
+            registry: self.registry.clone(),
+            auth: self.paths.auth(),
+            initial_work: self.model().reference(),
+            follows_work: self.follows_work_settings(),
+            work: Arc::new(Mutex::new(WorkChoice::observed(self))),
+            chat: conversation.then(|| Arc::new(Mutex::new(crate::chat::model_for(self).reference()))),
+        };
+        self.thread_models = Some(view.clone());
+        view
+    }
+}
+
+impl ThreadModels {
+    /// Called when the owning runtime consumes a file edit or changes model, level or session.
+    pub(super) fn observe_work(&self, runtime: &super::Runtime) {
+        *self.work.lock().unwrap() = WorkChoice::observed(runtime);
+    }
+
+    /// Only Chat knows which previous model it kept after a bad setting.
+    pub(crate) fn observe_chat(&self, reference: String) {
+        if let Some(chat) = &self.chat {
+            *chat.lock().unwrap() = reference;
+        }
+    }
+
+    /// The native work model, its effective thinking level, and whether its credential is available.
+    pub fn work(&self) -> (String, ThinkingLevel, bool) {
+        let mut work = self.work.lock().unwrap().clone();
+        if self.follows_work {
+            let reference = work.cursor.model(&self.live, crate::live_settings::SlotId::Work.key()).flatten();
+            let thinking = work.cursor.thinking(&self.live, "defaultThinking");
+            // A known new model follows the runtime's switch rules. An unknown one leaves the selection intact.
+            if let Some(reference) = reference.filter(|name| name != &work.model)
+                && let Some(model) = self.registry.find(&reference)
+            {
+                work.has_key = nypi_ai::auth::resolve_model_key(model, &self.auth).is_some();
+                work.level = model.clamp_thinking(work.default_thinking.unwrap_or(work.level));
+                work.model = model.reference();
+            }
+            if let Some(level) = thinking
+                && let Some(model) = self.registry.find(&work.model)
+            {
+                work.level = model.clamp_thinking(level);
+            }
+        }
+        (work.model, work.level, work.has_key)
+    }
+
+    /// The next Chat model uses the same slot target as the turn, with its last actual model on error.
+    pub fn chat(&self) -> Option<String> {
+        let chat = self.chat.as_ref()?;
+        let target = self.live.target(crate::live_settings::SlotId::Chat, &self.registry, &self.initial_work);
+        Some(match target {
+            Some(Ok(model)) => model.reference(),
+            _ => chat.lock().unwrap().clone(),
+        })
+    }
+}
+
 /// A copy is the same cell: what the runtime sets, every holder reads.
 #[derive(Clone, Default)]
 pub struct RunsOn(Arc<Mutex<Carrier>>);
@@ -34,6 +136,22 @@ impl RunsOn {
     /// its session names it only once open.
     pub(crate) fn acp(&self, worker: Arc<crate::acp_worker::AcpWorker>) {
         *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Carrier::Acp(worker);
+    }
+
+    /// The actual driver, including a switch during a pool task's first round.
+    pub(crate) fn executor(&self) -> crate::config::WorkerRunner {
+        match &*self.0.lock().unwrap() {
+            Carrier::Acp(worker) => crate::config::WorkerRunner::Acp(worker.agent().into()),
+            _ => crate::config::WorkerRunner::Native,
+        }
+    }
+
+    /// The host on which this runtime's current coding agent actually opened its session.
+    pub(crate) fn remote_account(&self) -> Option<crate::acp_worker::availability::RemoteAccount> {
+        match &*self.0.lock().unwrap() {
+            Carrier::Acp(worker) => worker.account(),
+            _ => None,
+        }
     }
 
     /// In a few words: `provider/model, thinking high`, `agy/gemini-4-neon-xhigh`, or `agy`

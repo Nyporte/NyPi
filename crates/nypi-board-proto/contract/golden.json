@@ -1,5 +1,5 @@
 {
-  "Overview": [{"chatModel":"example/chat","workerRunner":"codex","principalFallback":true,"apiPlanesToday":["chat"],"principalAgent":"agy","apiCostToday":0.12,"wechatBound":true,"wechatLastInbound":"2026-11-30T09:00:00Z","wechatPush":true}],
+  "Overview": [{"chatModel":"example/chat","principalOrder":["agy","native"],"workerOrder":["codex","agy"],"apiPlanesToday":["chat"],"apiCostToday":0.12,"wechatBound":true,"wechatLastInbound":"2026-11-30T09:00:00Z","wechatPush":true}],
   "MachineKind": ["computer","android","iphone"],
   "DeviceAdmission": ["personal","exec-only","browser"],
   "DeviceRole": ["hub","node","interface"],
@@ -162,7 +162,7 @@
               "name": "agy",
               "available": true,
               "sessions": 1,
-              "profile":{"installed":true,"enabled":true,"model":null,"thinking":null,"fallback":true,"signedIn":true,"checkedAt":"2026-11-30T08:00:00Z","passed":true}
+              "profile":{"installed":true,"enabled":true,"model":null,"thinking":null,"signedIn":true,"checkedAt":"2026-11-30T08:00:00Z","passed":true}
             }
           ]
         }
@@ -466,7 +466,7 @@
             "suspended": [],
             "queued": [],
             "decisionsToday": 0,
-            "costToday": 0.0,
+            "costToday": null,
             "live": null
           }
         },
@@ -948,14 +948,8 @@
       "key": "chat.thinking",
       "level": "low"
     },
-    {
-      "action": "setPrincipalRunner",
-      "runner": "agy"
-    },
-    {
-      "action": "setPrincipalFallback",
-      "enabled": true
-    },
+    { "action": "setRunnerOrder", "role": "worker", "expectedOrder": ["agy"], "order": ["codex", "agy"] },
+    { "action": "setRunnerModel", "role": "principal", "runner": "agy", "model": "model-c" },
     {
       "action": "savePrompt",
       "name": "chat",
@@ -1045,7 +1039,7 @@
       "parentTurnId": null,
       "ttftMs": 420,
       "focus": { "folder": "~/site", "device": "laptop" },
-      "input": { "replyTo": "turn-2" },
+      "input": { "replyTo": "turn-2", "pending": true },
       "userText": "clean the build",
       "userAttachments": [
         { "path": "attachments/build-log.txt", "name": "build-log.txt", "mimeType": "text/plain", "bytes": 2048 }
@@ -1475,6 +1469,9 @@
       "note": "not that folder"
     }
   ],
+  "RunnerRole": ["principal","worker"],
+  "HarnessModels": [{"state":"ready","models":["model-c"],"account":{"signedIn":true,"unavailable":"quota","primaryUsedPercent":100,"secondaryUsedPercent":12}},{"state":"unavailable","detail":"offline","unavailable":"signedOut"}],
+  "RunnerCatalog": [{"agents":{"agy":{"state":"ready","models":["model-c"]}}}],
   "SettingsView": [
     {
       "models": [
@@ -1529,27 +1526,12 @@
           "edited": false
         }
       ],
-      "principal": {
-        "runner": "auto",
-        "choices": [
-          { "runner": "agy", "agent": "agy", "available": true },
-          { "runner": "other", "agent": "other", "available": false },
-          { "runner": "native", "available": true },
-          { "runner": "auto", "agent": "other", "available": false }
-        ],
-        "agent": "other",
-        "agentModel": "model-c",
-        "problem": "off",
-        "fallbackToNative": true,
-        "nativeModel": "provider/model-a"
-      },
+      "principal": {"order":["agy"],"models":{"agy":"model-c"}},
+      "worker": {"order":["codex","agy"],"models":{"codex":null}},
       "globalReview": {
         "enabled": true,
         "quietMinutes": 10,
-        "periodicMinutes": 60,
-        "reviewsToday": 3,
-        "lastAt": "2026-11-30T09:20:00Z",
-        "lastOutcome": "note"
+        "periodicMinutes": 60
       }
     },
     {
@@ -1558,16 +1540,12 @@
       "catalog": [],
       "levels": [],
       "prompts": [],
-      "principal": {
-        "runner": "native",
-        "choices": [{ "runner": "native", "available": true }],
-        "fallbackToNative": false
-      },
+      "principal": {"order":["agy"],"models":{"agy":"model-c"}},
+      "worker": {"order":["codex","agy"],"models":{"codex":null}},
       "globalReview": {
         "enabled": false,
         "quietMinutes": 10,
-        "periodicMinutes": 60,
-        "reviewsToday": 0
+        "periodicMinutes": 60
       }
     }
   ],
@@ -1682,6 +1660,7 @@
     "succeeds",
     "changes"
   ],
+  "ModelService": ["reflection", "portrait", "observer", "guardian", "compaction"],
   "ModelSlot": [
     "chat",
     "lookup",
@@ -1709,6 +1688,7 @@
     "reflection",
     "board"
   ],
+  "HarnessUnavailable": ["quota", "rateLimited", "signedOut"],
   "HarnessReadiness": ["disabled", "missing", "installed"],
   "RunnerProblem": ["notSetUp", "off"],
   "GoalTerm": ["short", "medium", "long"],
@@ -1840,22 +1820,23 @@
     { "code": "interrupting" },
     { "code": "steered" },
     { "code": "cleared" },
-    { "code": "clearedUnsaved" },
+    { "code": "dismissalFailed" },
+    { "code": "decisionClosed" },
     { "code": "sent" },
     { "code": "admitted", "name": "laptop", "execOnly": true },
     { "code": "turnedAway", "name": "laptop" },
     { "code": "modelSaved", "slot": "chat", "model": "provider/model-a" },
     { "code": "modelSaved", "slot": "lookup", "model": null },
     { "code": "thinkingSaved", "slot": "principal", "level": "high" },
-    { "code": "runnerSaved", "agent": "agy" },
-    { "code": "runnerSaved", "agent": null },
-    { "code": "fallbackSaved", "enabled": true },
     { "code": "reviewSaved", "enabled": false },
     { "code": "promptSaved" },
     { "code": "promptReset" },
     { "code": "notOwnPage" },
     { "code": "staleCsrf" },
     { "code": "tooLong" },
+    { "code": "executorSaved" },
+    { "code": "invalidRunnerOrder" },
+    { "code": "runnerOrderChanged" },
     { "code": "notAnAction" },
     { "code": "gone" },
     { "code": "nothingRunning" },

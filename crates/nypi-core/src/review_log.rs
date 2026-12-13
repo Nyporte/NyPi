@@ -154,6 +154,15 @@ impl crate::jsonl::LogFold for Passes {
     }
 }
 
+/// One successful journal read. Totals use the requested local day and records are oldest first.
+pub struct ReviewDay {
+    pub count: usize,
+    pub tokens: u64,
+    pub cost: f64,
+    /// Readers share the folded history and copy only the rows they display.
+    pub passes: std::sync::Arc<Vec<Pass>>,
+}
+
 pub struct PassLog {
     path: PathBuf,
 }
@@ -171,32 +180,13 @@ impl PassLog {
         crate::jsonl::append(&self.path, pass)
     }
 
-    /// Every pass, oldest first, as a snapshot shared with other readers: only what was
-    /// appended since this process last read the log is parsed (jsonl.rs).
-    pub fn passes(&self) -> std::sync::Arc<Vec<Pass>> {
-        crate::jsonl::Folded::shared(&self.path).last_good(|s: &Passes| s.records.clone())
-    }
-
-    pub fn load(&self) -> Vec<Pass> {
-        self.passes().as_ref().clone()
-    }
-
-    /// Passes and tokens since local midnight, of every kind. A count to show, never a limit:
-    /// nothing holds a review back for what the day already holds (decision D146).
-    pub fn today(&self, now: DateTime<Utc>) -> (usize, u64) {
-        crate::jsonl::Folded::shared(&self.path).last_good(|s: &Passes| {
-            let (n, tokens, _) =
-                s.days.get(&now.with_timezone(&chrono::Local).date_naive()).copied().unwrap_or_default();
-            (n, tokens)
-        })
-    }
-
-    /// The current day's totals and a bounded recent tail, from the same log position.
-    pub fn recent_day(&self, now: DateTime<Utc>, limit: usize) -> std::io::Result<(usize, f64, Vec<Pass>)> {
+    /// Read the day's totals and its history at the same journal position. An unreadable journal
+    /// has no current standing, even if another read in this process succeeded earlier.
+    pub fn day(&self, now: DateTime<Utc>) -> std::io::Result<ReviewDay> {
         crate::jsonl::Folded::shared(&self.path).read(|s: &Passes| {
-            let (count, _, cost) =
+            let (count, tokens, cost) =
                 s.days.get(&now.with_timezone(&chrono::Local).date_naive()).copied().unwrap_or_default();
-            (count, cost, s.records.iter().rev().take(limit).cloned().collect())
+            ReviewDay { count, tokens, cost, passes: s.records.clone() }
         })
     }
 }
@@ -332,7 +322,7 @@ mod tests {
         std::fs::write(paths.dmn_passes(), text).unwrap();
 
         let log = PassLog::new(paths.dmn_passes());
-        let passes = log.load();
+        let passes = log.day(now).unwrap().passes;
         let kinds: Vec<PassKind> = passes.iter().map(|pass| pass.kind).collect();
         assert_eq!(
             kinds,
@@ -365,13 +355,16 @@ mod tests {
         assert!((passes.iter().map(|pass| pass.cost).sum::<f64>() - 1.21).abs() < 1e-9);
         assert_eq!((passes[1].note.as_deref(), passes[2].task.as_deref()), (Some("Filed two notes."), Some("t-7")));
         assert_eq!((passes[5].activation.as_deref(), passes[6].activation.as_deref()), (None, Some("a-9")));
-        assert_eq!(log.today(now), (7, 7500), "every kind of today, and none of yesterday");
+        let day = log.day(now).unwrap();
+        assert_eq!((day.count, day.tokens), (7, 7500), "every kind of today, and none of yesterday");
 
         // What is written now reads back as it was, beside the old lines.
         log.append(&Pass { at: now.to_rfc3339(), tokens: 11, ..Pass::now(Why::Manual, Outcome::Failed) }).unwrap();
-        let last = log.load().pop().unwrap();
+        let records = log.day(now).unwrap().passes;
+        let last = records.last().unwrap();
         assert_eq!((last.kind, last.why, last.outcome), (PassKind::GlobalReview, Why::Manual, Outcome::Failed));
-        assert_eq!(log.today(now), (8, 7511));
+        let day = log.day(now).unwrap();
+        assert_eq!((day.count, day.tokens), (8, 7511));
         let written = std::fs::read_to_string(paths.dmn_passes()).unwrap();
         assert!(written.lines().last().unwrap().contains(r#""kind":"globalReview","why":"manual""#), "{written}");
     }

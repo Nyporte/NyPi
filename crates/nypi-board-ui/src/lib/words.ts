@@ -20,7 +20,9 @@ import type {
   EvidenceAction,
   GoalTerm,
   HarnessReadiness,
+  HarnessUnavailable,
   InboxItem,
+  ModelService,
   ModelSlot,
   NoteWhat,
   Outcome,
@@ -61,6 +63,11 @@ export const FLEET_APPROVAL: Record<import("@/api/types").FleetApproval, string>
   off: "关闭", risky: "有风险时询问", all: "除只读操作外均询问",
 };
 export const REVIEW = "全局履职复盘";
+
+/** Render the hub's order verbatim, identifying the executor that calls a model API directly. */
+export function runnerOrderText(order: string[]): string {
+  return order.map(name => name === "native" ? "NyPi 内置循环（直连 API）" : name).join(" → ");
+}
 export const APPROVAL = "审批";
 export const ALERT = "警报";
 const SCHEDULE = "定时任务";
@@ -323,6 +330,15 @@ export const SLOT: Record<ModelSlot, { title: string; about: string }> = {
   guardian: { title: `${APPROVAL}审核员`, about: `先审核 Worker 和编码 Agent 的${APPROVAL}请求：明显安全的直接放行，有风险或不明确的交给你。` },
 };
 
+/** Auxiliary purposes in the economics report use the same names as their model settings. */
+export const MODEL_SERVICE: Record<ModelService, string> = {
+  reflection: SLOT.reflection.title,
+  portrait: SLOT.portrait.title,
+  observer: SLOT.observer.title,
+  guardian: SLOT.guardian.title,
+  compaction: "上下文压缩",
+};
+
 /** What a part runs on with no model of its own: 与 Worker 相同. */
 export function sameAs(slot: ModelSlot): string {
   return `与 ${SLOT[slot].title} 相同`;
@@ -514,8 +530,10 @@ export function outcomeWords(outcome: Outcome): string {
       return "引导已发送，Lucia 会在下一步前读到";
     case "cleared":
       return "已移除";
-    case "clearedUnsaved":
-      return "已移除，但未能记下：看板重启后会再出现";
+    case "decisionClosed":
+      return "这项决定已结束，回复未发送";
+    case "dismissalFailed":
+      return "未能保存忽略操作，请重试";
     case "sent":
       return "已发送";
     case "admitted":
@@ -526,10 +544,12 @@ export function outcomeWords(outcome: Outcome): string {
       return outcome.model ? `${SLOT[outcome.slot].title} 改用 ${outcome.model}` : `${SLOT[outcome.slot].title} 改用默认模型`;
     case "thinkingSaved":
       return `${SLOT[outcome.slot].title} 的思考强度改为 ${outcome.level}`;
-    case "runnerSaved":
-      return `Principal 改由 ${outcome.agent ?? "内置循环"} 运行，下一次激活起生效`;
-    case "fallbackSaved":
-      return outcome.enabled ? "编码 Agent 失败时，由内置循环接手" : "编码 Agent 失败时，这次决策失败并通知你";
+    case "executorSaved":
+      return "已保存执行器设置";
+    case "runnerOrderChanged":
+      return "另一个页面已更改执行器顺序，请按最新顺序重新选择";
+    case "invalidRunnerOrder":
+      return "请至少启用一个执行器，每个执行器只能出现一次";
     case "reviewSaved":
       return outcome.enabled ? `${REVIEW}已开启：没有任务运行时每十分钟一次，有任务运行时每小时一次` : `${REVIEW}已关闭；仍可用 nypi review run 手动发起`;
     case "promptSaved":
@@ -577,7 +597,7 @@ export function outcomeWords(outcome: Outcome): string {
     case "unknownThinking":
       return `没有 ${outcome.level} 这一思考强度`;
     case "unknownRunner":
-      return `Principal 没有 ${outcome.runner} 这种运行方式`;
+      return `找不到执行器 ${outcome.runner}`;
     case "runnerUnavailable":
       return RUNNER_PROBLEM[outcome.problem](outcome.agent);
     case "settingsUnreadable":
@@ -602,4 +622,5 @@ export function outcomeWords(outcome: Outcome): string {
 }
 
 // Installation and a completed protocol check are independent observations.
+export const HARNESS_UNAVAILABLE: Record<HarnessUnavailable, string> = { quota: "额度已用尽", rateLimited: "已限流", signedOut: "需要登录" };
 export const HARNESS_READINESS: Record<HarnessReadiness, string> = { disabled: "已停用", missing: "找不到程序", installed: "已安装" };

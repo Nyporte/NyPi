@@ -304,6 +304,55 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
 | 65. ACP Principal native tools, scoped approval and recorded dispatch, protected shell operands, startup-only recovery of accepted schedules and ledger titles on report cards (D166). | A1, A4, A5, A7, B2 | done |
 | 66. Fleet Overview, local and remote node samples, ACP sessions, attributed API spend and conditional cancellation of blocked work (D167). | A1, A4, A5, B2 | implemented |
 | 67. Live owner-bound WeChat login, persistent reply window and ordered secret-backed WeCom or ServerChan fallback (D168, D169). | A3, A5, B6 | implemented; provider account confirmation and handset delivery require the user's account |
+| Independent Principal and Worker executor orders, service refusal failover, device-scoped account cooldown, per-harness models and live settings discovery (D170). | B2 | done |
+| Recover pending Chat deliveries under the original turn id and retain questions through turn-log failures (D171). | A1, A4, B6 | done |
+| Accept one actionable reply per addressed decision across devices and hub restarts (D172). | A4, B2, B6 | done |
+| Persist inbox dismissals before acknowledging them and recover the cards after a read failure (D173). | A1, A4, B6 | done |
+| Keep unaccepted decision replies available for a retry, including after a read-only lookup (D174). | A4, B6 | done |
+| Preserve dated local account refusals through restart and inconclusive checks, and accept verified recovery on the next admission (D175). | A4, B2, B6 | done |
+| Admit remote tasks from the hosting node's last confirmed account state and the hub's newer prompt outcomes (D176). | A1, A4, B2 | done |
+| Check worker eligibility on in-turn fallback and review feedback as well as on initial admission (D177). | B2, B6 | done |
+| Recover paired-device account refusals after hub restart and preserve ACP session ownership across link replacement (D178). | A1, A4, B2, B6 | done |
+| Deliver a reopened ACP worker's review round only to the original paired machine, including a replacement between admission and opening (D179). | A1, B2, B6 | done |
+| Keep a Telegram update at the provider while its message or attachment is being handled (D180). | A1, B6 | done |
+| Keep a Telegram or WeChat prompt available for redelivery until the hub shell dispatches it (D181). | A1, B6 | done |
+| Report live channel receivers and resume approval alerts when the last paired receiver stops (D182). | A1, B6 | done |
+| Show the Inspector’s effective approval across the terminal, full-screen interface and Telegram (D183). | A1, B6 | done |
+| Bind a typed approval to its named question even if another interface just closed it (D184). | A1, B2 | done |
+| Keep Telegram approval references bound across restarts, replay open questions and route fallback notices by actual delivery (D185). | A1, B2, B6 | done |
+| Preserve the latest paid-executor choice when two boards edit the same route (D186). | B2 | done |
+| Retry pending approval reminders after notification channel failure without delaying other due questions (D187). | A3, B2 | done |
+| Preserve stored Telegram bindings during concurrent pairing and report damaged files without replacing them (D188). | A1, A3 | done |
+| Refresh executor settings and model discovery on return to an open board tab while retaining an edited model ID (D189). | B2, B6 | done |
+| Distinguish empty Brain and Vault views from damaged stores, disconnected roots and failed enumerations (D196). | A1, A3 | done |
+| Keep current review history consistent across the terminal, board and Principal while settings remain available (D197). | A1, A3 | done |
+| Preserve journal state across disconnected links and report the read error to notice readers (D198). | A1, A3 | done |
+| Validate display acknowledgments against the current outbox and deduplicate receipts across terminal connections (D199). | A1, A3 | done |
+| Show both effective executor orders and the native API position on the fleet overview (D200). | B2 | done |
+| Attribute the saved Principal stack to its publishing process across PID reuse (D201). | A1, A3 | done |
+| Defer unattended updates when Principal, task or node work cannot be determined (D202). | A1, B6 | done |
+| Confirm desktop handoffs at Notification Center submission (D203). | A1, A3 | done |
+| Retry refused Mac approval and join notifications on the next inbox snapshot (D204). | A1, A3 | done |
+| Preserve legacy automatic Principal routing and its harness model when changing Worker order (D205). | A1, B2 | done |
+| Keep a harness worker’s paid background services within both its admitted route and current permission (D206). | A1, B2 | done |
+| Carry an untouched Worker brief across a native refusal to its next admitted harness (D207). | A1, B2 | done |
+| Recheck the active executor's paid permission on each observer look (D208). | A1, B2 | done |
+| Attribute recorded auxiliary model usage to its purpose and include it in API cost estimates (D209). | A1, B2 | done |
+| Respect the session's paid-review permission and current executor order on ACP approvals (D210). | B2 | done |
+| Show fresh Codex sign-in and subscription-window usage on both executor cards (D211). | A1, B2 | done |
+| Recheck permission before each new executor at admission and handoff (D212). | B2 | done |
+| Preserve joined instructions and prior tool work across Principal handoff and suspension (D213). | A4, A5 | done |
+| Preserve the initiating work on delayed model service usage receipts (D214). | A4 | done |
+| Honor revoked native permission on each auxiliary model retry (D215). | A5, B2 | done |
+| Recover exactly the accepted session round and persist interruption evidence before acting (D216). | A4, B6 | done |
+| Preserve uncertain tool effects across repeated recovery and missing session records (D217). | A4, B6 | done |
+| Report task completion only when the terminal ledger write succeeds (D218). | A1, B6 | done |
+| Offer missed notices on the interactive terminal’s own link to the hub and confirm each displayed notice by id (D195). | A1, A3, B6 | done |
+| Keep notices pending across failed terminal output and confirm carried displays with the hub (D194). | A1, A3, B6 | done |
+| Keep a live native work selection pending across session write errors and stop before sending that run to an earlier model (D193). | A1, B2 | done |
+| Keep retry, compaction and queue behavior aligned with a settings command’s save result (D192). | A1, B2 | done |
+| Apply a model or thinking change after its session write succeeds and allow a refused command to be retried (D191). | A1, B2 | done |
+| Keep terminal greetings consistent with the next native model, thinking level, key presence and Chat selection after a settings edit (D190). | B2, B6 | done |
 
 ## Open items
 

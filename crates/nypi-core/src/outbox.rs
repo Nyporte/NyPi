@@ -6,7 +6,7 @@
 //! outbox; the Inspector guard keeps the agent's tools away from it. Notices the user heard of long
 //! ago are taken out once they make up most of a large file (`compact`, decision D136).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -72,12 +72,10 @@ pub enum OutboxEvent {
 }
 
 impl OutboxEvent {
-    /// The notice it is about, and when it happened.
-    fn of(&self) -> (&str, &str) {
+    /// Each event refers to the id assigned when the notice was queued.
+    fn notice_id(&self) -> &str {
         match self {
-            OutboxEvent::Queued { notice, at, .. }
-            | OutboxEvent::Attempt { notice, at, .. }
-            | OutboxEvent::Seen { notice, at, .. } => (notice, at),
+            Self::Queued { notice, .. } | Self::Attempt { notice, .. } | Self::Seen { notice, .. } => notice,
         }
     }
 }
@@ -152,6 +150,8 @@ pub struct Outbox {
 #[derive(Default)]
 struct Notices {
     list: Vec<Notice>,
+    /// Attempts and seen events refer to the most recently queued occurrence of an id.
+    latest: HashMap<String, usize>,
     /// When the last thing happened to each, in step with `list`.
     touched: Vec<String>,
 }
@@ -163,6 +163,11 @@ impl crate::jsonl::LogFold for Notices {
 }
 
 impl Notices {
+    /// Historical id collisions resolve to the last queued notice, just like the event fold.
+    fn get(&self, id: &str) -> Option<&Notice> {
+        self.latest.get(id).map(|&index| &self.list[index])
+    }
+
     /// The ids `compact` may take out: heard of, and nothing happened to them for `KEEP_DAYS`. An
     /// id two notices happen to share goes only when both may.
     fn long_heard(&self, now: DateTime<Utc>) -> HashSet<String> {
@@ -290,7 +295,36 @@ impl Outbox {
     }
 
     pub fn mark_seen(&self, notice: &str, by: &str) -> std::io::Result<()> {
-        self.append(&OutboxEvent::Seen { notice: notice.to_string(), at: crate::ledger::now(), by: by.to_string() })
+        self.mark_displayed(std::iter::once(notice), by)
+    }
+
+    /// Confirm a displayed group against one current journal. Every id must belong to it.
+    pub fn mark_displayed<'a>(&self, ids: impl IntoIterator<Item = &'a str>, by: &str) -> std::io::Result<()> {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return Ok(());
+        }
+        let at = crate::ledger::now();
+        self.notices.append_with(|notices| {
+            let mut unique = HashSet::new();
+            let mut entries = Vec::new();
+            for id in ids {
+                let Some(notice) = notices.get(id) else {
+                    // The journal may have been replaced between displaying and acknowledging.
+                    return (
+                        Vec::new(),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "displayed notice missing from the outbox",
+                        )),
+                    );
+                };
+                if notice.seen_by.is_none() && unique.insert(id) {
+                    entries.push(OutboxEvent::Seen { notice: id.to_owned(), at: at.clone(), by: by.to_owned() });
+                }
+            }
+            (entries, Ok(()))
+        })?
     }
 
     /// Look at every notice, oldest first, without copying them. Only what was appended to the
@@ -299,9 +333,14 @@ impl Outbox {
         self.notices.last_good(|notices| look(&notices.list))
     }
 
-    /// The durable receipt of one notice, rechecked before a process dispatches it.
+    /// The last readable state of one notice.
     pub fn notice(&self, id: &str) -> Option<Notice> {
-        self.read(|list| list.iter().rev().find(|notice| notice.id == id).cloned())
+        self.notices.last_good(|notices| notices.get(id).cloned())
+    }
+
+    /// Dispatch needs a fresh receipt. A stale copy could predate another sender's acceptance.
+    pub fn due_notice(&self, id: &str, now: DateTime<Utc>) -> std::io::Result<Option<Notice>> {
+        self.notices.read(|notices| notices.get(id).filter(|notice| notice.retry_due(now)).cloned())
     }
 
     /// Every notice, oldest first.
@@ -336,29 +375,20 @@ impl Outbox {
         }
         // A long shutdown can outlast notice retention between the two receivers' writes.
         // Only consider the schedule log once there are receipts old enough to compact.
-        let protected = std::cell::OnceCell::new();
-        let worth_it = |notices: &Notices| {
-            let mut goes = notices.long_heard(now);
-            if !goes.is_empty() {
-                let keep = protected.get_or_init(|| {
-                    let mut ids = HashSet::new();
-                    for schedule in ScheduleStore::new(paths.schedules()).outstanding() {
-                        if matches!(schedule.action, Action::Notify { .. }) {
-                            ids.extend(schedule.outstanding.keys().map(|n| scheduled_notice_id(&schedule.id, *n)));
-                        }
-                    }
-                    ids
-                });
-                goes.retain(|id| !keep.contains(id));
-            }
-            (!goes.is_empty() && goes.len() * 2 >= notices.list.len()).then_some(goes)
-        };
-        if self.notices.read(|notices| worth_it(notices).is_none())? {
+        let worth_it = |count: usize, total: usize| count > 0 && count * 2 >= total;
+        if !self.notices.read(|notices| worth_it(notices.long_heard(now).len(), notices.list.len()))? {
             return Ok(None);
         }
         let Some(round) = nypi_vault::round_lock::RoundLock::try_take(&paths.home.join("run/outbox.lock")) else {
             return Ok(None);
         };
+        // A failed schedule read cannot establish that an old receipt is safe to erase.
+        let mut protected = HashSet::new();
+        for schedule in ScheduleStore::new(paths.schedules()).try_load_all()? {
+            if matches!(schedule.action, Action::Notify { .. }) {
+                protected.extend(schedule.outstanding.keys().map(|n| scheduled_notice_id(&schedule.id, *n)));
+            }
+        }
         let rewritten = nypi_vault::atomic::update(&self.path, true, |before| {
             // Opened before it is replaced: its late lines are read from this handle.
             let replaced = std::fs::File::open(&self.path)?;
@@ -368,9 +398,13 @@ impl Outbox {
             // Judged again from what is in the file now: another process may have rewritten it.
             let mut notices = Notices::default();
             lines().for_each(|line| take_in(&mut notices, &String::from_utf8_lossy(line)));
-            let Some(goes) = worth_it(&notices) else { return Ok((None, None)) };
+            let mut goes = notices.long_heard(now);
+            goes.retain(|id| !protected.contains(id));
+            if !worth_it(goes.len(), notices.list.len()) {
+                return Ok((None, None));
+            }
             let kept = lines().filter(|line| {
-                serde_json::from_slice::<OutboxEvent>(line).map_or(true, |event| !goes.contains(event.of().0))
+                serde_json::from_slice::<OutboxEvent>(line).map_or(true, |event| !goes.contains(event.notice_id()))
             });
             Ok((Some(kept.flatten().copied().collect()), Some((replaced, whole as u64, goes.len()))))
         })?;
@@ -384,14 +418,10 @@ impl Outbox {
 /// Take one line of the log into the fold.
 fn take_in(notices: &mut Notices, line: &str) {
     let Ok(event) = serde_json::from_str::<OutboxEvent>(line) else { return };
-    let (id, at) = event.of();
-    if !matches!(event, OutboxEvent::Queued { .. })
-        && let Some(index) = notices.list.iter().rposition(|notice| notice.id == id)
-    {
-        notices.touched[index] = at.to_string();
-    }
+    let index = notices.latest.get(event.notice_id()).copied();
     match event {
         OutboxEvent::Queued { notice, at, level, source, text, task } => {
+            notices.latest.insert(notice.clone(), notices.list.len());
             notices.touched.push(at.clone());
             notices.list.push(Notice {
                 id: notice,
@@ -408,8 +438,10 @@ fn take_in(notices: &mut Notices, line: &str) {
                 seen_by: None,
             })
         }
-        OutboxEvent::Attempt { notice, at, delivered, failed, wechat_push } => {
-            if let Some(found) = notices.list.iter_mut().rev().find(|n| n.id == notice) {
+        OutboxEvent::Attempt { at, delivered, failed, wechat_push, .. } => {
+            if let Some(index) = index {
+                notices.touched[index] = at.clone();
+                let found = &mut notices.list[index];
                 // A late failed concurrent attempt cannot undo an acceptance already on disk.
                 if delivered.iter().any(|name| name == WECHAT) {
                     // Older entries could mark an accepted ClawBot delivery as still owing a webhook.
@@ -427,9 +459,10 @@ fn take_in(notices: &mut Notices, line: &str) {
                 found.failed = failed;
             }
         }
-        OutboxEvent::Seen { notice, by, .. } => {
-            if let Some(found) = notices.list.iter_mut().rev().find(|n| n.id == notice) {
-                found.seen_by.get_or_insert(by);
+        OutboxEvent::Seen { by, at, .. } => {
+            if let Some(index) = index {
+                notices.touched[index] = at;
+                notices.list[index].seen_by.get_or_insert(by);
             }
         }
     }
@@ -530,6 +563,22 @@ mod tests {
         assert!(notice.is_open(), "but it stays open for the next front end to show");
     }
 
+    /// Receipts for another journal cannot partially acknowledge a group, and two terminals
+    /// confirming the same notice leave its original receipt intact.
+    #[test]
+    fn displayed_receipts_require_every_offered_id_and_commit_only_once() {
+        let (_home, outbox) = outbox();
+        let id = outbox.queue(AlertLevel::Notice, "fixture", "Reminder", None).unwrap();
+        assert!(outbox.mark_displayed([id.as_str(), "missing"], "terminal").is_err());
+        assert!(outbox.notice(&id).unwrap().seen_by.is_none());
+        outbox.mark_displayed([id.as_str(), id.as_str()], "first").unwrap();
+        let lines = std::fs::read_to_string(outbox.path()).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        outbox.mark_seen(&id, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(outbox.path()).unwrap(), lines);
+        assert_eq!(outbox.notice(&id).unwrap().seen_by.as_deref(), Some("first"));
+    }
+
     /// A queued line, and one that says a channel took it, as of `days` ago.
     fn lines(id: &str, days: i64, heard: bool) -> String {
         let at = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
@@ -614,6 +663,22 @@ mod tests {
         store.accept(&schedule, number).unwrap();
         assert!(outbox.compact_above(0, later, &paths).unwrap().is_some());
         assert!(outbox.load().is_empty());
+    }
+
+    /// Compaction can discard a receipt only after it can read outstanding schedule firings.
+    #[test]
+    fn unreadable_schedule_state_preserves_old_receipts_for_retry() {
+        let (dir, outbox) = outbox();
+        let paths = Paths { home: dir.path().into() };
+        let journal = lines("n-schedule-1", 300, true);
+        std::fs::create_dir_all(outbox.path().parent().unwrap()).unwrap();
+        std::fs::write(outbox.path(), &journal).unwrap();
+        // A non-file reproduces a storage failure even when tests can read mode-000 files.
+        std::fs::create_dir_all(paths.schedules()).unwrap();
+        assert!(outbox.compact_above(0, Utc::now(), &paths).is_err());
+        assert_eq!(std::fs::read_to_string(outbox.path()).unwrap(), journal);
+        std::fs::remove_dir(paths.schedules()).unwrap();
+        assert!(outbox.compact_above(0, Utc::now(), &paths).unwrap().is_some());
     }
 
     /// Another process that had the file open when it was replaced loses nothing.

@@ -221,10 +221,10 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
     assert!(traces.contains("did the backup task work?"), "{traces}");
     let config = result_of(read, "o12");
     assert!(config.contains("Looking things up (chat.lookupModel)") && config.contains("## Devices"), "{config}");
-    assert!(
-        config.contains("The Principal runs on: agy (principal.runner agy); when it fails: NyPi's own"),
-        "{config}"
-    );
+    // Inspection reports both effective policies. The default does not include a native fallback.
+    for route in ["Tasks go to: agy", "The Principal runs on: agy"] {
+        assert!(config.lines().any(|line| line == route), "{config}");
+    }
 }
 
 /// `inspect_system(view: "economics")` keeps Stage 1 first-reply TTFT separate from Stage 2
@@ -233,8 +233,11 @@ async fn chats_lookup_reads_nypi_itself_and_never_a_secret() {
 async fn economics_separates_first_reply_ttft_from_lookup_latency() {
     let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let paths = Paths { home: home.path().to_path_buf() };
-    std::fs::write(home.path().join("settings.json"), r#"{ "sandbox": "off", "memory": { "embeddings": [] } }"#)
-        .unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{ "sandbox": "off", "principal":{"runnerOrder":["native"]}, "memory": { "embeddings": [] } }"#,
+    )
+    .unwrap();
     let now = chrono::Utc::now().to_rfc3339();
     std::fs::create_dir_all(paths.chat_turns().parent().unwrap()).unwrap();
     let turns = [

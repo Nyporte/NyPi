@@ -185,18 +185,35 @@ struct NyPiHome {
         }
     }
 
-    /// Take the desktop notices `nypi` handed over in `run/app-notices/`, oldest name first: each
-    /// file is read and removed, and one that does not read as a notice is only removed.
-    func takeNotices() -> [HandedNotice] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: appNotices, includingPropertiesForKeys: nil)) ?? []
+    /// Opening a request leaves it pending until Notification Center answers. A crashed sender's
+    /// requests and receipts expire after the same day as its banners.
+    func pendingNotices() -> [HandedNotice] {
+        let manager = FileManager.default
+        let files = (try? manager.contentsOfDirectory(at: appNotices, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         var notices: [HandedNotice] = []
-        for file in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            defer { try? FileManager.default.removeItem(at: file) }
-            guard let notice = json(file), let text = notice["text"] as? String else { continue }
-            notices.append(HandedNotice(name: file.deletingPathExtension().lastPathComponent,
-                                        title: notice["title"] as? String, text: text, at: notice["at"] as? String))
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard ["request", "accepted", "json"].contains(file.pathExtension) else { continue }
+            if let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               Date().timeIntervalSince(modified) > 86_400 {
+                try? manager.removeItem(at: file)
+                continue
+            }
+            guard file.pathExtension != "accepted", let notice = json(file), let text = notice["text"] as? String else { continue }
+            notices.append(HandedNotice(file: file, title: notice["title"] as? String, text: text, at: notice["at"] as? String))
         }
         return notices
+    }
+
+    /// Rename after system acceptance so a hub reclaiming the request on timeout wins or sees
+    /// the receipt. Older hubs only understand deletion, so retain their file on refusal.
+    func finishNotice(_ notice: HandedNotice, accepted: Bool) {
+        let file = notice.file
+        if file.pathExtension == "request" && accepted {
+            let receipt = file.deletingPathExtension().appendingPathExtension("accepted")
+            _ = Darwin.rename(file.path, receipt.path)
+        } else if accepted || file.pathExtension == "request" {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     /// Remove `run/app.json`, when it is this process's.
@@ -207,10 +224,10 @@ struct NyPiHome {
     }
 }
 
-/// A desktop notice `nypi` handed the app: the file's name, its title when it has one, its text,
-/// and when it was written.
+/// Keep the original request path through asynchronous submission and use its stable name for the banner.
 struct HandedNotice {
-    let name: String
+    let file: URL
+    var name: String { file.deletingPathExtension().lastPathComponent }
     let title: String?
     let text: String
     let at: String?

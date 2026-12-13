@@ -67,7 +67,7 @@ export const PrincipalCard = memo(function PrincipalCard({ principal, live, larg
             ) : (
               principal && (
                 <>
-                  ·<span>今日 {plural(principal.decisionsToday, "项决策")}</span>·<span>{cost(principal.costToday)}</span>
+                  ·<span>今日 {plural(principal.decisionsToday, "项决策")}</span>·<span>{principal.costToday == null ? "开销暂不可用" : cost(principal.costToday)}</span>
                 </>
               )
             )}

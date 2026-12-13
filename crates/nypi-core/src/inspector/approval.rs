@@ -68,7 +68,27 @@ pub enum ApprovalEvent {
     Closed { id: String },
 }
 
+/// Compact hexadecimal ids that identify an Inspector question at every interface.
+const ID_LENGTH: usize = 12;
+/// A copied reference has a distinct namespace from Telegram's historical per-run numbers.
+const REFERENCE_PREFIX: &str = "id-";
+
 impl ApprovalRequest {
+    /// The stable, copyable reference displayed for this Inspector question.
+    pub fn reference(id: &str) -> String {
+        format!("#{REFERENCE_PREFIX}{id}")
+    }
+
+    /// Read the candidate following a reference marker. The caller can reject a malformed target.
+    pub fn reference_target(word: &str) -> Option<&str> {
+        word.strip_prefix('#').unwrap_or(word).strip_prefix(REFERENCE_PREFIX)
+    }
+
+    /// Recognize an Inspector id after its question closes, including in a typed denial with a reason.
+    pub fn is_id(word: &str) -> bool {
+        word.len() == ID_LENGTH && word.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
     pub fn approve(self) {
         respond(&self.respond, Decision::Approve);
     }
@@ -259,7 +279,7 @@ impl ApprovalGate {
 
     async fn ask(&self, trail: &Trail, tool: &str, summary: String, reason: String) -> Decision {
         let (sender, answer) = oneshot::channel();
-        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let id = uuid::Uuid::new_v4().simple().to_string()[..ID_LENGTH].to_string();
         let responder: Responder = Arc::new(Mutex::new(Some(sender)));
         let pending = Pending {
             tool: tool.to_string(),
@@ -342,7 +362,14 @@ impl ApprovalGate {
                 task_context: &task,
                 recent_steps: &steps,
             };
-            let reviewed = guardian.review(&input).await;
+            // The shared gate may be handling a Principal request while a worker is active.
+            let task = match review.origin {
+                ApprovalOrigin::Acp { task_id, .. } => Some(task_id.as_str()),
+                ApprovalOrigin::Principal { .. } | ApprovalOrigin::Nypi => None,
+            };
+            let origin = trail.audit.service_origin().for_task(task);
+            let meter = super::ServiceMeter { trail, service: crate::oneshot::ModelService::Guardian, origin };
+            let reviewed = guardian.review_with_meter(&input, Some(meter)).await;
             drop(counted);
             if let Some(reviewed) = reviewed {
                 let (allowed, risk, reason) = match &reviewed.verdict {

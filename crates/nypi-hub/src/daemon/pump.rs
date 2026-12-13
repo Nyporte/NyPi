@@ -5,8 +5,6 @@
 //! records are typed (decision D128): the pump matches on them, and each is serialized once, for
 //! the interfaces that read lines.
 
-use std::collections::HashSet;
-
 use nypi_hub_proto::ExchangeTracker;
 
 use super::*;
@@ -19,12 +17,54 @@ pub(super) const BACKLOG: usize = 4096;
 /// commands by the port they came through, not by their ids.
 pub const CHANNEL_ID: &str = "ch:";
 
-fn dec_saturating(counter: &AtomicUsize) {
-    let mut n = counter.load(Ordering::SeqCst);
-    while let Some(next) = n.checked_sub(1) {
-        match counter.compare_exchange_weak(n, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(actual) => n = actual,
+/// Live instances under one channel name. A paired instance can also deliver approval questions.
+#[derive(Default)]
+struct ChannelInstances {
+    running: usize,
+    approving: usize,
+}
+
+/// A channel holds this registration for its run, including while its I/O future is suspended.
+#[must_use = "hold the registration until the channel stops"]
+pub struct RunningChannel {
+    hub: Arc<Hub>,
+    name: String,
+    approving: bool,
+    /// Only this running receiver keeps its question deliveries live.
+    alive: Arc<()>,
+}
+
+impl RunningChannel {
+    /// An answering outlet accepted this particular question. A different question still needs its own notice.
+    pub(crate) fn presented(&self, id: &str) {
+        let mut waiting = self.hub.approvals.lock().unwrap();
+        if let Some(question) = waiting.get_mut(id) {
+            let receiver = Arc::downgrade(&self.alive);
+            question.presented_by.retain(|seen| seen.strong_count() > 0);
+            if !question.presented_by.iter().any(|seen| seen.ptr_eq(&receiver)) {
+                question.presented_by.push(receiver);
+            }
+        }
+    }
+
+    /// A Telegram chat paired while this instance was already polling.
+    pub fn accepts_approvals(&mut self) {
+        if !self.approving {
+            self.hub.channels.lock().unwrap().get_mut(&self.name).unwrap().approving += 1;
+            self.approving = true;
+        }
+    }
+}
+
+impl Drop for RunningChannel {
+    fn drop(&mut self) {
+        // Another instance with the same name can still be polling during a replacement.
+        let mut channels = self.hub.channels.lock().unwrap();
+        let entry = channels.get_mut(&self.name).unwrap();
+        entry.running -= 1;
+        entry.approving -= usize::from(self.approving);
+        if entry.running == 0 {
+            channels.remove(&self.name);
         }
     }
 }
@@ -42,14 +82,14 @@ pub(super) struct Hub {
     pub(super) approvals: Mutex<BTreeMap<String, Waiting>>,
     /// What a client is told when it attaches.
     pub(super) about: Hello,
+    /// Model choices are read at connection time while tasks continue to run.
+    models: nypi_core::runtime::ThreadModels,
     pub(super) inspector: Arc<Inspector>,
     /// The message channels running inside the daemon.
-    pub(super) channels: Mutex<Vec<String>>,
+    channels: Mutex<BTreeMap<String, ChannelInstances>>,
     /// The ids of commands a channel sent: what they start or steer, the channel relays to the
     /// owner itself, and the pump does not tell them a second time.
-    pub(super) relayed: Mutex<HashSet<String>>,
-    /// Channels that put approval questions to the owner right now (a paired chat is there).
-    pub(super) approvers: AtomicUsize,
+    pub(super) relayed: crate::shell::ChannelRequests,
     /// Attached interfaces that can answer an approval (a terminal can; `nypi -p` cannot).
     pub(super) answering: AtomicUsize,
     /// One job's thread (jobs.rs): no interface attaches to it, so nobody can answer its questions.
@@ -63,12 +103,14 @@ pub(super) struct Hub {
 pub(super) struct Waiting {
     pub(super) asked: ApprovalAsked,
     pub(super) since: Instant,
-    /// The owner was told beyond the interfaces attached: a notice, or a nudge on the channels.
-    pub(super) escalated: bool,
+    /// A receipt suppresses fallback only while its answering channel is still running.
+    pub(super) presented_by: Vec<std::sync::Weak<()>>,
+    /// When to offer an unanswered reminder. None after an outlet accepts or the outbox takes over.
+    pub(super) next_reminder: Option<Instant>,
 }
 
 impl Hub {
-    pub(super) fn new(about: Hello, inspector: Arc<Inspector>, job: bool) -> Arc<Self> {
+    pub(super) fn new(about: Hello, runtime: &mut nypi_core::runtime::Runtime, job: bool) -> Arc<Self> {
         Arc::new(Hub {
             lines: broadcast::channel(BACKLOG).0,
             clients: AtomicUsize::new(0),
@@ -76,10 +118,10 @@ impl Hub {
             lanes: Mutex::default(),
             approvals: Mutex::new(BTreeMap::new()),
             about,
-            inspector,
-            channels: Mutex::new(Vec::new()),
-            relayed: Mutex::new(HashSet::new()),
-            approvers: AtomicUsize::new(0),
+            models: runtime.observe_thread_models(!job),
+            inspector: runtime.inspector(),
+            channels: Mutex::default(),
+            relayed: Default::default(),
             answering: AtomicUsize::new(0),
             job,
             board_viewed: std::sync::OnceLock::new(),
@@ -108,21 +150,37 @@ impl Hub {
         self.busy.load(Ordering::SeqCst) || !self.lanes.lock().unwrap().is_empty()
     }
 
+    /// Current questions in arrival order, for an attaching terminal or a recovering channel.
+    pub(super) fn waiting_approvals(&self) -> Vec<ApprovalAsked> {
+        let pending = self.approvals.lock().unwrap();
+        let mut questions: Vec<_> = pending.values().collect();
+        questions.sort_by_key(|question| question.since);
+        questions.into_iter().map(|question| question.asked.clone()).collect()
+    }
+
+    /// The greeting and heartbeat show the same currently running channel names.
+    pub(super) fn channel_names(&self) -> Vec<String> {
+        self.channels.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// A stopped channel cannot suppress notification of a waiting approval.
+    fn has_channel_approver(&self) -> bool {
+        self.channels.lock().unwrap().values().any(|channel| channel.approving > 0)
+    }
+
     pub(super) fn hello(&self) -> Hello {
         let lanes = self.lanes.lock().unwrap().clone();
+        let (model, thinking, has_key) = self.models.work();
         Hello {
+            model: Some(model),
+            thinking: Some(thinking.as_str().into()),
+            has_key,
+            chat: self.models.chat(),
             busy: self.busy.load(Ordering::SeqCst) || !lanes.is_empty(),
             lanes,
             clients: self.attached(),
-            channels: self.channels.lock().unwrap().clone(),
+            channels: self.channel_names(),
             ..self.about.clone()
-        }
-    }
-
-    /// A command on its way to the runtime: an answered approval is no longer waiting.
-    pub(super) fn note_command(&self, command: &Command) {
-        if let Command::ApprovalResponse { id, .. } = command {
-            self.approvals.lock().unwrap().remove(id);
         }
     }
 
@@ -141,18 +199,26 @@ impl Hub {
 pub struct Port {
     pub(super) hub: Arc<Hub>,
     /// Weak, so that closing a thread closes its input whoever still holds a port.
-    pub(super) commands: mpsc::WeakUnboundedSender<Request>,
+    pub(super) commands: mpsc::WeakUnboundedSender<crate::shell::Input>,
 }
 
 impl Port {
     /// Send a command to the runtime. False when the daemon is stopping. A command with an id
     /// is the channel's: what it starts or steers, the channel relays to the owner itself.
     pub fn send(&self, request: Request) -> bool {
-        self.hub.note_command(&request.command);
-        if let Some(id) = request.id.as_ref().and_then(Value::as_str) {
-            self.hub.relayed.lock().unwrap().insert(id.to_string());
-        }
-        self.commands.upgrade().is_some_and(|commands| commands.send(request).is_ok())
+        self.queue(request, None)
+    }
+
+    /// Wait for the shell to handle this prompt before a channel confirms it upstream.
+    /// An unread command, including one discarded when the thread stops, is not a receipt.
+    pub(crate) async fn submit(&self, request: Request) -> bool {
+        let (handled, receipt) = oneshot::channel();
+        self.queue(request, Some(handled)) && receipt.await.is_ok()
+    }
+
+    fn queue(&self, request: Request, handled: Option<oneshot::Sender<()>>) -> bool {
+        let Some(commands) = self.commands.upgrade() else { return false };
+        commands.send(crate::shell::Input::channel(request, self.hub.relayed.clone(), handled)).is_ok()
     }
 
     pub fn records(&self) -> broadcast::Receiver<Arc<Outgoing>> {
@@ -164,28 +230,24 @@ impl Port {
         self.hub.hello()
     }
 
+    /// Snapshot after subscribing to the stream so a channel can replay what was already waiting.
+    pub(crate) fn waiting_approvals(&self) -> Vec<ApprovalAsked> {
+        self.hub.waiting_approvals()
+    }
+
     pub fn approval_waiting(&self, id: &str) -> bool {
         self.hub.approvals.lock().unwrap().contains_key(id)
     }
 
-    /// The channel is up, under this name.
-    pub fn joined(&self, name: &str) {
-        self.hub.channels.lock().unwrap().push(name.to_string());
+    /// Register a running receiver and its ability to pass questions to the user.
+    pub fn joined(&self, name: &str, approving: bool) -> RunningChannel {
+        let mut channels = self.hub.channels.lock().unwrap();
+        let entry = channels.entry(name.to_string()).or_default();
+        entry.running += 1;
+        entry.approving += usize::from(approving);
+        drop(channels);
         log(&format!("channel {name} is up"));
-    }
-
-    /// A channel can stop or be replaced while the hub continues to serve its other interfaces.
-    pub(crate) fn left(&self, name: &str) {
-        self.hub.channels.lock().unwrap().retain(|active| active != name);
-    }
-
-    /// Whether this channel puts approval questions to the user now. Call once per change.
-    pub fn asks_approvals(&self, yes: bool) {
-        if yes {
-            self.hub.approvers.fetch_add(1, Ordering::SeqCst);
-        } else {
-            dec_saturating(&self.hub.approvers);
-        }
+        RunningChannel { hub: self.hub.clone(), name: name.to_owned(), approving, alive: Arc::new(()) }
     }
 
     pub fn inspector(&self) -> &Arc<Inspector> {
@@ -200,7 +262,7 @@ pub(super) struct Teller {
     pub(super) notifier: Notifier,
     pub(super) notify: nypi_core::config::NotifySettings,
     /// The thread's own input: a question denied for want of anyone to answer is answered here.
-    pub(super) commands: mpsc::WeakUnboundedSender<Request>,
+    pub(super) commands: mpsc::WeakUnboundedSender<crate::shell::Input>,
 }
 
 impl Teller {
@@ -225,7 +287,7 @@ impl Teller {
     fn answer(&self, id: &str, approved: bool, reason: Option<String>) {
         let answer = Command::ApprovalResponse { id: id.to_string(), approved, reason };
         if let Some(commands) = self.commands.upgrade() {
-            let _ = commands.send(Request::new(None, answer));
+            let _ = commands.send(Request::new(None, answer).into());
         }
     }
 }
@@ -409,13 +471,16 @@ async fn approval_asked(hub: &Arc<Hub>, teller: &Teller, asked: &ApprovalAsked) 
     log(&format!("approval needed for {}", asked.tool));
     // An interface that can answer shows it; a channel with the owner on it asks them. The
     // board showing it (`listened`) can answer too, so it is not denied for want of one.
-    let nobody =
-        hub.answering.load(Ordering::SeqCst) == 0 && hub.approvers.load(Ordering::SeqCst) == 0 && !asked.listened;
+    let nobody = hub.answering.load(Ordering::SeqCst) == 0 && !hub.has_channel_approver() && !asked.listened;
     if nobody && hub.job {
         teller.answer(&asked.id, false, Some(NOBODY_ANSWERS.to_string()));
         return;
     }
-    let waiting = Waiting { asked: asked.clone(), since: Instant::now(), escalated: nobody };
+    let since = Instant::now();
+    // An unattended question immediately goes to the durable outbox below.
+    let next_reminder =
+        if nobody { None } else { since.checked_add(Duration::from_secs(teller.notify.approval_seconds)) };
+    let waiting = Waiting { asked: asked.clone(), since, next_reminder, presented_by: Vec::new() };
     hub.approvals.lock().unwrap().insert(asked.id.clone(), waiting);
     if nobody {
         let text = format!(
@@ -438,28 +503,30 @@ pub(super) async fn watch(hub: &Arc<Hub>, teller: &Teller, run: Option<&mut Run>
             _ => teller.nudge(&text).await,
         }
     }
-    // The oldest question that has waited long enough goes beyond the interfaces showing it,
-    // unless a channel has put it to the owner already.
-    if hub.approvers.load(Ordering::SeqCst) > 0 {
-        return;
-    }
-    let limit = Duration::from_secs(teller.notify.approval_seconds);
-    let due = {
-        let mut approvals = hub.approvals.lock().unwrap();
-        let oldest = approvals.values_mut().filter(|w| !w.escalated).min_by_key(|w| w.since);
-        oldest.filter(|w| w.since.elapsed() >= limit).map(|waiting| {
-            waiting.escalated = true;
-            waiting.asked.clone()
+    // One due question per tick. A refused attempt moves behind the other due questions.
+    let now = Instant::now();
+    let due = hub
+        .approvals
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|waiting| {
+            let at = waiting.next_reminder?;
+            (at <= now && !waiting.presented_by.iter().any(|seen| seen.strong_count() > 0)).then_some((at, waiting))
         })
-    };
+        .min_by_key(|(at, waiting)| (*at, waiting.since))
+        .map(|(_, waiting)| waiting.asked.clone());
     let Some(asked) = due else { return };
-    teller
-        .nudge(&format!(
-            "Blocked: waiting for your approval in the terminal.\n{}: {}",
-            if asked.tool.is_empty() { "a tool" } else { &asked.tool },
-            asked.summary
-        ))
-        .await;
+    let text = format!(
+        "Blocked: waiting for your approval in the terminal.\n{}: {}",
+        if asked.tool.is_empty() { "a tool" } else { &asked.tool },
+        asked.summary
+    );
+    let sent = teller.notifier.send_all(&text).await;
+    // A closed or timed-out question cannot be reinserted by a late provider response.
+    if let Some(waiting) = hub.approvals.lock().unwrap().get_mut(&asked.id) {
+        waiting.next_reminder = sent.delivered.is_empty().then(|| Instant::now() + STALL_CHECK_INTERVAL);
+    }
 }
 
 #[cfg(test)]
@@ -475,8 +542,8 @@ mod tests {
     async fn a_reply_read_on_the_board_is_no_notice() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let paths = Paths { home: home.path().to_path_buf() };
-        let runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
-        let hub = Hub::new(Hello::default(), runtime.inspector(), false);
+        let mut runtime = super::super::tests::runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+        let hub = Hub::new(Hello::default(), &mut runtime, false);
         assert!(!hub.attended(), "nobody attached, and no board");
         let viewed = Arc::new(AtomicBool::new(true));
         hub.board_viewed.set(viewed.clone()).unwrap();
@@ -515,8 +582,8 @@ mod tests {
         work: &std::path::Path,
     ) -> (Arc<Hub>, mpsc::UnboundedSender<Outgoing>, broadcast::Receiver<Arc<Outgoing>>, tokio::task::JoinHandle<()>)
     {
-        let runtime = super::super::tests::runtime(&paths.home, work, &FauxProvider::new(vec![]));
-        let hub = Hub::new(Hello::default(), runtime.inspector(), false);
+        let mut runtime = super::super::tests::runtime(&paths.home, work, &FauxProvider::new(vec![]));
+        let hub = Hub::new(Hello::default(), &mut runtime, false);
         let (out, records) = mpsc::unbounded_channel();
         let teller = Teller::new(paths.clone(), Notifier::of_outlets(paths, crate::notify::Outlets::default()));
         let pumping = tokio::spawn(pump(hub.clone(), records, teller, None));

@@ -554,6 +554,48 @@ async fn routes(board: Arc<Board>, request: Request<Incoming>, session: Option<S
         (&Method::GET, _) if path.starts_with("/api/brain/") => {
             brain(&board, &path["/api/brain/".len()..], &query).await
         }
+        (&Method::GET, "/api/settings/runners") => {
+            // Session discovery starts local processes. Only a same-origin scripted read can ask for it.
+            if !public::same_origin(&request)
+                || request.headers().get("x-nypi-probe").and_then(|v| v.to_str().ok()) != Some("models")
+            {
+                return json(&board, StatusCode::FORBIDDEN, &ActionResult::refused(Outcome::NotOwnPage));
+            }
+            let settings = read_planes(&board, super::settings::load).await;
+            match settings {
+                Ok(settings) => {
+                    use futures::{StreamExt, stream};
+                    use nypi_board_proto::{HarnessModels, RunnerCatalog};
+                    let probes = stream::iter(settings.tasks.acp_agent_names())
+                        .map(|name| {
+                            let (board, settings) = (&board, &settings);
+                            async move {
+                                let _slot = board.probe_slots.acquire().await.expect("board owns its semaphore");
+                                let result = nypi_core::acp_worker::probe_models(&board.paths, settings, &name).await;
+                                let entry = match result {
+                                    Ok(probe) => HarnessModels::Ready {
+                                        models: probe.models,
+                                        account: probe.account.map(|account| nypi_board_proto::HarnessAccount {
+                                            signed_in: account.signed_in,
+                                            unavailable: account.unavailable.map(super::records::unavailable),
+                                            primary_used_percent: account.primary_used_percent,
+                                            secondary_used_percent: account.secondary_used_percent,
+                                        }),
+                                    },
+                                    Err(error) => HarnessModels::Unavailable {
+                                        detail: error.detail,
+                                        unavailable: error.unavailable.map(super::records::unavailable),
+                                    },
+                                };
+                                (name, entry)
+                            }
+                        })
+                        .buffer_unordered(4);
+                    json(&board, StatusCode::OK, &RunnerCatalog { agents: probes.collect().await })
+                }
+                Err(error) => answer(&board, Err::<nypi_board_proto::RunnerCatalog, _>(error)),
+            }
+        }
         (&Method::GET, "/api/settings") => answer(&board, read_planes(&board, super::settings::view).await),
         (&Method::GET, "/api/live") => live(&board, &query, session),
         (&Method::POST, "/api/action") => act(&board, request).await,
@@ -775,7 +817,7 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
             // It writes the list it keeps: off the async threads (decision D132).
             match off_thread(board, |board| board.acknowledge(key)).await {
                 Ok(Ok(())) => ActionResult::done(Outcome::Cleared),
-                Ok(Err(error)) => ActionResult::done(Outcome::ClearedUnsaved).because(error.kind().to_string()),
+                Ok(Err(error)) => ActionResult::refused(Outcome::DismissalFailed).because(error.kind().to_string()),
                 Err(Failed) => return acted(board, Err(Failed)),
             }
         }
@@ -817,16 +859,20 @@ async fn act(board: &Arc<Board>, request: Request<Incoming>) -> Response<Body> {
                 off_thread(board, move |board| super::settings::set_thinking(&board.paths, &key, &level)).await,
             );
         }
-        Action::SetPrincipalRunner { runner } => {
+        Action::SetRunnerOrder { role, expected_order, order } => {
             return acted(
                 board,
-                off_thread(board, move |board| super::settings::set_principal_runner(&board.paths, &runner)).await,
+                off_thread(board, move |board| {
+                    super::settings::set_runner_order(&board.paths, role, &expected_order, &order)
+                })
+                .await,
             );
         }
-        Action::SetPrincipalFallback { enabled } => {
+        Action::SetRunnerModel { role, runner, model } => {
             return acted(
                 board,
-                off_thread(board, move |board| super::settings::set_principal_fallback(&board.paths, enabled)).await,
+                off_thread(board, move |board| super::settings::set_runner_model(&board.paths, role, &runner, model))
+                    .await,
             );
         }
         Action::SavePrompt { name, text } => {
@@ -883,14 +929,25 @@ async fn say(
     };
     let place = Place::of(device, folder);
     let text = text.to_string();
-    // The place is checked against the folders and devices on disk: off the async threads.
-    let said = tokio::task::spawn_blocking(move || voice.say(&place, &text, &checked, reply_to)).await;
-    match said {
-        Ok(Said::Sent) => ActionResult::done(Outcome::Sent),
-        Ok(Said::NoHub) => ActionResult::refused(Outcome::HubStopping),
-        Ok(Said::Refused(why)) => ActionResult::refused(Outcome::PlaceRefused).because(why),
-        Err(_) => ActionResult::refused(Outcome::Failed),
-    }
+    off_thread(board, move |board| {
+        // Order addressed submissions against dismissals. An ordinary message needs neither
+        // the lock nor either receipt file. Check the place and the receipts off the async threads.
+        let _admission = reply_to.as_ref().map(|_| board.dismissals.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(target) = &reply_to {
+            match board.decision_open(target) {
+                Ok(true) => {}
+                Ok(false) => return ActionResult::refused(Outcome::DecisionClosed),
+                Err(error) => return ActionResult::refused(Outcome::Failed).because(error.to_string()),
+            }
+        }
+        match voice.say(&place, &text, &checked, reply_to) {
+            Said::Sent => ActionResult::done(Outcome::Sent),
+            Said::NoHub => ActionResult::refused(Outcome::HubStopping),
+            Said::Refused(why) => ActionResult::refused(Outcome::PlaceRefused).because(why),
+        }
+    })
+    .await
+    .unwrap_or_else(|Failed| ActionResult::refused(Outcome::Failed))
 }
 
 /// The attachments a message names, as the vault has them (`attachments::check`), off the async

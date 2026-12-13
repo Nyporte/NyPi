@@ -287,7 +287,8 @@ impl FileStamp {
         Self::try_of(path).ok().flatten()
     }
 
-    fn try_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    /// An absent journal has no stamp. Inaccessible metadata fails the read.
+    pub(super) fn try_of(path: &Path) -> std::io::Result<Option<FileStamp>> {
         let meta = match std::fs::metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

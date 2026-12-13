@@ -43,9 +43,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     var send: (BoardAction, @escaping (Bool, String) -> Void) -> Void = { _, done in done(false, Words.noBoard) }
 
     private let center: UNUserNotificationCenter?
-    private let defaults = UserDefaults.standard
+    /// The system returns submission results on the main queue used by the stream and app timer.
+    typealias Submit = (UNNotificationRequest, @escaping (Bool) -> Void) -> Void
+    private let submit: Submit
+    private let defaults: UserDefaults
+    private var submittingInbox = Set<String>()
     /// The keys of inbox items already notified, kept across launches so a restart says nothing twice.
     private var notified: Set<String>
+    /// A tick may scan the same file while macOS still owns its submission callback.
+    private var submittedNotices: Set<URL> = []
     /// When a snapshot of the stream now open first lacked a notified item. An item is forgotten
     /// (and its banner taken away) only once it has stayed out of the inbox for `goneAfter` on one
     /// live stream: a snapshot made while the hub was still reading its stores, or a reconnect,
@@ -53,7 +59,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private var missingSince: [String: Date] = [:]
     static let goneAfter: TimeInterval = 10
     /// A bounded receipt list survives sleep, hub restarts and relaunches. Absence means first launch.
-    private var receipts = TurnReceipts(saved: UserDefaults.standard.dictionary(forKey: "recentNotificationTurns"))
+    private var receipts: TurnReceipts
     private(set) var bannersDisabled = false
 
     func refreshPermission() {
@@ -64,10 +70,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    override init() {
-        // Notifications need a bundle; a bare executable (a build check) runs without them.
-        center = Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
-        notified = Set(UserDefaults.standard.stringArray(forKey: "notifiedInbox") ?? [])
+    init(defaults: UserDefaults = .standard, submit: Submit? = nil) {
+        // A bare executable can read the stream and exercise handoffs without a notification center.
+        let center = Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
+        self.center = center
+        self.defaults = defaults
+        self.submit = submit ?? { request, done in
+            guard let center else { done(false); return }
+            center.add(request) { error in DispatchQueue.main.async { done(error == nil) } }
+        }
+        notified = Set(defaults.stringArray(forKey: "notifiedInbox") ?? [])
+        receipts = TurnReceipts(saved: defaults.dictionary(forKey: "recentNotificationTurns"))
         super.init()
     }
 
@@ -115,7 +128,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// The board sends the home screen again when it changes, so a quiet stream still says it.
     func sweep() {
         let now = Date()
-        let gone = Set(missingSince.filter { now.timeIntervalSince($0.value) >= Notifier.goneAfter }.keys)
+        // Keep a missing item's timestamp until its outstanding submission has settled.
+        let gone = Set(missingSince.filter { now.timeIntervalSince($0.value) >= Notifier.goneAfter }.keys).subtracting(submittingInbox)
         guard !gone.isEmpty else { return }
         // Answered elsewhere: its banner goes, and it is forgotten.
         center?.removeDeliveredNotifications(withIdentifiers: Array(gone))
@@ -151,12 +165,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             switch entry.need {
             case .approval(let id, let tool, let summary, let reason, let task):
                 current.insert(key)
-                if notified.insert(key).inserted && !looking {
-                    postApproval(id: id, tool: tool, summary: summary, reason: reason, task: task, key: key)
+                offerInbox(key, looking: looking) { done in
+                    postApproval(id: id, tool: tool, summary: summary, reason: reason, task: task, key: key, submitted: done)
                 }
             case .join(_, let code, let name, let asker, let from):
                 current.insert(key)
-                if notified.insert(key).inserted && !looking { postJoin(code: code, name: name, asker: asker, from: from, key: key) }
+                offerInbox(key, looking: looking) { done in
+                    postJoin(code: code, name: name, asker: asker, from: from, key: key, submitted: done)
+                }
             case .decision, .other:
                 // Counted, with no banner of its own: a decision's is the banner of the reply
                 // that asked it (`turns`), and an alert has none.
@@ -165,7 +181,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         // Out of this snapshot: perhaps answered, perhaps not yet read again (`sweep` decides).
         let now = Date()
-        for key in notified.subtracting(current) where missingSince[key] == nil { missingSince[key] = now }
+        for key in notified.union(submittingInbox).subtracting(current) where missingSince[key] == nil { missingSince[key] = now }
         for key in current { missingSince.removeValue(forKey: key) }
         saveNotified(ifChangedFrom: before)
         sweep()
@@ -194,41 +210,67 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private func postApproval(id: String, tool: String, summary: String, reason: String, task: String?, key: String) {
+    /// An inbox item already visible in the window needs no banner. In the background only a
+    /// successful submission survives relaunch; a later snapshot can offer a refused item again.
+    private func offerInbox(_ key: String, looking: Bool, post: (@escaping (Bool) -> Void) -> Void) {
+        guard !notified.contains(key) else { return }
+        if looking {
+            notified.insert(key)
+            return
+        }
+        guard submittingInbox.insert(key).inserted else { return }
+        post { [weak self] accepted in
+            guard let self else { return }
+            self.submittingInbox.remove(key)
+            if accepted {
+                let before = self.notified
+                self.notified.insert(key)
+                self.saveNotified(ifChangedFrom: before)
+            }
+            self.sweep()
+        }
+    }
+
+    private func postApproval(id: String, tool: String, summary: String, reason: String, task: String?, key: String,
+                              submitted: @escaping (Bool) -> Void) {
         var info: [String: Any] = ["kind": "approval", "id": id, "path": "/?approval=\(queryPart(id))"]
         if let task { info["task"] = task }
         post(key: key, title: Words.approveTitle(tool),
-             body: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n"), info: info, category: Category.approval)
+             body: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n"), info: info, category: Category.approval, submitted: submitted)
     }
 
-    private func postJoin(code: String, name: String, asker: String, from: String, key: String) {
+    private func postJoin(code: String, name: String, asker: String, from: String, key: String,
+                          submitted: @escaping (Bool) -> Void) {
         let browser = asker == "browser"
         post(key: key, title: Words.joinTitle(browser: browser, name: name), body: Words.joinBody(code: code, from: from),
              info: ["kind": "join", "code": code, "path": "/?join=\(queryPart(code))"],
-             category: browser ? Category.joinBrowser : Category.join)
+             category: browser ? Category.joinBrowser : Category.join, submitted: submitted)
     }
 
     // MARK: Notices `nypi` handed over
 
-    /// Show the notices `nypi` handed over (`NyPiHome.takeNotices`, which removes them); ones
-    /// older than a day are not shown.
-    func show(_ notices: [HandedNotice]) {
-        for notice in notices {
-            if let at = notice.at, let when = parseDate(at), Date().timeIntervalSince(when) > 86_400 { continue }
+    /// Submit each pending request once and pass the operating system's answer back to its sender.
+    func show(_ notices: [HandedNotice], finish: @escaping (HandedNotice, Bool) -> Void) {
+        submittedNotices.formIntersection(notices.map(\.file))
+        for notice in notices where submittedNotices.insert(notice.file).inserted {
+            if let at = notice.at, let when = parseDate(at), Date().timeIntervalSince(when) > 86_400 {
+                finish(notice, false)
+                continue
+            }
             post(key: "notice:\(notice.name)", title: notice.title ?? "NyPi", body: notice.text,
-                 info: ["path": "/", "handed": true])
+                 info: ["path": "/", "handed": true]) { accepted in finish(notice, accepted) }
         }
     }
 
-    func post(key: String, title: String, body: String, info: [String: Any], category: String? = nil) {
-        guard let center else { return }
+    func post(key: String, title: String, body: String, info: [String: Any], category: String? = nil,
+              submitted: ((Bool) -> Void)? = nil) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = String(body.prefix(600))
         content.sound = .default
         content.userInfo = info
         if let category { content.categoryIdentifier = category }
-        center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+        submit(UNNotificationRequest(identifier: key, content: content, trigger: nil), submitted ?? { _ in })
     }
 
     // MARK: UNUserNotificationCenterDelegate

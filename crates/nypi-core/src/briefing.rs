@@ -455,10 +455,24 @@ fn vault_upkeep(found: &Consolidation, paths: &Paths) -> Vec<BriefingItem> {
 fn reviews_before(paths: &Paths, now: DateTime<Utc>) -> BriefingItem {
     use crate::review_log::{Outcome, PassLog};
     let log = PassLog::new(paths.dmn_passes());
-    let (today, _) = log.today(now);
-    let passes = log.passes();
-    let mut text = format!("It is {} now. ", now.with_timezone(&chrono::Local).format("%H:%M"));
-    match passes.last() {
+    // A review still starts on time when storage fails, with the gap visible in its briefing.
+    let mut item = BriefingItem {
+        kind: "reviews".into(),
+        title: "the reviews before this one".into(),
+        path: None,
+        text: format!("It is {} now. ", now.with_timezone(&chrono::Local).format("%H:%M")),
+        links: Vec::new(),
+    };
+    let day = match log.day(now) {
+        Ok(day) => day,
+        Err(error) => {
+            item.text.push_str(&format!("Could not read the review journal: {error}"));
+            return item;
+        }
+    };
+    let today = day.count;
+    let text = &mut item.text;
+    match day.passes.last() {
         None => text.push_str("None yet: this is the first."),
         Some(last) => {
             let came_to = match last.outcome {
@@ -469,20 +483,14 @@ fn reviews_before(paths: &Paths, now: DateTime<Utc>) -> BriefingItem {
             text.push_str(&format!("{today} so far today. The last one ({}) {came_to}.", local_minute(&last.at)));
         }
     }
-    if let Some((at, note)) = passes.iter().rev().find_map(|pass| Some((&pass.at, pass.note.as_deref()?))) {
+    if let Some((at, note)) = day.passes.iter().rev().find_map(|pass| Some((&pass.at, pass.note.as_deref()?))) {
         text.push_str(&format!(
             "\nThe last thing a review had the user told ({}), so you do not say it again: {}",
             local_minute(at),
             one_line(note, 300)
         ));
     }
-    BriefingItem {
-        kind: "reviews".into(),
-        title: "the reviews before this one".into(),
-        path: None,
-        text,
-        links: Vec::new(),
-    }
+    item
 }
 
 /// An RFC 3339 instant as the minute it was here; what does not parse, as it is written.
@@ -554,6 +562,26 @@ fn one_line(text: &str, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unreadable history must not tell a review this is its first pass.
+    #[test]
+    fn review_briefing_distinguishes_missing_history_from_a_failed_read() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().into() };
+        let now = Utc::now();
+        assert!(reviews_before(&paths, now).text.contains("this is the first"));
+        let journal = paths.dmn_passes();
+        std::fs::create_dir_all(&journal).unwrap();
+        let unavailable = reviews_before(&paths, now).text;
+        assert!(unavailable.contains("Could not read the review journal") && !unavailable.contains("first"));
+        std::fs::remove_dir(&journal).unwrap();
+        let log = crate::review_log::PassLog::new(journal);
+        let pass = crate::review_log::Pass::now(crate::review_log::Why::Manual, crate::review_log::Outcome::Note);
+        log.append(&pass).unwrap();
+        // Use the recorded timestamp to cover a run crossing local midnight.
+        let at = DateTime::parse_from_rfc3339(&pass.at).unwrap().to_utc();
+        assert!(reviews_before(&paths, at).text.contains("1 so far today"));
+    }
 
     /// A tail window that starts inside a multi-byte character still yields the complete
     /// lines after it: Chinese turns over the window once read as nothing at all.

@@ -5,15 +5,16 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, ModelSetting, Outcome, PrincipalSetting, SettingsView } from "@/api/types";
+import type { Action, GlobalReviewSetting, ModelSetting, Outcome, SettingsView } from "@/api/types";
 import { modelCardHref } from "@/lib/routes";
+import { RunnerCard } from "./RunnerCard";
 import { Prompt, ModelSlot } from "./SettingsView";
 import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
 
 const view: SettingsView = golden.SettingsView[0];
-const card = (setting: ModelSetting, principal?: PrincipalSetting, lit?: boolean) =>
-  renderToStaticMarkup(createElement(ModelSlot, { setting, catalog: view.catalog, levels: view.levels, all: false, reload: () => {}, principal, lit }));
-const draw = (key: string, principal?: PrincipalSetting) => card(view.models.find((m) => m.key === key)!, principal);
+const card = (setting: ModelSetting, lit?: boolean) =>
+  renderToStaticMarkup(createElement(ModelSlot, { setting, catalog: view.catalog, levels: view.levels, all: false, reload: () => {}, lit }));
+const draw = (key: string) => card(view.models.find((m) => m.key === key)!);
 /** The text a reader sees: no tags, no attributes. */
 const text = (html: string) => html.replace(/<[^>]+>/g, " ");
 
@@ -61,8 +62,35 @@ describe("a model's card", () => {
     expect(modelCardHref("chat")).toBe("/settings#model-chat");
     expect(draw("chat.model")).toContain('<article id="model-chat"');
     expect(draw("chat.model")).not.toContain("ring-accent");
-    expect(card(view.models[0], undefined, true)).toContain("ring-2 ring-accent/40");
+    expect(card(view.models[0], true)).toContain("ring-2 ring-accent/40");
   });
+});
+
+// A probe is a snapshot for this visit. A saved model remains visible during an outage.
+describe("ordered executor cards", () => {
+  for (const role of ["worker", "principal"] as const) {
+    it(`shows the ${role} order and separates live model choices from saved choices`, () => {
+      const setting: ModelSetting = role === "worker"
+        ? { slot: "work", key: "defaultModel", appliesFrom: "task" }
+        : { slot: "principal", key: "principal.model", fallback: "work", appliesFrom: "activation" };
+      const drawVisit = (probing: boolean) => renderToStaticMarkup(createElement(RunnerCard, {
+        role, setting, config: { order: ["codex", "agy"], models: { agy: "saved", codex: "fresh" } },
+        probe: { data: { agents: { codex: { state: "ready", models: ["fresh", "new"] },
+          agy: { state: "unavailable", detail: "signed out" } } }, error: null, stale: false, loading: probing,
+          reload: () => {}, set: () => {} }, catalog: view.catalog, levels: view.levels, all: false, loading: false,
+        harnesses: [], reload: () => {}, lit: false,
+      }));
+      const html = drawVisit(false);
+      // Returning to the tab must keep the offline model editor until its next catalog arrives.
+      const refreshing = drawVisit(true);
+      expect(refreshing).toContain('<input aria-label="agy 模型"');
+      expect(refreshing).toContain('<select aria-label="codex 模型"');
+      expect(html.indexOf('aria-label="codex 模型"')).toBeLessThan(html.indexOf('aria-label="agy 模型"'));
+      for (const item of ["重新探测", "已连接", "无法连接", "signed out", 'value="saved"', "留空使用执行器默认模型", 'value="new"', "添加执行器"])
+        expect(html).toContain(item);
+      expect(html).not.toContain('aria-label="NyPi 内置循环 模型"');
+    });
+  }
 });
 
 describe("a prompt's row", () => {
@@ -80,33 +108,6 @@ describe("a prompt's row", () => {
   it("shows the description beside the name only while it is shut", () => {
     expect(row(false).split(prompt.reads).length - 1).toBe(1);
     expect(row(true).split(prompt.reads).length - 1).toBe(1);
-  });
-});
-
-describe("the Principal's card", () => {
-  it("offers the runners, names the fallback model, and lets the fallback be turned off", () => {
-    const html = draw("principal.model", view.principal);
-    expect(html).toContain('<h3 class="h-card">Principal</h3>');
-    expect(html).toContain("运行方");
-    expect(html).toContain('<option value="auto" selected="">与任务相同（other）· 无法运行</option>');
-    expect(html).toContain('<option value="other" disabled="">');
-    expect(html).toContain('<option value="agy">agy</option>');
-    expect(html).toContain("备用模型");
-    expect(html).toMatch(/<input type="checkbox"[^>]*checked=""/);
-    // What is wrong is the page's words for the board's fact, never an English sentence in them.
-    expect(html).toContain("编码 Agent other 已关闭。在此之前，Principal 在备用模型上运行。");
-    expect(html).not.toContain("turned off");
-  });
-  it("has no fallback to switch while NyPi's own loop runs", () => {
-    const html = draw("principal.model", golden.SettingsView[1].principal);
-    expect(html).toContain("直接在此模型上运行");
-    expect(html).not.toContain("checkbox");
-    expect(html).not.toContain("备用模型");
-  });
-  it("leaves the other cards as they were, and injects no style", () => {
-    const html = draw("chat.model");
-    expect(html).not.toContain("运行方");
-    for (const drawn of [html, draw("principal.model", view.principal)]) expect(drawn).not.toContain("style");
   });
 });
 
@@ -140,18 +141,12 @@ describe("the Global Duty Review card", () => {
 
   it("says what comes of the switch, on and off", () => {
     const now = Date.parse("2026-11-30T09:40:00Z");
-    const on = (more: Partial<GlobalReviewSetting> = {}) => standingLine({ ...review, enabled: true, ...more }, now);
-    expect(on()).toBe("今日已复盘 3 次，上次 20 分钟前（已处理）。");
-    expect(on({ reviewsToday: 0, lastAt: undefined, lastOutcome: undefined })).toBe("今日尚未复盘。");
-    expect(on({ lastOutcome: "nothing" })).toContain("（无需处理）");
-    expect(on({ lastOutcome: "failed" })).toContain("（未能完成）");
-    const off = standingLine({ ...review, enabled: false }, now);
-    expect(off).toBe("已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。");
-    // Decision D149: a review is the Principal's alone, and no line names the command by its
-    // older word. Decision D152: every home has a Principal, so no line says it is missing.
-    for (const line of [on(), off]) expect(line).not.toMatch(/nypi dmn|手动复盘一次|Chat 模型/);
-    // However many there were today, it is said as a count and nothing more (decision D146).
-    expect(on({ reviewsToday: 144 })).toBe("今日已复盘 144 次，上次 20 分钟前（已处理）。");
+    // The history payload is independent of the switch and may be empty on a new home.
+    const last = { at: "2026-11-30T09:20:00Z", why: "quiet", outcome: "note", tokens: 0, cost: 0, task: null, note: null, traceId: null } as const;
+    expect(standingLine({ usedToday: 3, passes: [last] }, now)).toBe("今日已复盘 3 次，上次 20 分钟前（已处理）。");
+    expect(standingLine({ usedToday: 0, passes: [] }, now)).toBe("今日尚未复盘。");
+    expect(standingLine({ usedToday: 2, passes: [{ ...last, outcome: "nothing" }] }, now)).toContain("（无需处理）");
+    expect(standingLine({ usedToday: 144, passes: [{ ...last, outcome: "failed" }] }, now)).toBe("今日已复盘 144 次，上次 20 分钟前（未能完成）。");
   });
 
   it("saves the switch as one action the moment it is pressed", async () => {

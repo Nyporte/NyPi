@@ -61,11 +61,12 @@ fn status_at(paths: &Paths, settings: &Settings, now: chrono::DateTime<Utc>) -> 
     let on = settings.global_review.enabled;
     nypi_hub::outln!("Global Duty Review: {} ({}).", if on { "on" } else { "off" }, cadence());
     let log = PassLog::new(paths.dmn_passes());
-    let (passes, tokens) = log.today(now);
+    let day = log.day(now).map_err(|error| anyhow::anyhow!("Could not read the review journal: {error}"))?;
+    let (passes, tokens) = (day.count, day.tokens);
     let reviews = if passes == 1 { "review" } else { "reviews" };
     let spent = if tokens == 1 { "token" } else { "tokens" };
     nypi_hub::outln!("Today: {passes} {reviews}, {tokens} {spent}.");
-    for pass in log.load().iter().rev().take(5) {
+    for pass in day.passes.iter().rev().take(5) {
         let note =
             pass.note.as_deref().map(|n| format!(": {}", n.lines().next().unwrap_or_default())).unwrap_or_default();
         nypi_hub::outln!(
@@ -185,6 +186,19 @@ mod tests {
             nypi_hub::output::capture(async { status_at(&paths, &Settings::default(), now).unwrap() }).await;
         assert_eq!(code, 0);
         assert!(busy.contains("Today: 151 reviews, 6000000 tokens."), "{busy}");
+        // A storage fault after a healthy read must not print that earlier count as current.
+        let journal = paths.dmn_passes();
+        let saved = journal.with_extension("saved");
+        std::fs::rename(&journal, &saved).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        let (result, output) = nypi_hub::output::capture(async { status_at(&paths, &Settings::default(), now) }).await;
+        assert!(result.is_err() && !output.contains("Today:"), "{result:?} {output}");
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(&saved, &journal).unwrap();
+        let (result, recovered) =
+            nypi_hub::output::capture(async { status_at(&paths, &Settings::default(), now) }).await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(recovered.contains("Today: 151 reviews, 6000000 tokens."), "{recovered}");
         for gone in ["at most", "rest of today", "limit", "capped"] {
             assert!(!said.contains(gone) && !busy.contains(gone), "{gone:?} in:\n{said}\n{busy}");
         }

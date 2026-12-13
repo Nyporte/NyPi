@@ -86,7 +86,10 @@ impl Tool for ScheduleTool {
     async fn execute(&self, args: Value, ctx: ToolContext) -> anyhow::Result<ToolOutput> {
         Ok(match args["action"].as_str().unwrap_or_default() {
             "list" => {
-                let active = self.store.active();
+                let active = match self.store.try_active() {
+                    Ok(active) => active,
+                    Err(error) => return Ok(ToolOutput::error(format!("Could not read schedules: {error}"))),
+                };
                 if active.is_empty() {
                     ToolOutput::text("Nothing is scheduled.")
                 } else {

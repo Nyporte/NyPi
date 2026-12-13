@@ -121,7 +121,7 @@ pub async fn login(paths: &Paths) -> Result<()> {
                 serde_json::from_str(&line).map_err(|_| anyhow!("invalid binding response from hub"))?;
             match record.body {
                 FromHub::WechatQr { content } => show_qr(&content.0)?,
-                FromHub::AdminResult { output, code: 0 } => {
+                FromHub::AdminResult { output, code: 0, .. } => {
                     println!("{output}");
                     return Ok(());
                 }
@@ -301,7 +301,10 @@ impl Wechat {
             }
             let text = nypi_core::shared::live_scrubber(&self.paths.home).scrub(&words.join("\n"));
             if !text.trim().is_empty() || !files.is_empty() {
-                ensure!(super::prompt(port, tracker, (), &text, &files), "hub is stopping");
+                ensure!(
+                    super::prompt(port, tracker, (), &text, &files).await,
+                    "hub stopped before handling the WeChat message"
+                );
             }
             if let Some(id) = id {
                 let mut s = self.state.lock().await;
@@ -326,7 +329,7 @@ impl Wechat {
         let mut records = port.records();
         let mut tracker = ExchangeTracker::new();
         tracker.greeted(&port.hello());
-        port.joined(NAME);
+        let _registration = port.joined(NAME, false);
         let mut attempt = 0;
         loop {
             let poll = self.poll();
@@ -392,7 +395,7 @@ impl super::Channel for Wechat {
         let _stopping = self.stopped.clone().drop_guard();
         tokio::select! {
             _=shutdown.cancelled()=>(),
-            result = self.serve(port.clone()) => if result.is_err() {
+            result = self.serve(port) => if result.is_err() {
                 // A broken inbound channel must be visible even when the user is away.
                 let text = "WeChat stopped polling. Check the binding and restart the hub.";
                 log(text);
@@ -402,7 +405,6 @@ impl super::Channel for Wechat {
                 });
             }
         }
-        port.left(NAME);
         let mut state = self.state.lock().await;
         state.last_poll = None;
         if state.save(&self.paths).is_err() {

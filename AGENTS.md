@@ -139,10 +139,12 @@ before changing what a rule protects. Code is named only where a change must go 
   to the hub's working directory. Journal the handoff before sending a prompt that can run native tools.
   Serve NyPi tools through `AgentConfig::carry_out`. For the harness's own tools and MCP servers use the worker's
   Inspector policy, check reported execution against the Guard, and record native results once in the transcript.
-  Withdraw permissions and refuse bridge calls between turns. NyPi's own loop can take over after a failure. `runner`,
-  `fallbackToNative`, `fallbackCooldownSeconds`, and `acpModel` are in `USER_ONLY_SETTINGS`; `acpModel` is never
-  `model`. Who runs it is read through `PrincipalSettings::runner_for` alone, and the board's actions take only what
-  it offers.
+  Withdraw permissions and refuse bridge calls between turns.
+  Read executor membership through `PrincipalSettings::order` or `TaskSettings::order` (D170).
+  Classify account refusals at the protocol boundary. Share their cooldown per device and harness across planes.
+  Keep uncertain work on its original task or activation. Native execution requires explicit user policy.
+  Runner order, harness models, legacy runner switches and cooldown are user-only settings.
+  Discover local harness models with a fresh session and no prompt on each settings visit.
 - **Goals** (D85). A goal's campaign is `10-projects/<slug>/plan.md` in the vault; what the Principal starts or sets
   for a goal carries the goal and the activation that started it. A review, a fired schedule, and webhook material
   reach the Principal as activations: nothing posts a note to the user beside chat.
@@ -223,7 +225,7 @@ before changing what a rule protects. Code is named only where a change must go 
 - **A settings file that does not read is an error** (D156): only a missing file is the defaults. `Settings::load`
   fails with a typed `SettingsError`; never `.unwrap_or_default()` or `.ok()` it. What must go on reads through
   `KeptSettings::now` (said once, the last good read kept); a plane reads through `LiveSettings`. Write the user's
-  settings only through `Settings::save_global`.
+  settings through `Settings::save_global` or its conditional form `Settings::save_global_if`.
 - **A trusted folder sets only what is listed** (D125): `PROJECT_SETTINGS` (`config/project.rs`); a new setting is the
   user's own until it is put there. `USER_ONLY_SETTINGS` lists what never may be: approvals, the reviewer, trusted
   credentials, the sandbox, env files, the task runner and coding agents, the hub, relay, board, channels, updates.
@@ -370,7 +372,7 @@ before changing what a rule protects. Code is named only where a change must go 
 - **WeChat push** (D169) tries ClawBot first, then configured WeCom or ServerChan webhooks in order until one accepts.
   Keep the delivery receipt in the outbox. Resolve each fallback's secret handle only for its fixed provider HTTPS
   request. The expanded URL and the provider's error text must never enter settings, diagnostics or receipts.
-- **Notices, the terminal, the supervisor** (D136). A desktop notice is delivered once NyPi.app took its file, and
+- **Notices, the terminal, the supervisor** (D136, D203). NyPi.app acknowledges a desktop notice after macOS accepts it, and
   never from a test binary of any crate (D159: tell one by `notify::under_test`, never by `cfg!(test)` alone); a
   webhook follows no redirect; only `Outbox::compact` rewrites the outbox. The full-screen UI measures text by
   grapheme cluster and puts the terminal back on SIGTERM and SIGHUP too. The supervisor's services are

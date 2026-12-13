@@ -215,7 +215,9 @@ export function LiveView() {
   // everything else is an entity at the tail.
   const held = useBoard((s) => s.settledNeeds);
   const setSettledNeeds = useBoard((s) => s.setSettledNeeds);
-  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => useBoard.getState().settledNeeds);
+  // A previous view may have counted an in-flight send as settled. Only a successful
+  // dismissal can suppress a decision independently of the current turn receipts.
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
   const dismiss = useCallback((key: string) => setDismissed((was) => new Set(was).add(key)), []);
   const settled = useMemo(() => settledNeeds(inbox, decided, dismissed, held), [inbox, decided, dismissed, held]);
   useEffect(() => {

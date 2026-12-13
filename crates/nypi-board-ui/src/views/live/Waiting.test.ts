@@ -24,6 +24,17 @@ const count = (html: string, piece: string) => html.split(piece).length - 1;
 /** The entities drawn, by what each says it is. */
 const entities = (html: string) => [...html.matchAll(/<article[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
 
+describe("a failed chat message", () => {
+  it("tells the user whether the Principal actually accepted the handoff", () => {
+    const turn = { ...golden.ChatTurn[0], replyText: "(the chat model failed: service unavailable)" };
+    const refused = draw(createElement(Turn, { turn: { ...turn, signals: [] } }));
+    expect(refused).toContain("消息未能转交 Principal");
+    expect(refused).not.toContain("已原样转交");
+    const accepted = draw(createElement(Turn, { turn: { ...turn, signals: [{ topic: "Request", urgency: "normal", activation: "a-one" }] } }));
+    expect(accepted).toContain("已原样转交 Principal");
+  });
+});
+
 describe("the conversation's tail", () => {
   it("draws every item of the inbox that is not a decision once, as an entity of Lucia's with its answer", () => {
     const html = tail(inbox);

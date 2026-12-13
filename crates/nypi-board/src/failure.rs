@@ -52,6 +52,15 @@ impl From<std::io::Error> for ReadError {
     }
 }
 
+/// A genuinely absent vault or layout folder has no notes. Preserve every other storage failure.
+pub(super) fn optional_vault_read<T>(read: Result<T, VaultError>) -> Result<Option<T>, ReadError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(VaultError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl From<VaultError> for ReadError {
     fn from(error: VaultError) -> Self {
         match error {

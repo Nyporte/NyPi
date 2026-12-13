@@ -180,16 +180,44 @@ async fn client(
             Ok(()) => ("WeChat is bound. Send Lucia a message.".to_owned(), 0),
             Err(error) => (error.to_string(), 1),
         };
-        let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
+        let _ = write_own(&mut write, FromHub::AdminResult { output, code, confirm_display: false }).await;
         return;
     }
     if let Some(Request { command: Command::Admin { argv, input, cwd }, .. }) = request {
         let context = AdminContext { nodes: primary.nodes(), cwd };
-        let (output, code) = admin.answer(&paths, argv, input, context, true).await;
-        let _ = write_own(&mut write, FromHub::AdminResult { output, code }).await;
+        let answer = admin.answer(&paths, argv, input, context, true);
+        let _ = write_admin_answer(&paths, answer, &mut lines, &mut write).await;
         return;
     }
     attach_from(primary, first, lines, write, None, None).await;
+}
+
+/// Send one result, then record only this result's notices when its receiver confirms display.
+async fn write_admin_answer(
+    paths: &Paths,
+    answer: impl std::future::Future<Output = (String, i32)>,
+    lines: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    write: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    let ((output, code), notices) = crate::notify::awaiting_display(answer).await;
+    let confirm_display = !notices.is_empty();
+    write_own(write, FromHub::AdminResult { output, code, confirm_display }).await?;
+    if confirm_display {
+        // Older clients simply close. A stalled or disconnected client leaves the notices pending.
+        let ack = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await;
+        if let Ok(Ok(Some(line))) = ack
+            && matches!(Request::read(&line), Ok(Request { command: Command::NoticesDisplayed, .. }))
+        {
+            let outbox = nypi_core::outbox::Outbox::new(paths.outbox());
+            let result = outbox.mark_displayed(notices.iter().map(String::as_str), "nypi notices");
+            let (output, code) = match result {
+                Ok(()) => (String::new(), 0),
+                Err(error) => (format!("Could not record displayed notices: {error}\n"), 1),
+            };
+            write_own(write, FromHub::AdminResult { output, code, confirm_display: false }).await?;
+        }
+    }
+    Ok(())
 }
 
 /// An interface from its first line on (read already): where it says it is, then the
@@ -284,16 +312,7 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     let (primary, mut focus) = place;
     log(&format!("interface attached at {focus} ({count} there now)"));
-    let waiting: Vec<FromHub<RunEvent>> = match follows {
-        true => hub
-            .approvals
-            .lock()
-            .unwrap()
-            .values()
-            .map(|waiting| FromHub::ApprovalRequest(waiting.asked.clone()))
-            .collect(),
-        false => Vec::new(),
-    };
+    let waiting = if follows { hub.waiting_approvals() } else { Vec::new() };
     let mut hello = hub.hello();
     // The greeting names where this interface is, which is where its work is done.
     hello.focus = Some(focus.clone());
@@ -301,9 +320,11 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     hello.device = focus.device.clone();
     hello.tasks = primary.tasks();
     let mut open = write_own(&mut write, FromHub::DaemonHello(hello)).await.is_ok();
-    for record in waiting {
-        open = open && write_own(&mut write, record).await.is_ok();
+    for question in waiting {
+        open = open && write_own(&mut write, FromHub::ApprovalRequest(question)).await.is_ok();
     }
+    // The offered ids belong to this connection, including when a personal node displays them.
+    let mut missed = crate::notify::MissedNotices::default();
     while open {
         let line = match carried.take() {
             Some(line) => Ok(Some(line)),
@@ -342,8 +363,20 @@ async fn converse<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 match line.and_then(Request::from_value) {
                     Ok(Request { id, command }) => {
-                        hub.note_command(&command);
-                        open = thread.send(Request { id, command: command.from_focus(&focus) });
+                        let offer = match &command {
+                            Command::ReadMissedNotices if follows => missed.read(&primary.paths),
+                            Command::NoticeDisplayed { notice } if follows => missed.displayed(&primary.paths, notice),
+                            _ => {
+                                open = thread.send(Request { id, command: command.from_focus(&focus) });
+                                continue;
+                            }
+                        };
+                        let record = match offer {
+                            Ok(Some(notice)) => FromHub::MissedNotice(notice),
+                            Ok(None) => continue,
+                            Err(error) => FromHub::Response(Response::failed(id, command.kind(), error.to_string())),
+                        };
+                        open = write_own(&mut write, record).await.is_ok();
                     }
                     // Not a command: whoever sent it is told, as by the runtime before.
                     Err(refused) => open = write_own(&mut write, FromHub::Response(refused)).await.is_ok(),
@@ -574,7 +607,7 @@ pub(crate) async fn serve_parts(
                     clients,
                     busy,
                     cwd: cwd.clone(),
-                    channels: home.hub.channels.lock().unwrap().clone(),
+                    channels: home.hub.channel_names(),
                     threads: open,
                 };
                 if let Err(error) = write_heartbeat(&paths, &beat) {

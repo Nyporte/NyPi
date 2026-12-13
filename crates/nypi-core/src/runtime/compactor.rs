@@ -48,7 +48,11 @@ impl Compactor {
             &plan,
             &self.prompts,
             &config.model,
-            &config.stream_fn,
+            self.inspector.metered(
+                crate::oneshot::ModelService::Compaction,
+                &config.stream_fn,
+                self.inspector.service_origin(),
+            ),
             config.api_key.clone(),
             settings.reserve_tokens,
             retry,

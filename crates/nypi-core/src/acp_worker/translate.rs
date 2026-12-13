@@ -369,6 +369,16 @@ impl Translate {
         }
     }
 
+    /// Agy reports its account notice in a single text block, sometimes split into deltas.
+    /// A quoted notice in a longer reply, thinking, or a turn with tools is ordinary content.
+    pub(crate) fn refusal(&self, answer: &Value) -> Option<nypi_node::proto::HarnessUnavailable> {
+        let text = match self.open.as_ref().map(|m| m.content.as_slice()) {
+            Some([ContentBlock::Text { text, .. }]) if self.last.is_none() => Some(text.as_str()),
+            _ => None,
+        };
+        super::availability::refusal(&self.agent, answer, text)
+    }
+
     /// End the prompt's last message.
     pub(crate) fn close(
         &mut self,

@@ -11,18 +11,22 @@ impl Runtime {
 
     /// Use `model` from the next request. As in Pi, it starts at `thinking` when given, else at
     /// the default level, clamped to what it accepts.
-    fn switch_model(&mut self, model: Model, thinking: Option<ThinkingLevel>) -> anyhow::Result<()> {
+    pub(super) fn switch_model(&mut self, model: Model, thinking: Option<ThinkingLevel>) -> anyhow::Result<()> {
+        let level = thinking
+            .or_else(|| ThinkingLevel::parse(&self.settings.default_thinking))
+            .unwrap_or(self.agent.config.thinking);
+        let level = model.clamp_thinking(level);
+        let changed = (level != self.agent.config.thinking).then_some(level.as_str());
+        // Keep the previous model, credential and level in effect until the session accepts the selection.
+        self.session.lock().unwrap().append_model_selection(&model.provider, &model.id, changed)?;
         self.agent.config.api_key = resolve_model_key(&model, &self.paths.auth());
-        self.session.lock().unwrap().append_model_change(&model.provider, &model.id)?;
         self.inspector.record("harness", json!({ "modelChange": model.reference() }));
         if let Some(board) = &self.board {
             board.model(&model.reference(), model.context_window);
         }
         self.agent.config.model = model;
-        let level = thinking
-            .or_else(|| ThinkingLevel::parse(&self.settings.default_thinking))
-            .unwrap_or(self.agent.config.thinking);
-        self.set_thinking(level)?;
+        self.agent.config.thinking = level;
+        self.note_model_selection();
         Ok(())
     }
 
@@ -63,10 +67,11 @@ impl Runtime {
     pub fn set_thinking(&mut self, level: ThinkingLevel) -> anyhow::Result<ThinkingLevel> {
         let level = self.agent.config.model.clamp_thinking(level);
         if level != self.agent.config.thinking {
-            self.agent.config.thinking = level;
+            // A refused change must be safe to repeat after the session becomes writable again.
             self.session.lock().unwrap().append_thinking_change(level.as_str())?;
+            self.agent.config.thinking = level;
         }
-        self.note_runs_on();
+        self.note_model_selection();
         Ok(level)
     }
 
@@ -124,14 +129,16 @@ impl Runtime {
 
     /// Turn auto-retry on or off, here and in the global settings file, as Pi does.
     pub fn set_auto_retry(&mut self, enabled: bool) -> anyhow::Result<()> {
+        Settings::save_global(&self.paths, &["retry", "enabled"], json!(enabled))?;
         self.settings.retry.enabled = enabled;
-        Settings::save_global(&self.paths, &["retry", "enabled"], json!(enabled))
+        Ok(())
     }
 
     /// Turn automatic compaction on or off, here and in the global settings file, as Pi does.
     pub fn set_auto_compaction(&mut self, enabled: bool) -> anyhow::Result<()> {
+        Settings::save_global(&self.paths, &["compaction", "enabled"], json!(enabled))?;
         self.settings.compaction.enabled = enabled;
-        Settings::save_global(&self.paths, &["compaction", "enabled"], json!(enabled))
+        Ok(())
     }
 
     /// How many steering (or, with `follow_up`, follow-up) messages a drain point takes, saved
@@ -143,9 +150,11 @@ impl Runtime {
         } else {
             (&handle.steering, "steeringMode", &mut self.settings.steering_mode)
         };
+        // Other handles drain this same queue. Publish the mode only after the file accepts it.
+        Settings::save_global(&self.paths, &[key], json!(mode))?;
         queue.set_mode(mode);
         *field = mode;
-        Settings::save_global(&self.paths, &[key], json!(mode))
+        Ok(())
     }
 
     /// Move to the next thinking level the model accepts, wrapping around (Pi's

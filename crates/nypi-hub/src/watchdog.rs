@@ -86,30 +86,46 @@ pub async fn run_once(paths: &Paths, settings: &WatchdogSettings, awake: &AwakeC
     let now = chrono::Utc::now();
     let mut reports = Vec::new();
     let mut orders = Vec::new();
-    // Read once, and only when a task waits on a schedule.
-    let mut schedules = None;
-    let tasks = ledger.load();
+    // A cached task may already have ended. Only a readable ledger authorizes recovery.
+    let tasks = match ledger.try_snapshot() {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            reports.push((AlertLevel::Error, format!("Watchdog could not read the task ledger: {error}")));
+            return Round { reports, orders };
+        }
+    };
+    // Read once when the first task waits. Other findings can proceed during a schedule outage.
+    let schedules = std::cell::OnceCell::new();
     for task in tasks.values() {
         let finding = if task.state == TaskState::Waiting {
-            let all = schedules.get_or_insert_with(|| ScheduleStore::new(paths.schedules()).load_all());
+            let Ok(all) = schedules.get_or_init(|| ScheduleStore::new(paths.schedules()).try_load_all()) else {
+                continue;
+            };
             check_waiting(task, all)
         } else {
             check(task, now, settings, awake)
         };
         let Some(finding) = finding else { continue };
-        if matches!(finding, Finding::Resume) {
-            if resumes == Resumes::Hub {
-                continue;
-            }
-            orders.push(Order::Resume(Box::new(task.clone())));
+        let resume = matches!(finding, Finding::Resume);
+        if resume && resumes == Resumes::Hub {
+            continue;
         }
         match act(&ledger, task, finding) {
-            Ok(Some(report)) => reports.push(report),
+            Ok(Some(report)) => {
+                // The worker may start as soon as the order is handed off. Persist its dispatch first.
+                if resume {
+                    orders.push(Order::Resume(Box::new(task.clone())));
+                }
+                reports.push(report);
+            }
             Ok(None) => {}
             Err(error) => {
                 reports.push((AlertLevel::Error, format!("Watchdog could not handle task {}: {error:#}", task.id)))
             }
         }
+    }
+    if let Some(Err(error)) = schedules.into_inner() {
+        reports.push((AlertLevel::Error, format!("Watchdog could not read the schedules for waiting tasks: {error}")));
     }
     drop(lock);
     Round { reports, orders }
@@ -131,26 +147,16 @@ fn alert_title(task: &TaskRecord) -> String {
 fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<Option<(AlertLevel, String)>> {
     let goal = alert_title(task);
     let state = |state, note: String| LedgerEvent::State { task: task.id.clone(), at: ledger::now(), state, note };
-    Ok(Some(match finding {
+    let (event, report) = match finding {
         Finding::Continued { schedule } => {
             // Chat reports what the Principal does with the follow-up.
-            ledger.settle_waiting(
-                task,
-                TaskState::Done,
-                format!("continued by schedule {schedule}, whose prompt the Principal accepted"),
-            )?;
-            return Ok(None);
+            let note = format!("continued by schedule {schedule}, whose prompt the Principal accepted");
+            (state(TaskState::Done, note), None)
         }
         Finding::Abandoned => {
             let waited_on = task.wake.join(", ");
-            if !ledger.settle_waiting(
-                task,
-                TaskState::BlockedOnUser,
-                format!("its way back (schedule {waited_on}) cannot hand off a follow-up prompt"),
-            )? {
-                return Ok(None);
-            }
-            (
+            let note = format!("its way back (schedule {waited_on}) cannot hand off a follow-up prompt");
+            let report = (
                 AlertLevel::Warning,
                 format!(
                     "Blocked: task {} said it would continue ({}) and waited on schedule {waited_on}, which can no longer hand off a \
@@ -160,7 +166,8 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
                     task.note.trim_start_matches("Continuing:").trim(),
                     task.id
                 ),
-            )
+            );
+            (state(TaskState::BlockedOnUser, note), Some(report))
         }
         Finding::Stalled { silent_seconds, promised } => {
             let minutes = (silent_seconds / 60).max(1);
@@ -185,14 +192,12 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
                     ),
                 )
             };
-            ledger.append(&state(TaskState::Stalled, note))?;
-            (AlertLevel::Warning, message)
+            (state(TaskState::Stalled, note), Some((AlertLevel::Warning, message)))
         }
         Finding::Resume => {
-            // Recorded before it is handed over: a resume that never starts is counted, and
-            // after three the task fails instead of being dispatched for ever.
-            ledger.append(&LedgerEvent::Dispatched { task: task.id.clone(), at: ledger::now() })?;
-            (
+            // Record each dispatch before the order leaves the watchdog.
+            let event = LedgerEvent::Dispatched { task: task.id.clone(), at: ledger::now() };
+            let report = (
                 AlertLevel::Warning,
                 format!(
                     "Continuing: task {} was interrupted (its process died), so it is being taken up again in the \
@@ -200,16 +205,17 @@ fn act(ledger: &Ledger, task: &TaskRecord, finding: Finding) -> anyhow::Result<O
                     task.id,
                     task.attempt() + 1
                 ),
-            )
+            );
+            (event, Some(report))
         }
         Finding::GiveUp { reason } => {
-            ledger.append(&state(TaskState::Failed, reason.clone()))?;
-            (
-                AlertLevel::Error,
-                format!("Failed: task {} was {reason}. Goal: {goal}. Start it again if it still matters.", task.id),
-            )
+            let message =
+                format!("Failed: task {} was {reason}. Goal: {goal}. Start it again if it still matters.", task.id);
+            (state(TaskState::Failed, reason), Some((AlertLevel::Error, message)))
         }
-    }))
+    };
+    // A cancellation, fresh heartbeat or send-back can win while this round inspects other tasks.
+    if ledger.append_when(event, |current| current == task)? { Ok(report) } else { Ok(None) }
 }
 
 #[cfg(test)]
@@ -249,6 +255,111 @@ mod tests {
             .append(&LedgerEvent::State { task: task.clone(), at, state: TaskState::Running, note: String::new() })
             .unwrap();
         task
+    }
+
+    /// A cancellation that arrives after the scan wins over every stale finding, including
+    /// a resume that would otherwise send another worker order.
+    #[test]
+    fn a_watchdog_finding_cannot_reopen_or_redispatch_cancelled_work() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let dead = i32::MAX as u32 - 6;
+        let session = home.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        // An alive, silent worker stalls; a dead worker can resume only if its session exists.
+        for (pid, session) in [(std::process::id(), None), (dead, None), (dead, Some(session))] {
+            let task = add(&ledger, pid, 10, session);
+            let before = ledger.get(&task).unwrap();
+            let finding = check(&before, chrono::Utc::now(), &WatchdogSettings::default(), &AwakeClock::default())
+                .expect("the unchanged task would trigger a watchdog action");
+            ledger
+                .append(&LedgerEvent::State {
+                    task: task.clone(),
+                    at: ledger::now(),
+                    state: TaskState::Cancelled,
+                    note: "cancelled by the user".into(),
+                })
+                .unwrap();
+            assert!(act(&ledger, &before, finding).unwrap().is_none());
+            let after = ledger.get(&task).unwrap();
+            assert_eq!(after.state, TaskState::Cancelled);
+            assert_eq!(after.dispatches, 0);
+        }
+    }
+
+    /// A storage outage cannot turn a waiting task into a request for the user. Other tasks
+    /// can still be inspected, and the first readable round decides the wait from its receipt.
+    #[tokio::test]
+    async fn unreadable_schedules_leave_waiting_tasks_for_the_next_round() {
+        use nypi_core::schedule::{Action, Firing, Trigger};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let saved = home.path().join("saved-schedules");
+        let store = ScheduleStore::new(saved.clone());
+        let schedule = store
+            .add(
+                Trigger::Every { minutes: 15 },
+                Action::Prompt { text: "check progress".into() },
+                "user",
+                home.path(),
+                true,
+            )
+            .unwrap();
+        let occurrence = store
+            .record_fired(&Firing { schedule: store.get(&schedule).unwrap(), at: chrono::Utc::now(), observed: None })
+            .unwrap()
+            .unwrap();
+        store.accept(&schedule, occurrence).unwrap();
+        let waiting = add(&ledger, std::process::id(), 1, None);
+        ledger
+            .append(&LedgerEvent::Waiting {
+                task: waiting.clone(),
+                at: ledger::now(),
+                schedules: vec![schedule],
+                note: "follow up".into(),
+            })
+            .unwrap();
+        let other = add(&ledger, std::process::id(), 10, None);
+        std::fs::create_dir_all(paths.schedules()).unwrap();
+        let settings = WatchdogSettings::default();
+        let clock = AwakeClock::default();
+        let failed = run_once(&paths, &settings, &clock, Resumes::Here).await;
+        assert_eq!(ledger.get(&waiting).unwrap().state, TaskState::Waiting);
+        assert_eq!(ledger.get(&other).unwrap().state, TaskState::Stalled);
+        assert!(failed.reports.iter().any(|(level, _)| *level == AlertLevel::Error));
+        std::fs::remove_dir(paths.schedules()).unwrap();
+        std::fs::rename(saved, paths.schedules()).unwrap();
+        run_once(&paths, &settings, &clock, Resumes::Here).await;
+        assert_eq!(ledger.get(&waiting).unwrap().state, TaskState::Done);
+    }
+
+    /// A previously cached interrupted task cannot authorize a resume while the ledger is
+    /// unreadable. Repairing the file lets exactly one dispatch through on subsequent rounds.
+    #[tokio::test]
+    async fn unreadable_ledger_cannot_dispatch_from_a_cached_record() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        let ledger = Ledger::new(paths.ledger());
+        let session = home.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let task = add(&ledger, i32::MAX as u32 - 5, 10, Some(session));
+        assert!(ledger.try_snapshot().unwrap().contains_key(&task));
+        let saved = home.path().join("saved-ledger");
+        std::fs::rename(paths.ledger(), &saved).unwrap();
+        std::fs::create_dir(paths.ledger()).unwrap();
+        let settings = WatchdogSettings::default();
+        let clock = AwakeClock::default();
+        let failed = run_once(&paths, &settings, &clock, Resumes::Here).await;
+        assert!(failed.orders.is_empty(), "a failed journal read dispatched a worker");
+        assert!(failed.reports.iter().any(|(level, _)| *level == AlertLevel::Error));
+        std::fs::remove_dir(paths.ledger()).unwrap();
+        std::fs::rename(saved, paths.ledger()).unwrap();
+        let recovered = run_once(&paths, &settings, &clock, Resumes::Here).await;
+        assert_eq!(recovered.orders.len(), 1);
+        assert_eq!(ledger.get(&task).unwrap().dispatches, 1);
+        assert!(run_once(&paths, &settings, &clock, Resumes::Here).await.orders.is_empty());
     }
 
     /// Decision D150: a `Waiting` line of an older ledger that names more than schedules (a join

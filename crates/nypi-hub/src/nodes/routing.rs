@@ -272,7 +272,7 @@ impl NodeLink for RemoteNode {
 
     async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
         match self.nodes.upgrade() {
-            Some(nodes) => nodes.open_acp_on(&self.name(), request).await,
+            Some(nodes) => nodes.open_acp_on(&self.name(), self.peer_key.as_deref(), request).await,
             None => Err("the hub is stopping".into()),
         }
     }
@@ -283,6 +283,8 @@ impl NodeLink for RemoteNode {
 pub(super) struct ByName {
     pub(super) nodes: Arc<Nodes>,
     pub(super) name: String,
+    /// A harness opened through this handle always belongs to the original pairing, even between rounds.
+    pub(super) peer_key: Option<String>,
 }
 
 #[async_trait]
@@ -331,9 +333,6 @@ impl NodeLink for ByName {
     }
 
     async fn open_acp(&self, request: nypi_node::AcpOpenRequest) -> Result<nypi_node::NodeAcpSession, String> {
-        match self.nodes.get(&self.name) {
-            Some(_) => self.nodes.open_acp_on(&self.name, request).await,
-            None => Err(format!("{} is not connected (nypi devices shows when it was last seen)", self.name)),
-        }
+        self.nodes.open_acp_on(&self.name, self.peer_key.as_deref(), request).await
     }
 }

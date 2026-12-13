@@ -21,6 +21,15 @@ function asked(turnId: string, at: string): DecisionTurn {
 }
 
 describe("decisions", () => {
+  it("keeps unaccepted replies open and marks the choice when its lookup completes", () => {
+    const question = offer("q", "1");
+    const attempt = { ...said("u", "2", CHOICES[0].reply), input: { replyTo: "q", pending: true } };
+    const lookup = { ...update("l", "3"), origin: "chatLookup", stimulus: null, input: { replyTo: "q", pending: true } };
+    expect(decisions([question, attempt, lookup]).get("q")).toEqual({ state: "open" });
+    expect(decisions([question, attempt, { ...lookup, input: { replyTo: "q" } }]).get("q"))
+      .toEqual({ state: "answered", picked: 0 });
+  });
+
   it("leaves a decision open while the user has said nothing since", () => {
     const out = decisions([said("u1", "2026-12-10T09:00:00Z", "fix it"), offer("d1", "2026-12-10T10:00:00Z")]);
     expect(out.get("d1")).toEqual({ state: "open" });

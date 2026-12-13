@@ -87,12 +87,18 @@ pub enum ApprovalOrigin {
     Nypi,
     /// A local ACP session acting for a particular Principal activation.
     Principal {
+        /// The remaining route at the start of this activation explicitly admitted native.
+        #[serde(skip)]
+        native_admitted: bool,
         agent: String,
         activation: String,
         session: String,
     },
     /// An ACP agent, and the device it runs on when that is not the hub's (decision D110).
     Acp {
+        /// The remaining route at the start of this worker session explicitly admitted native.
+        #[serde(skip)]
+        native_admitted: bool,
         agent: String,
         task_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,6 +107,28 @@ pub enum ApprovalOrigin {
 }
 
 impl ApprovalOrigin {
+    /// A paid reviewer needs native after this harness in both the admitted and current route.
+    /// NyPi's own work already runs on the configured provider.
+    fn permits_reviewer(&self, settings: &crate::config::Settings) -> bool {
+        use crate::config::WorkerRunner;
+        match self {
+            Self::Nypi => true,
+            Self::Principal { native_admitted: true, agent, .. } => {
+                let order = settings.principal.order(&settings.tasks);
+                let runner = WorkerRunner::Acp(agent.clone());
+                order
+                    .iter()
+                    .position(|item| item == &runner)
+                    .is_some_and(|at| order[at + 1..].contains(&WorkerRunner::Native))
+            }
+            Self::Acp { native_admitted: true, agent, .. } => settings
+                .tasks
+                .order(&WorkerRunner::Acp(agent.clone()))
+                .is_ok_and(|order| order.contains(&WorkerRunner::Native)),
+            _ => false,
+        }
+    }
+
     /// The tag shown with the question, wherever it is asked: `[nypi]`, `[agy]`, `[agy@vps]`.
     pub fn tag(&self) -> String {
         match self {
@@ -275,7 +303,22 @@ impl Guardian {
     /// runtime runs on a scripted test model and no model is named for the reviewer (its reply
     /// would take a scripted turn meant for the work).
     pub async fn review(&self, input: &ReviewInput<'_>) -> Option<Reviewed> {
+        self.review_with_meter(input, None).await
+    }
+
+    /// An Inspector-initiated review records each completed provider attempt through its own trail.
+    pub(crate) async fn review_with_meter(
+        &self,
+        input: &ReviewInput<'_>,
+        meter: Option<crate::inspector::ServiceMeter<'_>>,
+    ) -> Option<Reviewed> {
         if !self.settings.enabled {
+            return None;
+        }
+        // Reviewing a harness's native or Fabric action would itself call the paid API.
+        // Without that plane's permission the Inspector passes the question to the user.
+        let settings = self.live.settings();
+        if !input.origin.permits_reviewer(&settings) {
             return None;
         }
         let started = Instant::now();
@@ -310,16 +353,11 @@ impl Guardian {
         let prompt = self.render(&book, input);
         let limit = Duration::from_secs(self.settings.timeout_seconds.max(1));
         let cancel = CancellationToken::new();
-        let call = crate::oneshot::complete(
-            &model,
-            &self.stream_fn,
-            key,
-            &system,
-            prompt,
-            thinking,
-            &self.retry,
-            cancel.clone(),
-        );
+        // An earlier provider failure did not authorize another submission after revocation.
+        let permitted = || input.origin.permits_reviewer(&self.live.settings());
+        let request = crate::oneshot::ModelCall::with_meter(&self.stream_fn, meter).while_permitted(&permitted);
+        let call =
+            crate::oneshot::complete(&model, request, key, &system, prompt, thinking, &self.retry, cancel.clone());
         let verdict = match tokio::time::timeout(limit, call).await {
             Ok(Ok(reply)) => judge(&reply, self.settings.max_auto_approve_risk),
             Ok(Err(error)) => Verdict::Escalated {
@@ -353,13 +391,13 @@ impl Guardian {
         let task = if input.task_context.trim().is_empty() { "(not given)" } else { input.task_context };
         let origin = match input.origin {
             ApprovalOrigin::Nypi => "one of NyPi's own workers".to_string(),
-            ApprovalOrigin::Principal { agent, activation, session } => {
+            ApprovalOrigin::Principal { agent, activation, session, .. } => {
                 format!("the Principal on {agent}, activation {activation}, session {session}")
             }
-            ApprovalOrigin::Acp { agent, task_id, device: None } => {
+            ApprovalOrigin::Acp { agent, task_id, device: None, .. } => {
                 format!("the coding agent {agent}, working task {task_id}")
             }
-            ApprovalOrigin::Acp { agent, task_id, device: Some(device) } => {
+            ApprovalOrigin::Acp { agent, task_id, device: Some(device), .. } => {
                 format!("the coding agent {agent} on the device {device}, working task {task_id}")
             }
         };

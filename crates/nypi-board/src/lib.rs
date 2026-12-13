@@ -99,9 +99,12 @@ pub struct Board {
     /// Required on every action, so only the board's own page can act.
     csrf: String,
     hub: Hub,
-    acknowledged: Mutex<VecDeque<String>>,
+    /// Serialize read-modify-write dismissals. The history itself lives in its file.
+    dismissals: Mutex<()>,
     now: watch::Sender<Arc<Now>>,
     now_refresh: tokio::sync::Mutex<()>,
+    /// Bound discovery processes across open settings pages.
+    probe_slots: tokio::sync::Semaphore,
     /// Every secret's value, to take out of whatever the board sends (decision D86), current
     /// with the store (decision D87): the home's one, shared with the hub it runs in.
     scrubber: Arc<nypi_vault::secrets::LiveScrubber>,
@@ -155,7 +158,6 @@ impl Board {
     }
 
     fn with_look(paths: Paths, host: Host, token: String, desk: Option<Arc<Desk>>, look: Duration) -> Arc<Self> {
-        let acknowledged = read_acknowledged(&paths).unwrap_or_default();
         let scrubber = nypi_core::shared::live_scrubber(&paths.home);
         Arc::new(Board {
             paths,
@@ -164,12 +166,13 @@ impl Board {
             csrf: uuid::Uuid::new_v4().simple().to_string(),
             hosted: desk.is_some(),
             hub: Hub::new(scrubber.clone(), desk),
-            acknowledged: Mutex::new(acknowledged),
+            dismissals: Mutex::new(()),
             now_refresh: Default::default(),
             now: watch::Sender::new(Arc::new(Now::default())),
             scrubber,
             settings: Mutex::default(),
             typing: Mutex::new(None),
+            probe_slots: tokio::sync::Semaphore::new(4),
             voice: Mutex::new(None),
             feed: feed::TraceFeed::new(),
             look,
@@ -241,14 +244,24 @@ impl Board {
                 }),
             ),
         };
-        let acknowledged: HashSet<String> =
-            self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect();
+        let (acknowledged, dismissal_error) = match acknowledged_keys(&self.reads, &self.paths) {
+            Ok(keys) => (keys, None),
+            Err(error) => (
+                Arc::default(),
+                Some(nypi_board_proto::InboxItem::Alert {
+                    record: "acknowledgements-read".into(),
+                    level: "error".into(),
+                    message: ReadError::io("The inbox dismissal history", &error).to_string(),
+                    since: String::new(),
+                }),
+            ),
+        };
         let mut processes = self.hub.processes();
         processes.sort_by(|a, b| b.run_started.is_some().cmp(&a.run_started.is_some()).then(a.id.cmp(&b.id)));
         let (settings, unread) = self.settings_kept();
         let unread = unread
             .map(|error| settings_alert(&self.paths, &error))
-            .filter(|alert| !acknowledged.contains(&alert.key()));
+            .filter(|alert| dismissal_error.is_none() && !acknowledged.contains(&alert.key()));
         let pending = nypi_core::read_model::activations::awaiting_review(&self.reads, &self.paths);
         let tasks = ledger.open_and_recent(
             (now - chrono::Duration::minutes(records::GRAPH_RECENT_MINUTES)).timestamp_millis(),
@@ -266,8 +279,13 @@ impl Board {
                             since: String::new(),
                         }]
                     });
-                let waiting =
-                    records::Waiting { approvals: &self.hub.approvals(), alerts: &alerts, decisions: &decisions };
+                // Approvals and join requests have their own authorities. A damaged history makes
+                // the remaining cards' dismissal state unknown until the file is repaired.
+                let waiting = records::Waiting {
+                    approvals: &self.hub.approvals(),
+                    alerts: if dismissal_error.is_none() { &alerts } else { &[] },
+                    decisions: if dismissal_error.is_none() { &decisions } else { &[] },
+                };
                 let mut inbox = records::inbox(&waiting, &acknowledged);
                 // Join requests first: someone is waiting at a screen for them (decision D93).
                 let joins = nypi_mesh::pairing::pending(&self.paths).into_iter().map(|request| {
@@ -284,7 +302,7 @@ impl Board {
                         expires: request.expires,
                     }
                 });
-                joins.chain(unread).chain(audit_error).chain(inbox.drain(..)).collect()
+                joins.chain(unread).chain(audit_error).chain(dismissal_error).chain(inbox.drain(..)).collect()
             },
             processes,
             // The whole hub at a look (decision D80): the tree of tasks and the devices, read
@@ -304,11 +322,21 @@ impl Board {
         }
     }
 
+    /// Check the conversation and board receipts used by the inbox at the time of submission.
+    fn decision_open(&self, target: &str) -> std::io::Result<bool> {
+        if acknowledged_keys(&self.reads, &self.paths)?.contains(&format!("decision:{target}")) {
+            return Ok(false);
+        }
+        nypi_core::chat::turn_log(&self.paths).read(|log| log.decision_open(target))
+    }
+
     /// Persist a dismissal before publishing the changed inbox. Concurrent dismissals share
     /// the same lock so each successful action survives restart.
     fn acknowledge(&self, key: String) -> std::io::Result<()> {
-        let mut acknowledged = self.acknowledged.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut kept = acknowledged.clone();
+        let writer = self.dismissals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Read under the same lock as the rename. A damaged or restored file must never
+        // be replaced with a previous in-memory copy.
+        let mut kept = read_acknowledged(&self.paths)?;
         if !kept.contains(&key) {
             kept.push_back(key);
         }
@@ -328,8 +356,7 @@ impl Board {
         kept.make_contiguous().reverse();
         let bytes = serde_json::to_vec(&kept)?;
         nypi_vault::atomic::write_private(&acknowledged_file(&self.paths), &bytes)?;
-        *acknowledged = kept;
-        drop(acknowledged);
+        drop(writer);
         self.hub.nudge();
         Ok(())
     }
@@ -357,6 +384,16 @@ fn read_acknowledged(paths: &Paths) -> std::io::Result<VecDeque<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(VecDeque::new()),
         Err(error) => Err(error),
     }
+}
+
+/// Both the inbox and conversation use the same parsed dismissal set, refreshed by the file stamp.
+fn acknowledged_keys(reads: &nypi_core::read_model::ReadCache, paths: &Paths) -> std::io::Result<Arc<HashSet<String>>> {
+    let keys = reads.try_file(&acknowledged_file(paths), "dismissals", |_| {
+        let keys: HashSet<_> = read_acknowledged(paths)?.into_iter().collect();
+        let weight = keys.iter().map(|key| (key.len() + std::mem::size_of::<String>()) as u64).sum();
+        Ok(Some((keys, weight)))
+    })?;
+    Ok(keys.unwrap_or_default())
 }
 
 fn acknowledged_file(paths: &Paths) -> std::path::PathBuf {

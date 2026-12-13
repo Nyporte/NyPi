@@ -24,6 +24,37 @@ fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) 
     .unwrap()
 }
 
+/// A rejected settings command keeps the current runtime and every shared queue on their previous values.
+#[tokio::test]
+async fn rejected_global_setting_commands_leave_the_running_session_unchanged() {
+    use nypi_agent::QueueMode::{All, OneAtATime};
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = home.path().join("settings.json");
+    let mut runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+    let queues = runtime.handle();
+    std::fs::write(&file, "{").unwrap();
+    assert!(runtime.set_auto_retry(false).is_err());
+    assert!(runtime.set_auto_compaction(false).is_err());
+    assert!(runtime.set_queue_mode(false, All).is_err());
+    assert!(runtime.set_queue_mode(true, All).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+    assert!(runtime.settings.retry.enabled && runtime.settings.compaction.enabled);
+    assert_eq!((runtime.settings.steering_mode, runtime.settings.follow_up_mode), (OneAtATime, OneAtATime));
+    assert_eq!((queues.steering.mode(), queues.follow_up.mode()), (OneAtATime, OneAtATime));
+
+    // Retry all four commands, then reopen the same home to check what a subsequent session would use.
+    std::fs::write(&file, "{}").unwrap();
+    runtime.set_auto_retry(false).unwrap();
+    runtime.set_auto_compaction(false).unwrap();
+    runtime.set_queue_mode(false, All).unwrap();
+    runtime.set_queue_mode(true, All).unwrap();
+    assert!(!runtime.settings.retry.enabled && !runtime.settings.compaction.enabled);
+    assert_eq!((queues.steering.mode(), queues.follow_up.mode()), (All, All));
+    let fresh = nypi_core::config::Settings::load(&Paths { home: home.path().into() }, work.path()).unwrap();
+    assert!(!fresh.retry.enabled && !fresh.compaction.enabled);
+    assert_eq!((fresh.steering_mode, fresh.follow_up_mode), (All, All));
+}
+
 /// Ask for the status line when a reply has none: off by default since decision D105.
 fn enforce_status_line(home: &std::path::Path) {
     std::fs::write(home.join("settings.json"), json!({ "enforceStatusLine": true }).to_string()).unwrap();

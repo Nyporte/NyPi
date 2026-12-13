@@ -260,19 +260,21 @@ pub fn try_act(reads: &ReadCache, paths: &Paths, id: &str) -> std::io::Result<Op
 
 /// The activations with anything in them from `since` on, oldest first: those the index names
 /// from then on, and those begun before and never ended whose log was written to since.
-pub fn since(reads: &ReadCache, paths: &Paths, since: i64) -> Vec<Arc<Act>> {
-    let Ok(index) = super::catalog::activations(paths) else { return Vec::new() };
+pub fn since(reads: &ReadCache, paths: &Paths, since: i64) -> std::io::Result<Vec<Arc<Act>>> {
+    let index = super::catalog::activations(paths)?;
     let mut named: HashSet<_> =
         index.times.range(since..).flat_map(|(_, positions)| positions).map(|pos| &index.lines[*pos].id).collect();
-    let written = |id: &str| {
-        FileStamp::of(&paths.activation_log(id))
+    for id in &index.open {
+        if FileStamp::try_of(&paths.activation_log(id))?
             .and_then(|stamp| stamp.modified().duration_since(std::time::UNIX_EPOCH).ok())
             .is_some_and(|at| at.as_millis() as i64 >= since)
-    };
-    named.extend(index.open.iter().filter(|id| written(id)));
+        {
+            named.insert(id);
+        }
+    }
     let mut ids: Vec<_> = named.into_iter().collect();
     ids.sort_by_key(|id| index.ids[*id][0]);
-    ids.into_iter().filter_map(|id| act(reads, paths, id)).collect()
+    ids.into_iter().filter_map(|id| try_act(reads, paths, id).transpose()).collect()
 }
 
 fn ended(state: &str) -> bool {
@@ -300,12 +302,17 @@ struct Spending {
 
 /// Read one activation's canonical calls, falling back to its first decision with spending
 /// when its story is absent or predates per-turn usage.
-fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catalog::Decisions) -> Vec<Call> {
-    let logged = act(reads, paths, id);
+fn calls_of(
+    reads: &ReadCache,
+    paths: &Paths,
+    id: &str,
+    decisions: &super::catalog::Decisions,
+) -> std::io::Result<Vec<Call>> {
+    let logged = try_act(reads, paths, id)?;
     if let Some(act) = &logged
         && act.usage != Usage::default()
     {
-        return act.calls.clone();
+        return Ok(act.calls.clone());
     }
     let decision = decisions
         .ids
@@ -314,7 +321,9 @@ fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catal
         .flatten()
         .map(|pos| &decisions.rows[*pos])
         .find(|d| (!d.model.is_empty() || d.cost > 0.0 || d.tokens > 0) && ms_of(&d.at).is_some());
-    let Some(d) = decision else { return Vec::new() };
+    // A recorded call counts even while the activation is open or the runner reports no usage.
+    let mut calls = logged.map(|act| act.calls.clone()).unwrap_or_default();
+    let Some(d) = decision else { return Ok(calls) };
     let whole = Call {
         external: false,
         at: ms_of(&d.at).unwrap_or_default(),
@@ -323,27 +332,31 @@ fn calls_of(reads: &ReadCache, paths: &Paths, id: &str, decisions: &super::catal
         latency_ms: (d.duration_ms > 0).then_some(d.duration_ms),
         error: d.disposition == "error",
     };
-    let mut calls = logged.map(|a| a.calls.clone()).unwrap_or_default();
     match calls.last_mut() {
-        Some(last) => *last = Call { external: last.external, error: last.error, latency_ms: last.latency_ms, ..whole },
+        Some(last) => {
+            // Older stories rely on the decision for totals. A call keeps its own time and runner's model.
+            last.usage = whole.usage;
+            if last.model.is_empty() {
+                last.model = whole.model;
+            }
+        }
         None => calls.push(whole),
     }
-    calls
+    Ok(calls)
 }
 
 /// Historical stories are read once for a window. On subsequent looks only new journal
 /// positions and stories still open can change the indexed calls.
-pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Spent> {
+pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> std::io::Result<Vec<Spent>> {
     if since >= until {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let shared = reads
         .view(&paths.home, "principal-calls", "", |_| Some(Arc::new(Mutex::new(Spending::default()))))
         .expect("always initialized");
     let mut kept = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (Ok(acts), Ok(decisions)) = (super::catalog::activations(paths), super::catalog::decisions(paths)) else {
-        return Vec::new();
-    };
+    let acts = super::catalog::activations(paths)?;
+    let decisions = super::catalog::decisions(paths)?;
     let mut changed = HashSet::new();
     if since < kept.floor
         || !Arc::ptr_eq(&kept.activations, &acts.generation)
@@ -365,21 +378,24 @@ pub fn spent(reads: &ReadCache, paths: &Paths, since: i64, until: i64) -> Vec<Sp
     }
     changed.extend(&acts.open);
     for id in changed {
+        // Replace an activation's calls only after reading them. The cursor advances after the entire pass.
+        let calls = calls_of(reads, paths, id, &decisions)?;
         for key in kept.by_id.remove(id).into_iter().flatten() {
             kept.times.remove(&key);
         }
         let floor = kept.floor;
-        for (n, call) in calls_of(reads, paths, id, &decisions).into_iter().enumerate().filter(|(_, c)| c.at >= floor) {
+        for (n, call) in calls.into_iter().enumerate().filter(|(_, c)| c.at >= floor) {
             let key = (call.at, id.clone(), n);
             kept.by_id.entry(id.clone()).or_default().push(key.clone());
             kept.times.insert(key, call);
         }
     }
     kept.positions = (acts.lines.len(), decisions.rows.len());
-    kept.times
+    Ok(kept
+        .times
         .range((since, String::new(), 0)..(until, String::new(), 0))
         .map(|((_, id, _), call)| Spent { activation: id.clone(), call: call.clone() })
-        .collect()
+        .collect())
 }
 
 fn usage_of(decision: &Decision) -> Usage {
@@ -619,7 +635,7 @@ mod tests {
 
         fn spent(&self, since: i64, until: i64) -> (usize, u64, f64) {
             let now = self.now.timestamp_millis();
-            let spent = spent(&self.reads, &self.paths, now - since * 1000, now - until * 1000);
+            let spent = spent(&self.reads, &self.paths, now - since * 1000, now - until * 1000).unwrap();
             let mut usage = Usage::default();
             spent.iter().for_each(|spent| usage.add(&spent.call.usage));
             (spent.len(), usage.input_tokens, usage.cost)
@@ -682,6 +698,33 @@ mod tests {
             "spent, with no decision"
         );
         assert_eq!((ended.state.as_str(), ended.cost), ("finished", 0.75));
+    }
+
+    /// A CLI can report a model call without reporting tokens. Its journal entry can arrive later.
+    #[test]
+    fn calls_without_reported_usage_keep_their_model_and_time() {
+        let home = Home::new();
+        home.created("a-runner", 100);
+        for (ago, model) in [(90, "agy/example"), (70, "codex/example")] {
+            home.event(
+                "a-runner",
+                json!({ "event": "assistantTurn", "at": home.ago(ago), "thinking": "", "text": "",
+                    "toolCalls": [], "stopReason": "stop", "external": true, "model": model }),
+            );
+        }
+        let observed = || {
+            // Include the calls, then end the window before the decision.
+            let calls =
+                spent(&home.reads, &home.paths, ms_of(&home.ago(95)).unwrap(), ms_of(&home.ago(65)).unwrap()).unwrap();
+            calls.into_iter().map(|spent| (spent.call.model, spent.call.external, spent.call.usage)).collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("agy/example".to_owned(), true, Usage::default()),
+            ("codex/example".to_owned(), true, Usage::default()),
+        ];
+        assert_eq!(observed(), expected, "open activation");
+        home.decided("a-runner", 10, 0, 0.0);
+        assert_eq!(observed(), expected, "the decision cannot move or rename a recorded call");
     }
 
     /// Before D107 only the end said what was spent, and a log may be gone: the journal's line

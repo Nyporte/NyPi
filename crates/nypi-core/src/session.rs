@@ -21,6 +21,9 @@ pub const SESSION_VERSION: u32 = 3;
 
 const COMPACTION_SUMMARY_PREFIX: &str =
     "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+/// Type of the non-model session entry that identifies a task round for recovery.
+const TASK_ROUND: &str = "nypi-task-round";
+
 const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,8 +357,25 @@ impl SessionStore {
     }
 
     pub fn append_model_change(&mut self, provider: &str, model_id: &str) -> anyhow::Result<String> {
+        self.append_model_selection(provider, model_id, None)
+    }
+
+    /// Save a model selection and any resulting level as one write on the current branch.
+    pub(crate) fn append_model_selection(
+        &mut self,
+        provider: &str,
+        model_id: &str,
+        thinking: Option<&str>,
+    ) -> anyhow::Result<String> {
         let meta = self.next_meta();
-        self.append(Entry::ModelChange { meta, provider: provider.into(), model_id: model_id.into() })
+        let id = meta.id.clone();
+        let mut entries = vec![Entry::ModelChange { meta, provider: provider.into(), model_id: model_id.into() }];
+        if let Some(level) = thinking {
+            let meta = self.next_meta_after(Some(&id));
+            entries.push(Entry::ThinkingLevelChange { meta, thinking_level: level.into() });
+        }
+        self.append_all(entries)?;
+        Ok(id)
     }
 
     pub fn append_thinking_change(&mut self, level: &str) -> anyhow::Result<String> {
@@ -433,6 +453,51 @@ impl SessionStore {
         path
     }
 
+    /// A Pi custom entry marks the branch where an accepted task round starts, invisible to models.
+    pub(crate) fn append_task_round(&mut self, task: &crate::ledger::TaskId, round: u32) -> anyhow::Result<String> {
+        let meta = self.next_meta();
+        let raw = serde_json::json!({"type":"custom", "customType":TASK_ROUND, "id":meta.id,
+            "parentId":meta.parent_id, "timestamp":meta.timestamp, "data":{"task":task,"round":round}});
+        self.append(Entry::Other { meta, raw })
+    }
+
+    /// Check the saved branch before resuming. Neither an older answer to the same words nor
+    /// added context in the current prompt changes which round owns that message.
+    pub(crate) fn round_saw_prompt(
+        &self,
+        marker: &str,
+        task: &crate::ledger::TaskId,
+        round: u32,
+        accepted: &std::collections::BTreeMap<crate::ledger::TaskId, crate::ledger::TaskRecord>,
+    ) -> anyhow::Result<bool> {
+        let branch = self.branch();
+        let entry = |e: &Entry| matches!(e, Entry::Other { raw, .. } if raw["type"] == "custom" && raw["customType"] == TASK_ROUND);
+        let Some(at) = branch.iter().position(|e| e.id() == marker) else {
+            anyhow::bail!("The session branch no longer contains the start of task {task} round {round}");
+        };
+        anyhow::ensure!(
+            entry(branch[at])
+                && matches!(branch[at], Entry::Other {raw,..}
+            if raw["data"]["task"] == task.0 && raw["data"]["round"].as_u64() == Some(u64::from(round))),
+            "The saved session marker does not identify task {task} round {round}"
+        );
+        let tail = &branch[at + 1..];
+        // A marker is written before its ledger admission. A failed admission left no work.
+        for newer in tail.iter().filter(|e| entry(e)) {
+            let Entry::Other { raw, .. } = newer else { unreachable!() };
+            let owner = raw["data"]["task"].as_str().ok_or_else(|| anyhow::anyhow!("Invalid task round marker"))?;
+            let number = raw["data"]["round"].as_u64().ok_or_else(|| anyhow::anyhow!("Invalid task round number"))?;
+            if let Some(record) = accepted.get(&crate::ledger::TaskId(owner.into())) {
+                anyhow::ensure!(
+                    record.session_round.as_ref().map(|start| start.entry.as_str()) != Some(newer.id())
+                        && u64::from(record.round) <= number,
+                    "Another task round has since opened on this session branch"
+                );
+            }
+        }
+        Ok(tail.iter().any(|e| matches!(e, Entry::Message { message: Message::User(_), .. })))
+    }
+
     /// Record a shell command the user ran, as Pi's `bashExecution` message entry.
     pub fn append_bash_execution(&mut self, run: &BashExecution) -> anyhow::Result<String> {
         let meta = self.next_meta();
@@ -505,11 +570,16 @@ impl SessionStore {
     }
 
     fn next_meta(&self) -> Meta {
+        self.next_meta_after(self.leaf.as_deref())
+    }
+
+    /// A parent in the same pending append does not appear in the index yet.
+    fn next_meta_after(&self, parent: Option<&str>) -> Meta {
         let mut id = short_id();
-        while self.by_id.contains_key(&id) {
+        while self.by_id.contains_key(&id) || parent == Some(id.as_str()) {
             id = short_id();
         }
-        Meta { id, parent_id: self.leaf.clone(), timestamp: chrono::Utc::now().to_rfc3339() }
+        Meta { id, parent_id: parent.map(str::to_owned), timestamp: chrono::Utc::now().to_rfc3339() }
     }
 
     fn append(&mut self, entry: Entry) -> anyhow::Result<String> {

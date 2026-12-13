@@ -4,8 +4,8 @@ import clsx from "clsx";
 import type { Telemetry } from "@/api/types";
 import { cacheHit, cost, duration, pct, plural, tokens } from "@/lib/format";
 import { CacheLine } from "@/components/charts/CacheLine";
-import { CostBars } from "@/components/charts/CostBars";
-import { PLANE } from "@/lib/words";
+import { CostBars, dailyCost } from "@/components/charts/CostBars";
+import { MODEL_SERVICE, PLANE } from "@/lib/words";
 import { Meter, PlaneDot, SectionTitle } from "@/components/ui";
 
 function Tile({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: string }) {
@@ -21,7 +21,7 @@ function Tile({ label, value, sub, tone }: { label: string; value: string; sub?:
 export function Economics({ t }: { t: Telemetry }) {
   const sum = t.daily.reduce(
     (a, d) => ({
-      cost: a.cost + d.chatCost + d.principalCost + d.workerCost,
+      cost: a.cost + dailyCost(d),
       input: a.input + d.inputTokens,
       read: a.read + d.cacheReadTokens,
       write: a.write + d.cacheWriteTokens,
@@ -38,7 +38,7 @@ export function Economics({ t }: { t: Telemetry }) {
     <div className="space-y-10">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <Tile label="外部编码 Agent" value={plural(t.externalRuns, "次运行")} sub="由 Agent 账户结算，订阅费用单独支付" />
-        <Tile label="NyPi API 花费" value={cost(sum.cost)} sub={t.days > 1 ? `日均 ${cost(sum.cost / t.days)}` : "今日累计"} />
+        <Tile label="API 费用估算" value={cost(sum.cost)} sub={t.days > 1 ? `日均 ${cost(sum.cost / t.days)}` : "今日累计"} />
         <Tile label="Cache Hit" value={pct(hit)} tone={hit != null && hit < 50 ? "text-warn" : undefined} sub={`${tokens(sum.read)} 读自缓存`} />
         <Tile label="Token" value={tokens(sum.input + sum.read + sum.write + sum.output)} sub={`未缓存输入 ${tokens(sum.input)} · 输出 ${tokens(sum.output)}`} />
         <Tile label="错误" value={String(sum.errors)} tone={sum.errors ? "text-err" : undefined} sub={`完成 ${plural(sum.done, "个任务")} · 失败 ${sum.failed} 个`} />
@@ -46,7 +46,7 @@ export function Economics({ t }: { t: Telemetry }) {
 
       <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
         <section className="rounded-lg border bg-raised p-5 shadow-soft">
-          <SectionTitle>各平面每日花费</SectionTitle>
+          <SectionTitle>每日模型费用</SectionTitle>
           <CostBars daily={t.daily} />
         </section>
         <section className="rounded-lg border bg-raised p-5 shadow-soft">
@@ -102,6 +102,31 @@ export function Economics({ t }: { t: Telemetry }) {
           })}
         </div>
       </section>
+
+      {/* The model table includes these same calls. Grouping by purpose explains the auxiliary portion. */}
+      {t.byService.length > 0 && (
+        <section>
+          <SectionTitle>辅助模型调用</SectionTitle>
+          <table className="num w-full rounded-lg border bg-raised text-sm">
+            <thead>
+              <tr className="border-b text-left text-2xs text-ink-3">
+                <th className="px-5 py-2.5 font-medium">用途</th>
+                <th className="px-5 py-2.5 text-right font-medium">调用</th>
+                <th className="px-5 py-2.5 text-right font-medium">费用估算</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-ink/[0.06]">
+              {t.byService.map((row) => (
+                <tr key={row.service}>
+                  <td className="px-5 py-2.5">{MODEL_SERVICE[row.service]}</td>
+                  <td className="px-5 py-2.5 text-right">{row.calls}</td>
+                  <td className="px-5 py-2.5 text-right">{cost(row.cost)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
 
       <section>
         <SectionTitle>按模型</SectionTitle>

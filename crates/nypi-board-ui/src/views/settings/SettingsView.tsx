@@ -1,5 +1,5 @@
 // Settings (`/settings`, decision D106): the model and thinking level each part of Lucia runs on,
-// who runs the Principal (decision D137, on the Principal's card), the specialists Lucia can hand
+// the executor orders and per-harness models (D170), the specialists Lucia can hand
 // work to (read only), and every prompt she reads, editable with ⌘S, the built-in text one click
 // away, and Restore default asked twice. The board sends each card as facts (its slot, what runs
 // without a model of its own, from when a choice applies) and the page words them (decision D148,
@@ -8,16 +8,16 @@
 // closing or reloading the page asks (beforeunload), and so does following a link inside the
 // board (the app uses a `BrowserRouter`, which has no navigation blocker; the browser's own Back
 // button is not asked about).
-import { HARNESS_READINESS } from "@/lib/words";
+import { HARNESS_READINESS, HARNESS_UNAVAILABLE } from "@/lib/words";
 import clsx from "clsx";
 import { ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { act } from "@/api/client";
-import type { Action, ModelChoice, ModelSetting, PrincipalSetting, PromptSetting, SettingsView as SettingsData } from "@/api/types";
+import type { ModelChoice, ModelSetting, RunnerCatalog, PromptSetting, SettingsView as SettingsData } from "@/api/types";
 import { useApi } from "@/lib/useApi";
 import { byProvider, modelLabel, offered } from "@/lib/models";
-import { principalWords, runnerLabel } from "@/lib/principal";
+import { RunnerCard } from "./RunnerCard";
 import { modelCardId } from "@/lib/routes";
 import { APPLIES_FROM, SLOT, sameAs } from "@/lib/words";
 import { Reveal } from "@/components/detail/parts";
@@ -28,18 +28,15 @@ import { AutonomySection } from "./Autonomy";
 /** The chip that says what a card's part runs on now. */
 const NOW = "mt-1 max-w-[50%] truncate rounded-sm bg-ink/[0.05] px-1.5 py-0.5 text-2xs";
 
-/** One part's card, worded by its slot. `principal` is given to the Principal's card alone: who
- * runs the Principal is chosen there, beside the model that NyPi's own loop runs it on or falls
- * back to. `lit` while the address names the card. */
-export function ModelSlot({ setting, catalog, levels, all, reload, principal, lit }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void; principal?: PrincipalSetting; lit?: boolean }) {
+/** A native model slot with its thinking level and inheritance. Deep links highlight its card. */
+export function ModelSlot({ setting, catalog, levels, all, reload, lit }: { setting: ModelSetting; catalog: ModelChoice[]; levels: string[]; all: boolean; reload: () => void; lit?: boolean }) {
   const [busy, setBusy] = useState(false);
   const words = SLOT[setting.slot];
   const chosen = setting.model ?? null;
   const groups = byProvider(offered(catalog, all, chosen));
-  const planning = principal && principalWords(principal);
   const inherits = setting.fallback ? sameAs(setting.fallback) : null;
   // What it runs on now: a name (a runner, a model) as code, or the page's words for having none.
-  const named = planning?.now ?? chosen;
+  const named = chosen;
   const now = named ?? inherits ?? "未选择";
   const choose = async (value: string) => {
     setBusy(true);
@@ -55,17 +52,10 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal, li
     setBusy(false);
     reload();
   };
-  // The board's own answer is shown: it says from when, or why not.
-  const run = async (action: Action) => {
-    setBusy(true);
-    await act(action);
-    setBusy(false);
-    reload();
-  };
   return (
     <article
       id={modelCardId(setting.slot)}
-      className={clsx("flex scroll-mt-6 flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", principal && "md:col-span-2", lit && "ring-2 ring-accent/40")}
+      className={clsx("flex scroll-mt-6 flex-col rounded-lg border bg-raised p-5 shadow-soft transition-opacity", busy && "opacity-70", lit && "ring-2 ring-accent/40")}
       aria-busy={busy || undefined}
     >
       <div className="flex items-start justify-between gap-3">
@@ -81,28 +71,9 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal, li
         )}
       </div>
       <p className="mt-1.5 text-sm text-ink-2">{words.about}</p>
-      {planning && <p className="mt-2 text-sm text-ink">{planning.runs}</p>}
-      {planning?.problem && (
-        <p className="mt-2 flex items-center gap-2 text-xs text-warn" role="status">
-          <span className="dot shrink-0 bg-warn" />
-          {planning.problem}
-        </p>
-      )}
       <div className="mt-auto flex flex-wrap gap-3 pt-4">
-        {principal && (
-          <label className="min-w-[200px] flex-[2]">
-            <span className="text-2xs font-medium text-ink-3">运行方</span>
-            <select className="field mt-1 text-sm touch:text-base" value={principal.runner} disabled={busy} onChange={(e) => run({ action: "setPrincipalRunner", runner: e.target.value })}>
-              {principal.choices.map((c) => (
-                <option key={c.runner} value={c.runner} disabled={!c.available && c.runner !== principal.runner}>
-                  {runnerLabel(c)}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
         <label className="min-w-[200px] flex-[3]">
-          <span className="text-2xs font-medium text-ink-3">{planning?.modelLabel ?? "模型"}</span>
+          <span className="text-2xs font-medium text-ink-3">模型</span>
           <select className="field mt-1 text-sm touch:text-base" value={chosen ?? ""} disabled={busy} onChange={(e) => choose(e.target.value)}>
             {inherits ? <option value="">{inherits}</option> : !chosen && <option value="" disabled>选择模型</option>}
             {groups.map(([provider, models]) => (
@@ -131,18 +102,6 @@ export function ModelSlot({ setting, catalog, levels, all, reload, principal, li
           </label>
         )}
       </div>
-      {principal?.agent && (
-        <label className="mt-4 flex w-fit cursor-pointer items-center gap-2.5 text-sm text-ink-2">
-          <input
-            type="checkbox"
-            className="h-4 w-4 accent-accent"
-            checked={principal.fallbackToNative}
-            disabled={busy}
-            onChange={(e) => run({ action: "setPrincipalFallback", enabled: e.target.checked })}
-          />
-          {principal.agent} 失败时回退到 NyPi 内置循环
-        </label>
-      )}
     </article>
   );
 }
@@ -272,13 +231,27 @@ export function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: Pr
 export function Harnesses({ harnesses }: { harnesses: import("@/api/types").HarnessHealth[] }) {
   return <section className="mt-12"><SectionTitle>本机编码 Agent</SectionTitle>
     <ul className="divide-y rounded-lg border bg-raised px-5">{harnesses.map(h => <li key={h.name} className="py-3">
-      <strong>{h.name}</strong> · {HARNESS_READINESS[h.readiness]} · <code>{h.binary}</code>
+      <strong>{h.name}</strong> · {h.check?.unavailable ? HARNESS_UNAVAILABLE[h.check.unavailable] : HARNESS_READINESS[h.readiness]} · <code>{h.binary}</code>
       <p className="text-xs text-ink-2">{h.check ? `最近检查${h.check.passed ? "通过" : "失败"} · ${h.check.at}` : "尚未检查"} · <code>nypi acp check {h.name}</code></p>
     </li>)}</ul></section>;
 }
 
 export function SettingsView() {
-  const { data, error, reload } = useApi<SettingsData>("/api/settings");
+  const { data, error, reload, loading } = useApi<SettingsData>("/api/settings");
+  // One fresh discovery shared by both cards on every visit. Saving a choice only refreshes settings.
+  const probe = useApi<RunnerCatalog>("/api/settings/runners");
+  const reloadProbe = probe.reload;
+  // Returning to an open settings tab is another visit. Both cards share one discovery.
+  useEffect(() => {
+    const onVisible = () => {
+      if (!document.hidden) {
+        reload();
+        reloadProbe();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [reload, reloadProbe]);
   const [all, setAll] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const keyed = useMemo(() => data?.catalog.filter((m) => m.ready).length ?? 0, [data]);
@@ -329,17 +302,14 @@ export function SettingsView() {
                 模型
               </SectionTitle>
               <div className="grid gap-3 md:grid-cols-2">
-                {data.models.map((m) => (
-                  <ModelSlot
-                    key={m.key}
-                    setting={m}
-                    catalog={data.catalog}
-                    levels={data.levels}
-                    all={all}
-                    reload={reload}
-                    principal={m.slot === "principal" ? data.principal : undefined}
-                    lit={named === modelCardId(m.slot)}
-                  />
+                {data.models.map((m) => m.slot === "principal" || m.slot === "work" ? (
+                  <RunnerCard key={m.key} role={m.slot === "work" ? "worker" : "principal"}
+                    setting={m} config={m.slot === "work" ? data.worker : data.principal}
+                    harnesses={data.harnesses} probe={probe} catalog={data.catalog} levels={data.levels}
+                    all={all} loading={loading} reload={reload} lit={named === modelCardId(m.slot)} />
+                ) : (
+                  <ModelSlot key={m.key} setting={m} catalog={data.catalog} levels={data.levels}
+                    all={all} reload={reload} lit={named === modelCardId(m.slot)} />
                 ))}
               </div>
             </section>

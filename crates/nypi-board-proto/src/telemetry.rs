@@ -16,6 +16,8 @@ pub struct Telemetry {
     pub daily: Vec<DailyBucket>,
     /// `chat`, `principal`, `worker`, in that order.
     pub by_plane: Vec<PlaneMetrics>,
+    /// Auxiliary provider calls by purpose, including attempts that returned an error.
+    pub by_service: Vec<ServiceMetrics>,
     /// The costliest first.
     pub by_model: Vec<ModelMetrics>,
     /// The most called first.
@@ -32,6 +34,8 @@ pub struct DailyBucket {
     pub chat_cost: f64,
     pub principal_cost: f64,
     pub worker_cost: f64,
+    /// Cost of auxiliary provider calls on this local day.
+    pub service_cost: f64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
@@ -41,6 +45,28 @@ pub struct DailyBucket {
     pub tasks_done: u32,
     pub tasks_failed: u32,
     pub errors: u32,
+}
+
+/// Purpose of a model call made outside the three conversation planes.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelService {
+    Reflection,
+    Portrait,
+    Observer,
+    Guardian,
+    Compaction,
+}
+
+/// Usage recorded for one auxiliary service during the window.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMetrics {
+    pub service: ModelService,
+    pub calls: u32,
+    pub cost: f64,
 }
 
 /// What one plane spent and how its calls went.

@@ -77,7 +77,7 @@ pub struct TaskBrief {
     #[serde(skip_serializing_if = "ReviewPolicy::is_immediate")]
     pub review_policy: ReviewPolicy,
     /// Who carries it out (decision D109): NyPi's own worker or a coding agent over ACP; `auto`
-    /// leaves it to `tasks.defaultRunner`.
+    /// selects the configured worker order.
     #[serde(skip_serializing_if = "WorkerRunner::is_auto")]
     pub runner: WorkerRunner,
     /// The thinking level the Principal chose for a NyPi worker's run of it (decision D113);
@@ -135,6 +135,50 @@ pub fn done_when_in(brief: &str) -> Option<String> {
 }
 
 impl TaskBrief {
+    /// The first prompt an ACP agent gets: the brief, how to work, and how to report
+    /// (`worker-agy-envelope`). The vault is NyPi's: the agent reports in its reply, and the
+    /// harness keeps that reply as the workspace's `report.md`.
+    pub(crate) fn for_agent(
+        &self,
+        paths: &crate::config::Paths,
+        workspace: Option<&str>,
+        fabric_note: Option<&str>,
+        prompts: &crate::prompt_book::PromptBook,
+    ) -> String {
+        let text = self.for_worker(None, prompts);
+        let workspace_note = workspace
+            .map(|w| {
+                format!(
+                    "- NyPi keeps this task's notes in its own workspace ({w}/), which you cannot write. Put \
+                     your findings in your final reply; NyPi saves it there as report.md.\n"
+                )
+            })
+            .unwrap_or_default();
+        let goal_plan = self
+            .goal
+            .as_deref()
+            .and_then(|goal| crate::campaign::project_plan(paths, goal))
+            .map(|plan| {
+                format!(
+                    "\nThe goal this task serves, and its plan (for context):\n{}\n",
+                    crate::campaign::plan_section_with(&plan, prompts)
+                )
+            })
+            .unwrap_or_default();
+        prompts.render(
+            "worker-agy-envelope",
+            &[
+                ("brief", &text),
+                ("workspace_note", &workspace_note),
+                (
+                    "fabric_note",
+                    fabric_note.map(|note| format!("{}\n", note.trim_end())).as_deref().unwrap_or_default(),
+                ),
+                ("goal_plan", &goal_plan),
+            ],
+        )
+    }
+
     /// A lean task (decisions D113, D144): no workspace, and its Done answer goes to the user
     /// with no review; a quick lookup, or a focused request a single run carries out and checks.
     pub fn is_lean(&self) -> bool {
@@ -157,6 +201,7 @@ impl TaskBrief {
             thinking: self.run_thinking(),
             origin: None,
             attachments: self.attachments.clone(),
+            executor_brief: None,
         }
     }
 
@@ -280,8 +325,6 @@ impl Settlement {
 
 struct Run {
     brief: TaskBrief,
-    /// What carries it out: `Native`, or the ACP agent by name.
-    runner: WorkerRunner,
     workspace: Option<String>,
     /// The worker of its own runtime, beside the conversation's.
     worker: WorkerHandle,
@@ -505,40 +548,9 @@ impl TaskPool {
         let slot = self.slot().await;
         let task = ledger::new_task_id();
         let settings = self.0.own.settings_now().tasks;
-        let mut runner = self.route(&brief, &settings)?;
-        let specialist = match &brief.specialist {
-            Some(name) => Some(self.specialist(name)?),
-            None => None,
-        };
         let prompts = crate::prompt_book::PromptBook::new(&self.0.own.paths());
-        // An ACP agent is started and its session opened before the task is handed to it, so an
-        // agent that cannot run leaves the task to NyPi's own worker before anything was done.
-        let mut acp_worker = None;
-        let mut fabric_note = None;
-        if let WorkerRunner::Acp(agent) = &runner {
-            match self.beside_acp(&task, agent, &brief).await {
-                Ok((worker, note)) => {
-                    fabric_note = note;
-                    acp_worker = Some(worker);
-                }
-                Err(error) => {
-                    let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
-                    let fallback = settings.acp_agent(agent).is_none_or(|agent| agent.fallback_to_native);
-                    if explicit && !fallback {
-                        return Err(format!("The coding agent {agent} could not take the task: {error}"));
-                    }
-                    self.0.own.inspector().alert(crate::inspector::Alert::new(
-                        crate::inspector::AlertLevel::Warning,
-                        format!("{agent} could not take task {task} ({error}); NyPi's own worker carries it out"),
-                    ));
-                    runner = WorkerRunner::Native;
-                }
-            }
-        }
-        let worker = match acp_worker {
-            Some(worker) => worker,
-            None => self.beside(&task, specialist.as_ref()).await?,
-        };
+        let may_handoff = brief.specialist.is_none() && settings.order(&brief.runner)?.len() > 1;
+        let (runner, worker, fabric_note) = self.prepare_worker(&task, &brief, settings).await?;
         // A workspace is the principal's choice (decision D105); without one stated, a brief
         // that says what counts as done is worth one. A quick lookup leaves nothing in the vault,
         // and neither does a task nothing could carry out: it is made once a worker is there
@@ -546,10 +558,16 @@ impl TaskPool {
         let worth = brief.workspace.unwrap_or(!brief.done_when.trim().is_empty());
         let workspace = if worth { self.provision(&brief, &task) } else { None };
         let text = match &runner {
-            WorkerRunner::Acp(_) => self.envelope(&brief, workspace.as_deref(), fabric_note.as_deref(), &prompts),
+            WorkerRunner::Acp(_) => {
+                brief.for_agent(&self.0.own.paths(), workspace.as_deref(), fabric_note.as_deref(), &prompts)
+            }
             _ => brief.for_worker(workspace.as_deref(), &prompts),
         };
-        let request = self.request(&brief, task.clone(), workspace.clone(), 0);
+        let mut request = self.request(&brief, task.clone(), workspace.clone(), 0);
+        if may_handoff {
+            // Render the original request for whichever executor actually accepts a clean handoff.
+            request.executor_brief = Some(Box::new(brief.clone()));
+        }
         // The task is known before its run can settle (decision D131): its settlement takes the
         // same lock, so one that comes at once waits for the entry rather than finding none, and
         // the run is neither lost nor left holding a `tasks.maxConcurrent` slot for good.
@@ -565,7 +583,6 @@ impl TaskPool {
             }
         };
         let run = Run {
-            runner: runner.clone(),
             brief,
             workspace: workspace.clone(),
             worker,
@@ -591,106 +608,91 @@ impl TaskPool {
         crate::specialist::find(&paths, &self.0.own.cwd(), name).map_err(|error| format!("{error:#}"))
     }
 
-    /// What carries a task out (decision D109): NyPi's own worker for another device, else the
-    /// brief's runner, else `tasks.defaultRunner`, when that agent can run here. An agent that
-    /// cannot is passed over for NyPi's own worker, with a warning the first time, unless the
-    /// brief named it and it is set not to fall back.
-    fn route(&self, brief: &TaskBrief, settings: &TaskSettings) -> Result<WorkerRunner, String> {
-        if brief.specialist.is_some() {
+    /// Select on the target device before handing off the brief. A failed attempt has no task
+    /// side effects and consumes neither a second task id nor a second pool permit.
+    async fn prepare_worker(
+        &self,
+        task: &TaskId,
+        brief: &TaskBrief,
+        mut settings: TaskSettings,
+    ) -> Result<(WorkerRunner, WorkerHandle, Option<String>), String> {
+        let specialist = brief.specialist.as_deref().map(|name| self.specialist(name)).transpose()?;
+        let wanted = if specialist.is_some() {
             if let WorkerRunner::Acp(agent) = &brief.runner {
-                return Err(format!(
-                    "a task cannot name both a specialist and the coding agent {agent}; leave runner at auto or \
-                     native for a specialist"
-                ));
+                return Err(format!("a task cannot name both a specialist and coding agent {agent}"));
             }
-            return Ok(WorkerRunner::Native);
-        }
-        let wanted = match &brief.runner {
-            WorkerRunner::Auto => settings.default_runner.clone(),
-            named => named.clone(),
+            &WorkerRunner::Native
+        } else {
+            &brief.runner
         };
-        let WorkerRunner::Acp(agent) = wanted else { return Ok(WorkerRunner::Native) };
-        let explicit = matches!(&brief.runner, WorkerRunner::Acp(_));
-        let profile = settings.acp_agent(&agent);
-        // A device decides what it hosts: the hub need not know the agent itself.
-        let fallback = profile.is_none_or(|profile| profile.fallback_to_native);
-        let named = brief.place.as_ref().and_then(|place| place.device.clone());
-        // A device a runtime with no register of devices cannot reach by name is not this computer.
-        if named.is_some() && !self.0.own.knows_devices() {
-            return Ok(WorkerRunner::Native);
-        }
-        let remote = named.filter(|device| self.0.own.is_other_device(device));
-        let reached = match (&remote, profile) {
-            // A harness on another device (decision D110): as that device declares it.
-            (Some(device), _) => self.0.own.acp_reachable_on(device, &agent),
-            (None, Some(profile)) => self.0.own.acp_reachable(&agent, profile),
-            (None, None) if explicit => {
-                return Err(format!(
-                    "No coding agent is named {agent}. The user's agents: {}; or use runner native.",
-                    settings.acp_agent_names().join(", ")
-                ));
+        let mut failures = Vec::new();
+        let mut outages_seen = Vec::new();
+        let order = settings.order(wanted)?;
+        let home = self.0.own.paths().home;
+        let outages = crate::acp_worker::availability::Outages::for_home(&home);
+        let device =
+            brief.place.as_ref().and_then(|p| p.device.as_deref()).filter(|name| self.0.own.is_other_device(name));
+        for (i, runner) in order.iter().cloned().enumerate() {
+            // Opening a prior session may have waited on another process or device.
+            if i > 0 {
+                settings = self.0.own.settings_now().tasks;
+                if !settings.allows_admitted(wanted, &runner) {
+                    failures.push(format!("{} is outside the current Worker order", runner.name()));
+                    continue;
+                }
             }
-            (None, None) => return Ok(WorkerRunner::Native),
-        };
-        let at = remote.as_ref().map(|device| format!(" on {device}")).unwrap_or_default();
-        match reached {
-            Ok(()) => Ok(WorkerRunner::Acp(agent)),
-            Err(why) if explicit && !fallback => Err(format!("The coding agent {agent}{at} cannot run: {why}")),
-            Err(Unreachable::Scripted) => Ok(WorkerRunner::Native),
-            Err(Unreachable::Missing(why)) => {
-                warn_once(&format!("{agent}{at}"), || {
-                    self.0.own.inspector().alert(crate::inspector::Alert::new(
-                        crate::inspector::AlertLevel::Warning,
-                        format!("Tasks run on NyPi's own worker: {why}"),
-                    ));
-                });
-                Ok(WorkerRunner::Native)
+            let attempt = match &runner {
+                WorkerRunner::Acp(agent) => match self.reachable(brief, &settings, agent) {
+                    Ok(()) => self.beside_acp(task, agent, brief, &order[i + 1..]).await,
+                    Err(Unreachable::Scripted) => Err("no scripted connection".into()),
+                    Err(Unreachable::Missing(why)) => Err(why),
+                },
+                WorkerRunner::Native => {
+                    let remaining = if specialist.is_some() { &[][..] } else { &order[i + 1..] };
+                    self.beside(task, specialist.as_ref(), remaining).await.map(|worker| (worker, None))
+                }
+                WorkerRunner::Auto => unreachable!("resolved before admission"),
+            };
+            match attempt {
+                Ok((worker, note)) => {
+                    if !failures.is_empty() {
+                        self.warn(format!("{}; task {task} runs on {}", failures.join("; "), runner.name()));
+                    }
+                    return Ok((runner, worker, note));
+                }
+                Err(error) => {
+                    let reason = format!("{} could not take task {task}: {error}", runner.name());
+                    if self.0.own.outage_reported(&outages, device, runner.name()) {
+                        outages_seen.push(reason);
+                    } else {
+                        failures.push(reason);
+                    }
+                }
+            }
+            // A named specialist can only run with its own native profile.
+            if specialist.is_some() {
+                break;
             }
         }
+        failures.extend(outages_seen);
+        Err(format!("No executor could take the task: {}", failures.join("; ")))
     }
 
-    /// The first prompt an ACP agent gets: the brief, how to work, and how to report
-    /// (`worker-agy-envelope`). The vault is NyPi's: the agent reports in its reply, and the
-    /// harness keeps that reply as the workspace's `report.md`.
-    fn envelope(
-        &self,
-        brief: &TaskBrief,
-        workspace: Option<&str>,
-        fabric_note: Option<&str>,
-        prompts: &crate::prompt_book::PromptBook,
-    ) -> String {
-        let text = brief.for_worker(None, prompts);
-        let workspace_note = workspace
-            .map(|w| {
-                format!(
-                    "- NyPi keeps this task's notes in its own workspace ({w}/), which you cannot write. Put \
-                     your findings in your final reply; NyPi saves it there as report.md.\n"
-                )
-            })
-            .unwrap_or_default();
-        let goal_plan = brief
-            .goal
-            .as_deref()
-            .and_then(|goal| crate::campaign::project_plan(&self.0.own.paths(), goal))
-            .map(|plan| {
-                format!(
-                    "\nThe goal this task serves, and its plan (for context):\n{}\n",
-                    crate::campaign::plan_section_with(&plan, prompts)
-                )
-            })
-            .unwrap_or_default();
-        prompts.render(
-            "worker-agy-envelope",
-            &[
-                ("brief", &text),
-                ("workspace_note", &workspace_note),
-                (
-                    "fabric_note",
-                    fabric_note.map(|note| format!("{}\n", note.trim_end())).as_deref().unwrap_or_default(),
-                ),
-                ("goal_plan", &goal_plan),
-            ],
-        )
+    /// Local profiles and the target device's advertised harnesses have different authorities.
+    fn reachable(&self, brief: &TaskBrief, settings: &TaskSettings, agent: &str) -> Result<(), Unreachable> {
+        let named = brief.place.as_ref().and_then(|focus| focus.device.as_deref());
+        if let Some(device) = named {
+            if !self.0.own.knows_devices() {
+                return Err(Unreachable::Missing(format!("device {device} is unknown")));
+            }
+            if self.0.own.is_other_device(device) {
+                return self.0.own.acp_reachable_on(device, agent);
+            }
+        }
+        let profile = settings
+            .acp_agent(agent)
+            .ok_or_else(|| Unreachable::Missing(format!("No coding agent is named {agent}")))?;
+        self.0.own.acp_reachable(agent, profile)
     }
 
     /// A runtime of the task's own whose turns run in the ACP agent `agent`, its session open on
@@ -700,16 +702,23 @@ impl TaskPool {
         task: &TaskId,
         agent: &str,
         brief: &TaskBrief,
+        remaining: &[WorkerRunner],
     ) -> Result<(WorkerHandle, Option<String>), String> {
         // Its runtime is fitted for the agent (decision D124): what the task's fabric offers,
         // the conversation's model catalog, and none of the hub's MCP servers (decision D111).
         let options = crate::runtime::RuntimeOptions {
-            engine: crate::runtime::Engine::Acp,
+            // Fit the native tools only if this task may need them after a clean refusal.
+            engine: if remaining.contains(&WorkerRunner::Native) {
+                crate::runtime::Engine::Model
+            } else {
+                crate::runtime::Engine::Acp
+            },
             ..self.0.own.beside(&format!("task:{task}"))
         };
         let mut runtime = self.runtime_for(options, "worker")?;
+        runtime.remaining_executors = remaining.iter().cloned().collect();
         let acp = runtime.use_acp_agent(agent, Some(task), brief.place.clone())?;
-        acp.connect().await?;
+        acp.connect_reporting(self.0.own.inspector(), remaining.first().map(WorkerRunner::name)).await?;
         let note = acp.fabric_note().map(str::to_string);
         Ok((self.spawn_beside(runtime, task), note))
     }
@@ -721,6 +730,7 @@ impl TaskPool {
         &self,
         task: &TaskId,
         specialist: Option<&crate::specialist::Specialist>,
+        remaining: &[WorkerRunner],
     ) -> Result<WorkerHandle, String> {
         let thread = format!("task:{task}");
         let own = self.0.own.beside(&thread);
@@ -731,7 +741,8 @@ impl TaskPool {
             }
             None => (own, "worker".to_string()),
         };
-        let runtime = self.runtime_for(options, &owner)?;
+        let mut runtime = self.runtime_for(options, &owner)?;
+        runtime.remaining_executors = remaining.iter().cloned().collect();
         Ok(self.spawn_beside(runtime, task))
     }
 
@@ -941,7 +952,7 @@ impl TaskPool {
                 pulse: run.pulse.clone(),
                 settlement,
             };
-            (review, run.runner.clone(), run.reported)
+            (review, run.worker.executor(), run.reported)
         };
         // What is written to disk is written with the pool let go: every reader of the pool
         // (chat's status, the Principal's tools) would otherwise wait on the vault and the log.
@@ -1040,6 +1051,17 @@ impl TaskPool {
         // made, so it is let go before `back` puts anything back.)
         let mut runs = self.0.runs.lock().unwrap();
         let run = runs.get_mut(&id).ok_or_else(|| format!("No task {task} here."))?;
+        // A new round must still be allowed here and able to use its executor on the task's device.
+        run.worker.check_review_host().map_err(|reason| format!("Task {id} cannot continue: {reason}"))?;
+        let executor = run.worker.executor();
+        let settings = self.0.own.settings_now().tasks;
+        if !settings.order(&run.brief.runner)?.contains(&executor) {
+            return Err(format!("Task {id} cannot continue: {} is outside the current worker policy", executor.name()));
+        }
+        if let WorkerRunner::Acp(name) = &executor {
+            self.reachable(&run.brief, &settings, name)
+                .map_err(|reason| format!("Task {id} cannot continue: {reason}"))?;
+        }
         let pulse = run.worker.start_in_slot(&text, source, cause, request, Some(slot))?;
         (run.pulse, run.round) = (pulse.clone(), round);
         if back.aside.is_some() {
@@ -1130,7 +1152,7 @@ pub struct Review {
 /// A task in a few lines: its name, what it runs on (decision D144: the model and level, or the
 /// coding agent and its session's model), and how it stands.
 fn describe(id: &str, run: &Run) -> String {
-    let on = match (run.worker.runs_on(), &run.runner) {
+    let on = match (run.worker.runs_on(), &run.worker.executor()) {
         (Some(on), WorkerRunner::Acp(_)) => format!(" (carried out by {on})"),
         (None, WorkerRunner::Acp(agent)) => format!(" (carried out by {agent})"),
         (Some(on), _) => format!(" (on {on})"),
@@ -1173,14 +1195,6 @@ impl std::fmt::Display for Unreachable {
     }
 }
 
-/// Run `warn` the first time an agent is passed over in this process.
-fn warn_once(agent: &str, warn: impl FnOnce()) {
-    static WARNED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
-    if WARNED.get_or_init(Mutex::default).lock().unwrap().insert(agent.to_string()) {
-        warn();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,6 +1229,12 @@ mod tests {
         let hold = Arc::new(tokio::sync::Notify::new());
         let held = FauxResponse { steps: vec![FauxStep::Hold(hold.clone())], ..FauxResponse::text("Done: three.") };
         let faux = FauxProvider::new(vec![held]);
+        crate::config::Settings::save_global(
+            &crate::config::Paths { home: home.path().into() },
+            &["tasks", "runnerOrder"],
+            serde_json::json!(["native"]),
+        )
+        .unwrap();
         let runtime = Runtime::new(crate::runtime::RuntimeOptions {
             cwd: work.path().to_path_buf(),
             paths: Some(crate::config::Paths { home: home.path().to_path_buf() }),
@@ -1277,6 +1297,12 @@ mod tests {
             FauxResponse { steps: vec![FauxStep::Hold(hold)], ..FauxResponse::text("Done: second.") },
             FauxResponse::text("Done: revised."),
         ]);
+        crate::config::Settings::save_global(
+            &crate::config::Paths { home: home.path().into() },
+            &["tasks", "runnerOrder"],
+            serde_json::json!(["native"]),
+        )
+        .unwrap();
         let runtime = Runtime::new(crate::runtime::RuntimeOptions {
             cwd: home.path().into(),
             paths: Some(crate::config::Paths { home: home.path().into() }),
@@ -1335,6 +1361,12 @@ mod tests {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let held = FauxResponse { steps: vec![FauxStep::Hold(Arc::default())], ..FauxResponse::text("") };
         let faux = FauxProvider::new(vec![FauxResponse::text("Done: counted."), held]);
+        crate::config::Settings::save_global(
+            &crate::config::Paths { home: home.path().into() },
+            &["tasks", "runnerOrder"],
+            serde_json::json!(["native"]),
+        )
+        .unwrap();
         let runtime = Runtime::new(crate::runtime::RuntimeOptions {
             cwd: work.path().to_path_buf(),
             paths: Some(crate::config::Paths { home: home.path().to_path_buf() }),

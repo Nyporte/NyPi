@@ -64,6 +64,8 @@ struct Agent {
     ends_after: Option<usize>,
     /// It says at `initialize` that it takes images in a prompt.
     takes_images: bool,
+    /// Quota notices are returned before the model produces tokens.
+    metered: bool,
 }
 
 type PendingAnswers = Arc<Mutex<Vec<(String, oneshot::Sender<Value>)>>>;
@@ -178,6 +180,7 @@ impl Agent {
             connections: Arc::default(),
             ends_after: None,
             takes_images: false,
+            metered: true,
         }
     }
 
@@ -291,15 +294,16 @@ impl Agent {
                         stop: entry.1.clone(),
                         log: self.log.clone(),
                     };
+                    let metered = self.metered;
                     let (playing, out) = ((self.plays)(prompt), out.clone());
                     tokio::spawn(async move {
                         let ended = match playing.await {
                             Ok(stop) => json!({ "jsonrpc": "2.0", "id": id, "result": {
                                 "stopReason": stop,
-                                "usage": { "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 300 },
+                                "usage": metered.then(||json!({ "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 300 })),
                             }}),
                             Err(error) => {
-                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } })
+                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": error } })
                             }
                         };
                         let _ = out.send(ended);
@@ -356,9 +360,24 @@ impl Planes {
         approval: &str,
         with: impl FnOnce(&Runtime),
     ) -> Planes {
+        Self::with_connector(agent.map(Agent::connector), native, principal, approval, with)
+    }
+
+    /// Exercise the real router while assigning each local harness a separate test connection.
+    fn with_connector(
+        connector: Option<AcpConnector>,
+        native: &FauxProvider,
+        mut principal: Value,
+        approval: &str,
+        with: impl FnOnce(&Runtime),
+    ) -> Planes {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Legacy takeover fixtures use the scripted native model only by explicit policy.
+        if principal.get("fallbackToNative").is_none() {
+            principal["fallbackToNative"] = json!(true);
+        }
         // Select the approval mode before the runtime builds its Inspector.
-        let settings = json!({"sandbox":"off","principal":principal,"approval":{"mode":approval}});
+        let settings = json!({"sandbox":"off","tasks":{"agy":{"fallbackToNative":true}},"principal":principal,"approval":{"mode":approval}});
         std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
         let mut runtime = Runtime::new(RuntimeOptions {
             cwd: work.path().to_path_buf(),
@@ -366,7 +385,7 @@ impl Planes {
             model: Some("faux/faux-1".into()),
             extra_model: Some(faux_model()),
             stream_fn: Some(FauxProvider::answering(|_| Some(FauxResponse::text("Done: looked."))).stream_fn()),
-            principal_acp: agent.map(Agent::connector),
+            principal_acp: connector,
             session: SessionMode::Ephemeral,
             ..Default::default()
         })
@@ -433,7 +452,12 @@ impl Planes {
 }
 
 fn write_settings(home: &Path, principal: &Value) {
-    let settings = json!({ "sandbox": "off", "principal": principal });
+    // These legacy takeover scenarios opt in to the paid native executor.
+    let mut principal = principal.clone();
+    if principal.get("fallbackToNative").is_none() {
+        principal["fallbackToNative"] = json!(true);
+    }
+    let settings = json!({ "sandbox": "off", "tasks":{"agy":{"fallbackToNative":true}}, "principal": principal });
     std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
 }
 
@@ -646,6 +670,32 @@ async fn one_program_is_kept_and_each_activation_has_a_session_of_its_own() {
     assert!(planes.alerts(AlertLevel::Warning).is_empty());
 }
 
+/// Turning off a harness affects the next activation even if its process is still warm.
+#[tokio::test]
+async fn a_disabled_warm_principal_hands_the_next_activation_to_the_next_enabled_harness() {
+    let first = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("first")).await;
+        Ok("end_turn")
+    });
+    let second = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("second")).await;
+        Ok("end_turn")
+    });
+    let (a, b) = (first.connector(), second.connector());
+    let connector: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = never();
+    let planes =
+        Planes::with_connector(Some(connector), &native, json!({"runnerOrder":["agy","codex"]}), "off", |_| ());
+    let id = planes.asks("First activation");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: first");
+    // Keep the order and the hub process intact. Only this harness's enable switch changes.
+    Settings::save_global(&planes.paths(), &["tasks", "agy", "enabled"], json!(false)).unwrap();
+    let id = planes.asks("Second activation");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: second");
+    assert_eq!(first.log(|log| log.prompts.len()), 1);
+    assert!(native.requests().is_empty());
+}
+
 /// More from the user while theirs runs is the next prompt of the same session.
 #[tokio::test]
 async fn what_the_user_adds_joins_the_session_that_runs() {
@@ -771,6 +821,56 @@ async fn external_mcp_uses_the_principals_approval_origin() {
     request.approve();
     planes.decided(&id).await;
     assert_eq!(planes.tools(&id), ["acp_call_mcp_tool", "conclude_activation"]);
+}
+
+/// A warm ACP Principal must keep the paid-review permission of this activation and honor a later revocation.
+#[tokio::test]
+async fn guardian_spending_follows_the_admitted_principal_through_a_live_edit() {
+    for (admitted, current, expected) in [
+        (json!(["agy"]), json!(["agy", "native"]), 0),
+        (json!(["agy", "native"]), json!(["agy", "native"]), 1),
+        (json!(["agy", "native"]), json!(["native", "agy"]), 0),
+    ] {
+        let hold = Arc::new(Notify::new());
+        let agent = Agent::new({
+            let hold = hold.clone();
+            move |prompt: Prompt| {
+                let hold = hold.clone();
+                async move {
+                    hold.notified().await;
+                    let call = json!({"toolCallId":"q","name":"call_mcp_tool","kind":"other",
+                        "rawInput":{"ServerName":"fixture","ToolName":"lookup","Arguments":{}}});
+                    assert_eq!(prompt.ask(call).await["optionId"], "deny");
+                    prompt.call("conclude_activation", noted("checked")).await;
+                    Ok("end_turn")
+                }
+            }
+        });
+        let mut approvals = None;
+        let planes = Planes::start_with(Some(&agent), &never(), json!({"runnerOrder":admitted}), "risky", |runtime| {
+            approvals = Some(runtime.enable_approvals());
+        });
+        let mut approvals = approvals.unwrap();
+        let paths = planes.paths();
+        Settings::save_global(&paths, &["approval", "guardian", "model"], json!("faux/faux-1")).unwrap();
+        let id = planes.asks("Look up the fixture");
+        until("admitted prompt", || agent.log(|log| log.prompts.len() == 1)).await;
+        Settings::save_global(&paths, &["principal", "runnerOrder"], current).unwrap();
+        hold.notify_one();
+        let request = tokio::time::timeout(Duration::from_secs(5), approvals.recv()).await.unwrap();
+        let Some(Approval::Asked(request)) = request else { panic!("expected a user question") };
+        request.deny(None);
+        planes.decided(&id).await;
+        // The fixture provider returns plain text, so every consulted Guardian refers to the user.
+        let bill = nypi_core::read_model::Economics::over(
+            &ReadCache::new(),
+            &paths,
+            0,
+            chrono::Utc::now().timestamp_millis() + 1,
+        )
+        .unwrap();
+        assert_eq!(bill.services.get(&nypi_core::oneshot::ModelService::Guardian).map_or(0, |r| r.calls), expected);
+    }
 }
 
 /// The guard denies a dangerous permission request and stops a turn reporting actual execution.
@@ -918,7 +1018,7 @@ async fn an_agent_that_opens_no_session_is_left_alone_and_tried_again() {
     }
     assert_eq!(agent.log(|log| log.opened), 1, "in cooldown it is not tried");
     let warned = planes.alerts(AlertLevel::Warning);
-    assert!(warned.len() == 1 && warned[0].message.contains("not signed in"), "{warned:?}");
+    assert!(warned.len() == 1 && warned[0].message.contains("sign-in required"), "{warned:?}");
     let runner = planes.runner();
     assert!(runner.contains("agy failed 1 time(s)") && runner.contains("in cooldown"), "{runner}");
     assert!(runner.contains("not signed in") && runner.contains("last on faux/faux-1"), "{runner}");
@@ -933,7 +1033,7 @@ async fn an_agent_that_opens_no_session_is_left_alone_and_tried_again() {
     let id = planes.asks("back");
     assert_eq!(planes.decided(&id).await.disposition, "noted_only: the agent's way");
     let notices = planes.alerts(AlertLevel::Notice);
-    assert!(notices.len() == 1 && notices[0].message.contains("on agy again"), "{notices:?}");
+    assert!(notices.len() == 1 && notices[0].message.contains("agy is serving requests again"), "{notices:?}");
     assert!(planes.runner().starts_with("agy, no failure"));
 }
 
@@ -1174,5 +1274,250 @@ async fn the_users_image_goes_as_an_image_only_to_an_agent_that_takes_them() {
                 false => assert_eq!(blocks.len(), 1, "the words alone: {blocks:?}"),
             }
         });
+    }
+}
+
+/// A later executor is a new dispatch. Keep the order admitted for this activation while
+/// checking that the user still allows the chosen executor after an earlier harness refuses.
+#[tokio::test]
+async fn a_principal_handoff_rechecks_native_permission_before_spending() {
+    for (admitted, current, expect_native) in [
+        (json!(["agy", "native", "codex"]), json!(["agy", "codex"]), false),
+        (json!(["agy", "codex"]), json!(["agy", "native", "codex"]), false),
+        (json!(["agy", "native", "codex"]), json!(["agy", "native", "codex"]), true),
+    ] {
+        let hold = Arc::new(Notify::new());
+        let first = Agent::new({
+            let hold = hold.clone();
+            move |_| {
+                let hold = hold.clone();
+                async move {
+                    hold.notified().await;
+                    Ok("quota_exceeded")
+                }
+            }
+        });
+        let second = Agent::new(|prompt: Prompt| async move {
+            prompt.call("conclude_activation", noted("second harness")).await;
+            Ok("end_turn")
+        });
+        let (a, b) = (first.connector(), second.connector());
+        let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+        let model = native();
+        let planes = Planes::with_connector(Some(connect), &model, json!({"runnerOrder":admitted}), "off", |_| ());
+        let id = planes.asks("Check the fixture");
+        until("the first prompt", || first.log(|log| !log.prompts.is_empty())).await;
+        Settings::save_global(&planes.paths(), &["principal", "runnerOrder"], current).unwrap();
+        hold.notify_one();
+        let decision = planes.decided(&id).await;
+        assert_eq!(!model.requests().is_empty(), expect_native, "native calls for {}", decision.disposition);
+        assert_eq!(
+            decision.disposition,
+            if expect_native { "noted_only: the native way" } else { "noted_only: second harness" }
+        );
+    }
+}
+
+/// An answered quota refusal before tool use sends one activation to the next configured
+/// harness. Each session negotiates its own model and the native provider stays idle.
+#[tokio::test]
+async fn an_ordered_principal_tries_the_second_harness_with_its_own_model() {
+    let first = Agent::new(|_| async { Ok("quota_exceeded") });
+    let second = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("second harness")).await;
+        Ok("end_turn")
+    });
+    let catalog = json!({"currentModelId":"base","availableModels":[{"modelId":"first"},{"modelId":"second"}]});
+    *first.models.lock().unwrap() = Some(catalog.clone());
+    *second.models.lock().unwrap() = Some(catalog);
+    let (a, b) = (first.connector(), second.connector());
+    let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = never();
+    let config = json!({"runnerOrder":["agy","codex"],"runnerModels":{"agy":"first","codex":"second"}});
+    let planes = Planes::with_connector(Some(connect), &native, config, "off", |_| ());
+    let id = planes.asks("Use the available executor");
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "noted_only: second harness");
+    first.log(|log| assert_eq!(log.models_set, ["first"]));
+    second.log(|log| assert_eq!(log.models_set, ["second"]));
+    assert!(native.requests().is_empty());
+}
+
+/// A joined user request can already have reached a native retry. A clean handoff still owes
+/// that request to the next harness, exactly once and in its original position.
+#[tokio::test]
+async fn a_clean_principal_handoff_preserves_input_consumed_by_a_native_retry() {
+    use nypi_ai::providers::faux::FauxStep;
+    let release = Arc::new(Notify::new());
+    let mut transient = FauxResponse::error("Stream error: error decoding response body");
+    transient.steps.push(FauxStep::Hold(release.clone()));
+    let native = FauxProvider::new(vec![transient, FauxResponse::error("unknown model for this request")]);
+    let next = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("handled")).await;
+        Ok("end_turn")
+    });
+    let planes = Planes::start(Some(&next), &native, json!({"runnerOrder":["native","codex"]}));
+    let id = planes.asks("Review the main report");
+    until("in-flight native request", || !native.requests().is_empty()).await;
+    planes.asks("Also review the appendix");
+    until("accepted join", || planes.story(&id).iter().any(|e| matches!(e, ActivationEvent::Joined { .. }))).await;
+    release.notify_one();
+    let decision = planes.decided(&id).await;
+    assert_eq!(decision.disposition, "noted_only: handled");
+    let requests = native.requests();
+    assert_eq!(requests.len(), 2, "initial request and a provider retry");
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if text_of(&u.content).contains("Also review the appendix")))
+    );
+    next.log(|log| {
+        assert_eq!(log.prompts.len(), 1);
+        let prompt = &log.prompts[0].1;
+        assert_eq!(prompt.matches("Also review the appendix").count(), 1, "joined request lost in the handoff");
+        assert!(prompt.find("Review the main report").unwrap() < prompt.find("Also review the appendix").unwrap());
+    });
+}
+
+/// A model error after a suspension cannot turn an earlier native tool call into a fresh task.
+#[tokio::test]
+async fn a_native_principal_keeps_prior_tool_dispatches_across_suspension() {
+    use nypi_ai::providers::faux::FauxStep;
+    let native = FauxProvider::answering(|ctx| {
+        // The schedule has already used a tool when the user's P0 interrupts it.
+        let input = users(ctx);
+        let original = input.first().map(String::as_str).unwrap_or_default();
+        // The radar may mention the suspended task in the P0; only its opening trigger owns it.
+        if original.contains("[Schedule") && original.contains("Review the archived report") {
+            if input.last().is_some_and(|message| message.contains("<resumption_delta>")) {
+                return Some(FauxResponse::error("unknown model after resume"));
+            }
+            if ctx.messages.iter().any(|m| matches!(m, Message::ToolResult(_))) {
+                let mut pending = FauxResponse::text("never delivered");
+                pending.steps.insert(0, FauxStep::Hold(Arc::new(Notify::new())));
+                return Some(pending);
+            }
+            return Some(FauxResponse::tool_call("before", "goals", json!({"action":"list"})));
+        }
+        Some(match ctx.messages.last() {
+            Some(Message::User(_)) => FauxResponse::tool_call("urgent", "conclude_activation", noted("answered")),
+            _ => FauxResponse::text("Answered."),
+        })
+    });
+    let next = Agent::new(|prompt: Prompt| async move {
+        prompt.call("conclude_activation", noted("replayed")).await;
+        Ok("end_turn")
+    });
+    let planes = Planes::start(Some(&next), &native, json!({"runnerOrder":["native","codex"]}));
+    let scheduled = planes.fires("Review the archived report");
+    until("native tool finished", || native.requests().len() >= 2).await;
+    let user = planes.asks("Answer this first");
+    planes.decided(&user).await;
+    let decision = planes.decided(&scheduled).await;
+    assert!(next.log(|log| log.prompts.is_empty()), "a fresh session received previously dispatched work");
+    assert_eq!(decision.disposition, "error", "{decision:?}");
+}
+
+/// Exercise app-server frames through the real adapter, Inspector, loopback MCP and journal.
+#[tokio::test]
+async fn codex_principal_uses_its_session_bridge_and_a_native_command() {
+    let connect: AcpConnector = Arc::new(|mut launch| {
+        launch.program = "node".into();
+        launch.codex = Some(nypi_core::acp::CodexMode::Principal);
+        launch.args =
+            vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/app-server.mjs").into(), "principal".into()];
+        nypi_core::acp::connect(launch)
+    });
+    let native = never();
+    let planes = Planes::with_connector(Some(connect), &native, json!({"runnerOrder":["codex"]}), "off", |_| ());
+    let id = planes.asks("Check both tools");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: checked both tools");
+    assert_eq!(planes.tools(&id), ["acp_commandExecution", "conclude_activation"]);
+    assert!(native.requests().is_empty());
+}
+
+/// A successful manual account check releases the failed harness on the next activation.
+#[tokio::test]
+async fn a_live_principal_tries_the_account_after_a_successful_self_check() {
+    let down = Arc::new(AtomicBool::new(true));
+    let refusing = down.clone();
+    let first = Agent::new(move |p: Prompt| {
+        let down = refusing.load(Ordering::SeqCst);
+        async move {
+            if down {
+                return Ok("quota_exceeded");
+            }
+            p.call("conclude_activation", noted("account restored")).await;
+            Ok("end_turn")
+        }
+    });
+    let alternate = Agent::new(|p: Prompt| async move {
+        p.call("conclude_activation", noted("alternate")).await;
+        Ok("end_turn")
+    });
+    let (a, b) = (first.connector(), alternate.connector());
+    let connect: AcpConnector = Arc::new(move |launch| if launch.program == "agy" { a(launch) } else { b(launch) });
+    let native = never();
+    let planes = Planes::with_connector(Some(connect), &native, json!({"runnerOrder":["agy","codex"]}), "off", |_| ());
+    let id = planes.asks("First task");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: alternate");
+    down.store(false, Ordering::SeqCst);
+    nypi_core::acp_worker::HarnessCheck::record(&planes.paths(), "agy".into(), true, Some(true)).unwrap();
+    let id = planes.asks("Task after successful self-check");
+    assert_eq!(planes.decided(&id).await.disposition, "noted_only: account restored");
+    assert_eq!(first.log(|log| log.prompts.len()), 2);
+    assert_eq!(alternate.log(|log| log.prompts.len()), 1);
+    assert!(native.requests().is_empty());
+}
+
+/// Recovery needs a real successful prompt. Opening the next session cannot clear an outage.
+#[tokio::test]
+async fn principal_account_refusals_follow_both_orders_and_recover() {
+    for (first_name, second_name) in [("agy", "codex"), ("codex", "agy")] {
+        let down = Arc::new(AtomicBool::new(true));
+        let refusing = down.clone();
+        let mut first = Agent::new(move |p: Prompt| {
+            let down = refusing.load(Ordering::SeqCst);
+            async move {
+                if down {
+                    if first_name == "codex" {
+                        return Ok("authentication_required");
+                    }
+                    p.say("⚠ Your AI credits balance is too low to continue.");
+                } else {
+                    p.call("conclude_activation", noted("recovered")).await;
+                }
+                Ok("end_turn")
+            }
+        });
+        first.metered = false;
+        let second = Agent::new(|p: Prompt| async move {
+            p.call("conclude_activation", noted("alternate")).await;
+            Ok("end_turn")
+        });
+        let (a, b) = (first.connector(), second.connector());
+        let connect: AcpConnector =
+            Arc::new(move |launch| if launch.program == first_name { a(launch) } else { b(launch) });
+        let config = json!({"runnerOrder":[first_name,second_name]});
+        let native = never();
+        let planes = Planes::with_connector(Some(connect), &native, config, "off", |_| ());
+        for n in 0..3 {
+            if n == 2 {
+                down.store(false, Ordering::SeqCst);
+                Settings::save_global(&planes.paths(), &["principal", "fallbackCooldownSeconds"], json!(0)).unwrap();
+            }
+            let id = planes.asks("Check the report");
+            assert_eq!(
+                planes.decided(&id).await.disposition,
+                if n == 2 { "noted_only: recovered" } else { "noted_only: alternate" }
+            );
+        }
+        let alerts = planes.alerts(AlertLevel::Warning);
+        assert_eq!(alerts.iter().filter(|alert| alert.message.contains("is unavailable")).count(), 1);
+        assert!(alerts.iter().any(|alert| alert.message.contains(second_name)));
+        assert_eq!(first.log(|log| log.prompts.len()), 2);
+        assert_eq!(second.log(|log| log.prompts.len()), 2);
+        assert!(native.requests().is_empty());
     }
 }

@@ -58,7 +58,7 @@ mod state;
 mod stimuli;
 mod turn;
 
-pub use log::{ChatLog, SignalFired, ToolStep, TurnRecord, UserInput, read_turns, turn_log, turns};
+pub use log::{ChatLog, SignalFired, ToolStep, TurnRecord, UserInput, read_turns, try_turns, turn_log, turns};
 pub(crate) use render::self_section;
 
 use history::load_history;
@@ -430,6 +430,7 @@ fn start_planes(
         crate::config::ReviewMode::Auto => agent.config.model.api != nypi_ai::Api::Faux,
     };
     let max_rounds = settings.tasks.max_review_rounds;
+    let thread_models = runtime.thread_models.clone();
     let mut runtime = runtime;
     runtime.set_task_owner("worker");
     let (worker, mut worker_events) = worker::spawn(runtime);
@@ -440,7 +441,14 @@ fn start_planes(
     let principal_api = principal_config.model.api;
     let stimuli = Stimuli::new(&paths, scrubber.clone());
     // What an earlier run of chat was asked to tell and did not get to (decision D133).
-    let left = stimuli.left();
+    let left = stimuli.left().unwrap_or_else(|error| {
+        // Chat can still deliver new messages in memory while the user's pending queue needs repair.
+        inspector.alert(crate::inspector::Alert::new(
+            crate::inspector::AlertLevel::Warning,
+            format!("Could not restore pending Chat messages: {error}"),
+        ));
+        Vec::new()
+    });
     for waiting in &left {
         live.to_tell(waiting.stimulus.trace_id.clone());
     }
@@ -612,6 +620,7 @@ fn start_planes(
         board,
         live_settings,
         chat_live,
+        thread_models,
         models,
         lookup_tools,
         pending_lookup: None,
@@ -712,12 +721,13 @@ fn start_planes(
                 if module.live.closing() || module.out.is_closed() {
                     break;
                 }
-                let stimulus = waiting.stimulus.clone();
-                let ended = convey_unseen(&mut module, &mut agent, stimulus, &mut inbox, &mut pending, &mut open).await;
+                let ended = convey_unseen(&mut module, &mut agent, &waiting, &mut inbox, &mut pending, &mut open).await;
                 match ended {
                     Conveyed::Again => deferred.push_front(waiting),
                     Conveyed::Left => break,
-                    Conveyed::Told => module.told(&waiting),
+                    Conveyed::Told { recorded: true } => module.told(&waiting),
+                    // The live reply reached its listener. The pending file still owes the turn to the board.
+                    Conveyed::Told { recorded: false } => {}
                     // Nothing was said: it settles all the same, with no words, so what follows
                     // its trace (`nypi send`, Telegram) does not wait for a reply that never comes
                     // (decision D133), unless more of the trace is to be told.
@@ -770,14 +780,14 @@ fn stop_for(live: &Live, input: &ChatInput) {
 async fn convey_unseen(
     module: &mut Module,
     agent: &mut Agent,
-    stimulus: Stimulus,
+    waiting: &Waiting,
     inbox: &mut mpsc::UnboundedReceiver<ChatInput>,
     pending: &mut VecDeque<ChatInput>,
     open: &mut bool,
 ) -> Conveyed {
     let (live, out) = (module.live.clone(), module.out.clone());
     let Some(scope) = live.begin_convey() else { return Conveyed::Left };
-    let turn = module.convey(agent, stimulus, scope);
+    let turn = module.convey(agent, waiting, scope);
     tokio::pin!(turn);
     loop {
         tokio::select! {
@@ -859,6 +869,8 @@ struct Module {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     /// How chat follows the Conversation model (`chat.model`, else the work model; decision D152).
     chat_live: crate::live_settings::SlotLive,
+    /// The last model Chat actually selected, for a reconnect while a new setting is invalid.
+    thread_models: Option<crate::runtime::ThreadModels>,
     models: nypi_ai::models::ModelRegistry,
     /// What a lookup reads with (decision D114): NyPi's own state, the stores, the devices, and
     /// the web, all read-only.

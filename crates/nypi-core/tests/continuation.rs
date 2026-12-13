@@ -2,6 +2,9 @@
 //! provider: it goes on when told its turn is over, it may wait only on a schedule it set, and a
 //! promise repeated without either becomes Blocked, so the user hears instead of waiting.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use nypi_ai::providers::faux::{FauxProvider, FauxResponse, faux_model};
 use nypi_ai::{Message, text_of};
 use nypi_core::config::Paths;
@@ -14,6 +17,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider, session: SessionMode) -> Runtime {
+    native::enable(home, &["tasks"]);
     Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),

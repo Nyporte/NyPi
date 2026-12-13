@@ -258,7 +258,7 @@ impl Tool for TaskTool {
                         "goal": { "type": "string", "description": "The goal (g-...) this task advances: its project plan is shown to the worker" },
                         "runner": {
                             "type": "string",
-                            "description": "Who carries it out: auto (the default: the coding agent the user set, agy unless they chose otherwise, on whichever connected device the task's place is, when that device hosts it; otherwise NyPi's own worker), native (NyPi's own worker: needed to write the vault, goals, schedules, or assets, or on a device that hosts no coding agent), or the name of a coding agent. A coding agent reaches the user's other devices, reads the vault, and makes cred:// requests through NyPi's fabric tools, each call judged by NyPi"
+                            "description": "Use auto to try the user's worker executors in order on the task's device. A named runner starts at its position in the configured order. Native must be enabled to use NyPi's own worker for vault writes, goals, schedules, or assets. A coding agent reaches the user's other devices, reads the vault, and makes cred:// requests through NyPi's fabric tools, each call judged by NyPi"
                         },
                         "thinking": {
                             "type": "string",

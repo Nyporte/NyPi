@@ -41,7 +41,7 @@ mod tools;
 
 pub use journal::{
     ActivationEvent, ActivationLine, Decision, DecisionJournal, SavedStatus, activation_index, activation_lines,
-    read_activation, saved_status,
+    read_activation, saved_status, try_saved_status,
 };
 
 pub(crate) use acp::on_this_computer;
@@ -238,6 +238,30 @@ impl Settled {
         same(&self.brief.goal, &other.brief.goal)
             || same(&self.brief.spawned_by_activation, &other.brief.spawned_by_activation)
     }
+}
+
+/// A decision keeps one journal address even if its first reply's Chat receipt was lost.
+/// Hash the caller's target so a filename never contains client-supplied path components.
+pub(crate) fn decision_activation_id(target: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, target.as_bytes());
+    let key: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("a-reply-{key}")
+}
+
+/// The first reply was already accepted. Unlike a filesystem failure, this settles a stale card.
+#[derive(Debug)]
+pub(crate) struct DecisionAnswered;
+
+impl std::fmt::Display for DecisionAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This decision already has an accepted reply.")
+    }
+}
+
+impl std::error::Error for DecisionAnswered {}
+
+pub(crate) fn decision_answered() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, DecisionAnswered)
 }
 
 impl Trigger {
@@ -547,6 +571,13 @@ pub struct Stimulus {
     /// a reply in words works everywhere.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<DecisionChoice>,
+}
+
+impl Stimulus {
+    /// Only an explicit question or a set of choices creates a decision for the user.
+    pub(crate) fn asks_user(&self) -> bool {
+        !self.choices.is_empty() || self.ask_user.as_deref().is_some_and(|ask| !ask.trim().is_empty())
+    }
 }
 
 /// The most choices a stimulus offers, and the fewest that make a choice (decision D144).

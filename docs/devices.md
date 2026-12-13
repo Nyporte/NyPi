@@ -1,7 +1,7 @@
 # NyPi across devices: one hub, a node on every device
 
 Status: **accepted** as decision D66 (2026-11-17). Built: the hub (the hub and its supervisor, D64) with this
-computer's node in its process; Telegram and the inbound webhook as channels of the hub (D66, D81, D91); terminals,
+computer's node in its process; Telegram, WeChat ClawBot and the inbound webhook as channels of the hub (D66, D81, D91, D168); terminals,
 `nypi -p`, the full-screen UI, and the board as interfaces (D67); one conversation with a focus per message (D79);
 `nypi node` on other computers, paired over the user's network with TLS and a role fixed per key (D68, D80); a
 journal on each node so a call outlives a dropped link (D74); a device folder's context files, skills, native
@@ -211,7 +211,8 @@ each device have the last word about itself.
 - **At most once.** A call's id is new for every call. A node writes the id to its journal before it carries out
   the call and never carries out an id twice.
 - **Durable jobs.** A call that has started keeps running when the link drops. The node buffers its output and
-  keeps the result until the hub acknowledges it.
+  keeps the result until the hub acknowledges it. The node installs a new link before taking the snapshot of
+  unacknowledged results, so a completion during reconnection reaches the hub under the same call id.
 - **Reattach.** After a reconnect the hub asks about the calls it still waits for; the node answers running,
   finished with the result, or unknown.
 - **Own protocol, not MCP.** NyPi can already call MCP servers, and a node could be one. It is not, because MCP has
@@ -258,7 +259,7 @@ knows:
 | What | For example | When the node sends it |
 |---|---|---|
 | Identity | The device's name, its kind (computer, Android phone, iPhone), its system and NyPi version | At pairing and on every connect |
-| Harnesses | The coding agents it can host (`harnesses`: name, protocol, available), from its own settings (D110) | On every connect |
+| Harnesses | Each agent's name, protocol and local availability (D110). Its profile carries the time and outcome of its last diagnostic (`checkedAt`, `passed`), and the last confirmed account time and refusal (`accountCheckedAt`, `unavailable`). Worker admission uses this device's account evidence (D176). On a paired link the hub adds prompt outcomes under the machine's verified public key (D178). A review that reopens its worker's harness also requires that pairing (D179). | On connect and on a hub ping at least 15 seconds after the last sample |
 | Presence | Connected since when, or last seen when; how good the link is | With every heartbeat |
 | Resources | On mains or on battery and how full, free disk and memory, how busy it is, how many calls it takes at once | On connect, and when one changes by much |
 | Environment | The folders it serves and which of them are trusted, its shell, the programs installed that matter (compilers, Codex, Claude Code); on a phone, whether it is locked and which apps it may operate | On connect, and when it changes |
@@ -317,13 +318,13 @@ What follows from this:
 
 ## 10. Channels and notices
 
-- A **channel** is a message service inside the hub: it turns what comes in into messages for the conversation,
-  sends replies, and carries approval questions and notices (one trait, decision D81). Telegram is the first, and
-  two-way. The **inbound webhook** is the second, and one-way: other programs of the user's hand in notes, links,
-  and files, which are saved to the vault's inbox and filed by a task. It authenticates callers with a secret from
-  the secret store, and what it takes in is material, never the user's words.
-- The **outbox** stays as it is (D57): written first, sent until something takes it. What can take a notice grows:
-  an attached interface, a channel, and a node, which can show a notification on the device the user is at.
+- A **channel** runs inside the hub (D81). Paired Telegram chats and the WeChat account bound by QR code can
+  send messages to the conversation and receive replies. ClawBot can deliver a notice while its reply window
+  is open. The one-way inbound webhook authenticates other programs with a secret from the secret store.
+  Their notes, links and files enter the vault's inbox for a task to file.
+- The **outbox** records a notice before sending it (D57). Each delivery requires an accepting recipient.
+  When WeChat is configured, its delivery stays pending after another outlet accepts. A retry tries ClawBot
+  and then the configured WeCom or ServerChan fallbacks in order until one accepts (D169).
 
 ## 11. The board
 

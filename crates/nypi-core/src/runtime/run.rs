@@ -6,6 +6,35 @@ use tokio_util::task::AbortOnDropHandle;
 use super::active::ActiveRun;
 use super::*;
 
+/// Check the current policy immediately before a paid service on an admitted external driver.
+pub(super) fn native_service_permitted(
+    live: &crate::live_settings::LiveSettings,
+    admitted: Option<&crate::config::WorkerRunner>,
+) -> bool {
+    use crate::config::WorkerRunner;
+    match admitted {
+        Some(WorkerRunner::Native) => true,
+        Some(agent @ WorkerRunner::Acp(_)) => {
+            live.settings().tasks.order(agent).is_ok_and(|order| order.contains(&WorkerRunner::Native))
+        }
+        _ => false,
+    }
+}
+
+/// A new executor can take only a single untouched opening prompt. An incomplete tool call is
+/// evidence too, even if the native loop never received a result or compacted past its old history.
+fn untouched_worker_prompt(prior: Option<&[Message]>, added: &[Message]) -> bool {
+    let Some(prior) = prior else { return false };
+    let tool = |message: &Message| match message {
+        Message::ToolResult(_) => true,
+        Message::Assistant(reply) => reply.content.iter().any(|b| matches!(b, nypi_ai::ContentBlock::ToolCall { .. })),
+        _ => false,
+    };
+    !prior.iter().any(|m| matches!(m, Message::User(_)) || tool(m))
+        && added.iter().filter(|m| matches!(m, Message::User(_))).count() == 1
+        && !added.iter().any(tool)
+}
+
 /// What one run is (decision D129): given to the run it shapes, and gone with it. Every field
 /// left at its default leaves the runtime's own: its place, its thinking level, its channel as
 /// the ledger's origin, and a task of its own.
@@ -36,6 +65,8 @@ pub struct RunRequest {
     /// Where the run comes from in the ledger (a fired schedule's `timer`), when it is not the
     /// runtime's own front end.
     pub origin: Option<String>,
+    /// The initial task brief, rendered for a later allowed executor if the first prompt fails cleanly.
+    pub executor_brief: Option<Box<crate::task_pool::TaskBrief>>,
     /// What the user attached to the request the run carries out (decision D141): put on its
     /// opening prompt, for NyPi's own loop and an ACP agent alike.
     pub attachments: Vec<crate::attachments::UserAttachment>,
@@ -99,9 +130,10 @@ impl Runtime {
             crate::attachments::strip_images(&mut run.agent.messages);
         }
         let outcome = run.settle(outcome, sink);
+        let origin = run.inspector.service_origin();
         drop(run);
         if let Ok(outcome) = &outcome {
-            self.reflect_on(&text, outcome);
+            self.reflect_on(&text, outcome, origin);
         }
         if let Some(portrait) = &self.portrait {
             portrait.after_turn();
@@ -170,7 +202,12 @@ impl Runtime {
 
     /// Look back on a finished task in the background when it is likely to teach something
     /// (principle A8). The run's answer never waits for it.
-    pub(super) fn reflect_on(&mut self, goal: &str, outcome: &RunOutcome) {
+    pub(super) fn reflect_on(&mut self, goal: &str, outcome: &RunOutcome, origin: crate::inspector::ServiceOrigin) {
+        // A harness-only worker must not spend native tokens on a post-run reflection either.
+        let admitted = self.admitted_service_runner();
+        if !native_service_permitted(&self.live_settings, admitted.as_ref()) {
+            return;
+        }
         let Some(task) = outcome.task.clone() else { return };
         let review = crate::reflection::RunReview {
             task: &task,
@@ -211,10 +248,14 @@ impl Runtime {
         let (stream_fn, paths, inspector, goal) =
             (self.agent.config.stream_fn.clone(), self.paths.clone(), self.inspector.clone(), goal.to_string());
         let retry = self.settings.retry.clone();
+        let live = self.live_settings.clone();
         self.reflections.add(tokio::spawn(async move {
+            let permitted = || native_service_permitted(&live, admitted.as_ref());
             let reflection = match crate::reflection::reflect(
                 &model,
-                &stream_fn,
+                inspector
+                    .metered(crate::oneshot::ModelService::Reflection, &stream_fn, origin)
+                    .while_permitted(&permitted),
                 api_key,
                 &system,
                 prompt,
@@ -302,32 +343,12 @@ impl Runtime {
     ) -> anyhow::Result<RunOutcome> {
         // An ACP agent (decision D109) holds its own prompt, tools, and context: what only a
         // model NyPi prompts itself needs is skipped for it (decision D111).
-        let model = matches!(self.driver, Driver::Model);
-        if model {
-            self.refresh_mcp_tools(sink).await;
-        }
-        self.ensure_observer();
-        self.refresh_folder(sink);
-        self.refresh_live(sink);
-        if model {
-            // A run at a folder on another device reads that folder's context files there.
-            let context = self.place.remote_context(scope.focus.as_ref()).await;
-            self.run.lock().unwrap().place_context = context;
-            self.changed = self.apply_run();
-            // The model and level this run goes on are fixed now (decision D144).
-            self.note_runs_on();
-            self.refresh_system_prompt();
-            // As in Pi, an abort during this compaction is an abort of the prompt: the run's
-            // scope is cancelled, and its request ends aborted.
-            self.compact_if_needed("context nearly full", &scope.cancel, sink).await;
-        }
-        // An ACP agent keeps its own prompt (decision D111): NyPi's sections are not its transcript.
-        if model {
-            self.sync_transcript();
-        }
-        let mut new_messages = self.run_agent(message, scope, sink).await;
-        if model && let Some(recovery) = self.recovery_for(&new_messages) {
-            new_messages.extend(self.recover(recovery, scope, sink).await);
+        self.prepare_driver(scope, sink).await?;
+        let mut new_messages = self.run_agent(message, scope, sink).await?;
+        if matches!(self.driver, Driver::Model)
+            && let Some(recovery) = self.recovery_for(&new_messages)
+        {
+            new_messages.extend(self.recover(recovery, scope, sink).await?);
         }
         let main_answer = last_text(&new_messages);
         let mut answer = main_answer.clone();
@@ -340,7 +361,7 @@ impl Runtime {
         {
             self.inspector.record("harness", json!({ "statusNudge": true }));
             let nudge = Message::user_text(crate::prompt_book::PromptBook::new(&self.paths).get("status-nudge"));
-            let nudged = self.run_agent(Some(nudge), scope, sink).await;
+            let nudged = self.run_agent(Some(nudge), scope, sink).await?;
             if let Some(reply) = last_assistant(&nudged).filter(|a| a.stop_reason == StopReason::Stop) {
                 status = status::parse(&reply.text());
                 let reply = reply.text();
@@ -368,7 +389,7 @@ impl Runtime {
             self.inspector.record("harness", json!({ "continueNudge": nudges, "promise": &promise.text }));
             let prompts = crate::prompt_book::PromptBook::new(&self.paths);
             let nudge = Message::user_text(status::continue_nudge(&prompts, self.can_schedule()));
-            let continued = self.run_agent(Some(nudge), scope, sink).await;
+            let continued = self.run_agent(Some(nudge), scope, sink).await?;
             let reply = last_assistant(&continued).cloned();
             new_messages.extend(continued);
             match reply {
@@ -388,7 +409,7 @@ impl Runtime {
         // without a report.md that cites what the run did is sent back to write it.
         if let Some(nudge) = self.report_missing(status.as_ref(), &new_messages) {
             self.inspector.record("harness", json!({ "reportNudge": true }));
-            let written = self.run_agent(Some(Message::user_text(nudge)), scope, sink).await;
+            let written = self.run_agent(Some(Message::user_text(nudge)), scope, sink).await?;
             if let Some(reply) = last_assistant(&written).filter(|a| a.stop_reason == StopReason::Stop) {
                 let text = reply.text();
                 if let Some(again) = status::parse(&text) {
@@ -461,16 +482,137 @@ impl Runtime {
         Ok(outcome)
     }
 
+    /// Every way an external driver can request a paid helper uses this admitted suffix.
+    pub(super) fn has_native_fallback(&self) -> bool {
+        self.remaining_executors.contains(&crate::config::WorkerRunner::Native)
+    }
+
+    /// A task admits paid background services only up to the native executor's original
+    /// position. The observer also needs the active candidate when later tool events arrive.
+    fn admitted_service_runner(&self) -> Option<crate::config::WorkerRunner> {
+        use crate::config::WorkerRunner;
+        match &self.driver {
+            Driver::Model => Some(WorkerRunner::Native),
+            Driver::Acp(worker) if self.has_native_fallback() => Some(WorkerRunner::Acp(worker.agent().into())),
+            Driver::Acp(_) => None,
+        }
+    }
+
+    /// Prepare the currently selected driver before its first prompt on this round.
+    async fn prepare_driver(&mut self, scope: &RunScope, sink: &RuntimeSink) -> anyhow::Result<()> {
+        let model = matches!(self.driver, Driver::Model);
+        if model {
+            self.refresh_mcp_tools(sink).await;
+        }
+        let service_runner = self.admitted_service_runner();
+        let may_observe = native_service_permitted(&self.live_settings, service_runner.as_ref());
+        self.run.lock().unwrap().service_runner = service_runner;
+        if may_observe {
+            self.ensure_observer();
+        }
+        self.refresh_folder(sink);
+        if let Err(error) = self.refresh_live(sink) {
+            if model {
+                return Err(error);
+            }
+            // An external harness chooses its own model. Keep the native edit pending for a later native run.
+            self.raise(sink, Alert::new(AlertLevel::Warning, format!("Native work selection: {error:#}")));
+        }
+        if model {
+            // A run at a folder on another device reads that folder's context files there.
+            let context = self.place.remote_context(scope.focus.as_ref()).await;
+            self.run.lock().unwrap().place_context = context;
+            self.changed = self.apply_run();
+            // The model and level this run goes on are fixed now (decision D144).
+            self.note_runs_on();
+            self.refresh_system_prompt();
+            // As in Pi, an abort during this compaction is an abort of the prompt: the run's
+            // scope is cancelled, and its request ends aborted.
+            self.compact_if_needed("context nearly full", &scope.cancel, sink).await;
+        }
+        // An ACP agent keeps its own prompt (decision D111): NyPi's sections are not its transcript.
+        if model {
+            self.sync_transcript();
+        }
+        Ok(())
+    }
+
     /// Run the agent, retrying a reply that failed with a transient provider error, as Pi does:
     /// wait with exponential backoff (an abort ends the wait), drop the failed reply from the
     /// transcript, and continue from where it stopped. The failed reply stays in the session file
     /// and in the returned messages; providers never replay an errored reply (transform.rs).
-    async fn run_agent(&mut self, prompt: Option<Message>, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
-        let mut added = self.run_agent_once(prompt, scope, sink).await;
-        // A coding harness owns its turn. Retrying a provider-looking diagnostic could repeat device effects.
-        if matches!(self.driver, Driver::Acp(_)) {
-            return added;
+    async fn run_agent(
+        &mut self,
+        mut prompt: Option<Message>,
+        scope: &RunScope,
+        sink: &RuntimeSink,
+    ) -> anyhow::Result<Vec<Message>> {
+        let kept = self.agent.messages.len();
+        loop {
+            let (mut added, refusal) = self.run_agent_once(prompt.clone(), scope, sink).await;
+            let device = match &self.driver {
+                Driver::Acp(worker) => {
+                    let Some(refused) = refusal else {
+                        if last_assistant(&added).is_some_and(|m| m.stop_reason == StopReason::Stop) {
+                            self.live_settings.outages.observe(
+                                worker.account().as_ref(),
+                                worker.agent(),
+                                None,
+                                None,
+                                &self.inspector,
+                            );
+                        }
+                        return Ok(added);
+                    };
+                    self.live_settings.outages.observe(
+                        worker.account().as_ref(),
+                        worker.agent(),
+                        Some(refused.reason),
+                        self.remaining_executors.front().map(|r| r.name()),
+                        &self.inspector,
+                    );
+                    if !refused.safe_to_replay {
+                        return Ok(added);
+                    }
+                    worker.device().map(str::to_owned)
+                }
+                Driver::Model => {
+                    // Native retries remain with the provider's retry authority before changing executor.
+                    self.retry_native(&mut added, scope, sink).await;
+                    if last_assistant(&added).is_none_or(|m| m.stop_reason != StopReason::Error) {
+                        return Ok(added);
+                    }
+                    scope.focus.as_ref().filter(|f| !self.place.focus_is_local(f)).and_then(|f| f.device.clone())
+                }
+            };
+            // A fresh session cannot reconstruct prior work, a send-back, or live steering.
+            if self.remaining_executors.is_empty()
+                || scope.cancel.is_cancelled()
+                || !untouched_worker_prompt(self.agent.messages.get(..kept), &added)
+            {
+                return Ok(added);
+            }
+            let request = self.run.lock().unwrap().request.clone();
+            let Some(brief) = request.executor_brief.filter(|_| request.round == 0) else { return Ok(added) };
+            if !self.next_executor(&brief.runner, device.as_deref(), scope, sink).await {
+                return Ok(added);
+            }
+            self.agent.messages.truncate(kept);
+            let book = crate::prompt_book::PromptBook::new(&self.paths);
+            let workspace = request.workspace.as_deref();
+            let text = match &self.driver {
+                Driver::Model => brief.for_worker(workspace, &book),
+                Driver::Acp(worker) => brief.for_agent(&self.paths, workspace, worker.fabric_note(), &book),
+            };
+            let mut message = Message::user_text(text);
+            self.attach(&mut message, &request.attachments, scope.focus.as_ref());
+            prompt = Some(message);
+            self.prepare_driver(scope, sink).await?;
         }
+    }
+
+    /// Finish retrying the current provider on its existing transcript and cancellation scope.
+    async fn retry_native(&mut self, added: &mut Vec<Message>, scope: &RunScope, sink: &RuntimeSink) {
         let mut batch = 0;
         loop {
             let retry = self.retry.clone();
@@ -489,9 +631,96 @@ impl Runtime {
             }
             crate::retry::drop_failed_reply(&mut self.agent);
             batch = added.len();
-            added.extend(self.run_agent_once(None, scope, sink).await);
+            added.extend(self.run_agent_once(None, scope, sink).await.0);
         }
-        added
+    }
+
+    /// Switch only after a clean refusal. Commit the new owner before it can act.
+    async fn next_executor(
+        &mut self,
+        wanted: &crate::config::WorkerRunner,
+        device: Option<&str>,
+        scope: &RunScope,
+        sink: &RuntimeSink,
+    ) -> bool {
+        use crate::config::WorkerRunner;
+        let task = self.task.lock().unwrap().clone();
+        while let Some(next) = self.remaining_executors.pop_front() {
+            if scope.cancel.is_cancelled() {
+                return false;
+            }
+            // A previous candidate can block on its device for seconds. Read again after that wait.
+            let settings = self.live_settings.settings();
+            if !settings.tasks.allows_admitted(wanted, &next) {
+                continue;
+            }
+            let driver = match &next {
+                WorkerRunner::Native => Driver::Model,
+                WorkerRunner::Auto => unreachable!("resolved on admission"),
+                WorkerRunner::Acp(name) => {
+                    let opened = async {
+                        self.made_from
+                            .check_worker_harness(
+                                device,
+                                name,
+                                settings.tasks.acp_agent(name),
+                                &self.live_settings.outages,
+                                settings.principal.fallback_cooldown_seconds,
+                            )
+                            .map_err(|why| why.to_string())?;
+                        let worker = self.acp_agent(name, task.as_ref(), scope.focus.clone())?;
+                        worker
+                            .connect_reporting(
+                                &self.inspector,
+                                self.remaining_executors.front().map(WorkerRunner::name),
+                            )
+                            .await?;
+                        Ok::<_, String>(worker)
+                    }
+                    .await;
+                    match opened {
+                        Ok(worker) => Driver::Acp(worker),
+                        Err(error) => {
+                            if !self.made_from.outage_reported(&self.live_settings.outages, device, name) {
+                                self.raise(
+                                    sink,
+                                    Alert::new(AlertLevel::Warning, format!("{name} could not take the task: {error}")),
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            if scope.cancel.is_cancelled() {
+                return false;
+            }
+            if let Some(id) = task.as_ref() {
+                let agent = match &driver {
+                    Driver::Acp(worker) => Some(worker.agent().into()),
+                    Driver::Model => None,
+                };
+                if let Err(error) =
+                    self.ledger.append(&LedgerEvent::Harness { task: id.clone(), at: ledger::now(), agent })
+                {
+                    self.raise(
+                        sink,
+                        Alert::new(AlertLevel::Error, format!("Task {id} could not record its executor: {error}")),
+                    );
+                    return false;
+                }
+            }
+            match driver {
+                Driver::Acp(worker) => self.select_acp(worker),
+                Driver::Model => {
+                    self.driver = Driver::Model;
+                    self.settings.compaction = settings.compaction.clone();
+                    self.connect_mcp().await;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// The nudge to write `report.md`, when this run should have: it is on a workspace, it ended
@@ -551,7 +780,12 @@ impl Runtime {
         })
     }
 
-    async fn run_agent_once(&mut self, prompt: Option<Message>, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
+    async fn run_agent_once(
+        &mut self,
+        prompt: Option<Message>,
+        scope: &RunScope,
+        sink: &RuntimeSink,
+    ) -> (Vec<Message>, Option<crate::acp_worker::Refusal>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let session = self.session.clone();
         let inspector = self.inspector.clone();
@@ -660,8 +894,8 @@ impl Runtime {
         });
         let prompts: Vec<Message> = prompt.into_iter().collect();
         let added = match &self.driver {
-            Driver::Model => self.agent.prompt(prompts, scope, &tx).await,
-            Driver::Acp(worker) => worker.clone().run(&mut self.agent, prompts, scope, &tx).await,
+            Driver::Model => (self.agent.prompt(prompts, scope, &tx).await, None),
+            Driver::Acp(worker) => worker.clone().run_with_status(&mut self.agent, prompts, scope, &tx).await,
         };
         *self.turn_run.lock().unwrap() = None;
         drop(tx);
@@ -734,11 +968,16 @@ impl Runtime {
     /// overflowed silently cannot be continued, so it is only compacted. The failed reply leaves
     /// model context for good through a context edit, as Pi's `_omitRecoveryAttempt` does, so a
     /// cut-off reply is never replayed; it stays in the session file.
-    async fn recover(&mut self, recovery: Recovery, scope: &RunScope, sink: &RuntimeSink) -> Vec<Message> {
+    async fn recover(
+        &mut self,
+        recovery: Recovery,
+        scope: &RunScope,
+        sink: &RuntimeSink,
+    ) -> anyhow::Result<Vec<Message>> {
         let reason = if recovery.overflow { "context overflow" } else { "truncated reply" };
         if recovery.failed.stop_reason == StopReason::Stop {
             let _ = self.compact_within(reason, &scope.cancel, sink).await;
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let failed = Message::Assistant(recovery.failed);
         let omitted = {
@@ -750,9 +989,9 @@ impl Runtime {
         }
         self.agent.messages.retain(|m| *m != failed);
         if self.compact_within(reason, &scope.cancel, sink).await.is_err() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let added = self.run_agent(None, scope, sink).await;
+        let added = self.run_agent(None, scope, sink).await?;
         if self.recovery_for(&added).is_some_and(|again| again.failed.stop_reason != StopReason::Stop) {
             let message = if recovery.overflow {
                 "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or \
@@ -762,7 +1001,7 @@ impl Runtime {
             };
             self.raise(sink, Alert::new(AlertLevel::Error, message));
         }
-        added
+        Ok(added)
     }
 }
 

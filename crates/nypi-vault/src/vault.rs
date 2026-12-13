@@ -109,13 +109,19 @@ impl Vault {
     /// The vault at `root` as it stands, for a reader: nothing is made, and one that is not there
     /// is `NotFound` (looking at a home must not change it, decision D135).
     pub fn open_existing(root: &Path) -> Result<Vault, VaultError> {
-        let missing = || VaultError::NotFound("there is no vault yet".into());
-        match std::fs::canonicalize(root) {
-            Ok(root) if root.is_dir() => Ok(Vault { root }),
-            Ok(_) => Err(missing()),
-            Err(error) if absent(&error) => Err(missing()),
-            Err(error) => Err(io("open", root, error)),
+        let resolved = match std::fs::canonicalize(root) {
+            Ok(resolved) => resolved,
+            // An existing link whose target disappeared is a failed read, not an uncreated vault.
+            Err(error) if crate::home::missing_entry(root, &error) => {
+                return Err(VaultError::NotFound("there is no vault yet".into()));
+            }
+            Err(error) => return Err(io("open", root, error)),
+        };
+        let metadata = std::fs::metadata(&resolved).map_err(|e| io("open", root, e))?;
+        if !metadata.is_dir() {
+            return Err(io("open", root, std::io::ErrorKind::NotADirectory.into()));
         }
+        Ok(Vault { root: resolved })
     }
 
     pub fn root(&self) -> &Path {
@@ -428,9 +434,16 @@ impl Vault {
     pub fn try_note_files(&self, folder: &str) -> Result<Vec<NoteFile>, VaultError> {
         let mut found = Vec::new();
         let start = self.resolve(folder)?;
-        let mut pending = vec![start];
+        let mut pending = vec![start.clone()];
         while let Some(dir) = pending.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| io("list", &dir, e))?;
+            let entries = std::fs::read_dir(&dir).map_err(|error| {
+                // A named browse folder may never have been created. A failed traversal remains an error.
+                if !folder.is_empty() && dir == start && crate::home::missing_entry(&dir, &error) {
+                    VaultError::NotFound(format!("no folder at {}", self.relative(&dir)))
+                } else {
+                    io("list", &dir, error)
+                }
+            })?;
             for entry in entries {
                 let entry = entry.map_err(|e| io("list", &dir, e))?;
                 if entry.file_name().to_string_lossy().starts_with('.') {

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::Utc;
 use nypi_core::config::{KeptSettings, Paths};
 use nypi_core::inspector::{Alert, AlertLevel, Inspector};
@@ -202,7 +203,7 @@ fn prompt_of(paths: &Paths, schedule: &nypi_core::schedule::Schedule) -> (std::p
 
 pub fn list(paths: &Paths, all: bool) -> anyhow::Result<i32> {
     let store = ScheduleStore::new(paths.schedules());
-    let schedules = if all { store.load_all() } else { store.active() };
+    let schedules = if all { store.try_load_all() } else { store.try_active() }.context("Could not read schedules")?;
     if schedules.is_empty() {
         crate::outln!(
             "Nothing is scheduled. Ask Lucia (\"remind me at 9 to ...\"), or: nypi schedule add --at \"2026-11-02 09:00\" --notify \"...\""
@@ -287,6 +288,17 @@ pub fn cancel(paths: &Paths, id: &str) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both command views report a failed store read, even with no prior snapshot.
+    #[test]
+    fn a_schedule_list_read_error_is_not_an_empty_list() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths { home: home.path().to_path_buf() };
+        std::fs::create_dir_all(paths.schedules()).unwrap();
+        for all in [false, true] {
+            assert!(list(&paths, all).is_err());
+        }
+    }
 
     /// Each phase has a fresh runtime: dropping it destroys the shell, the Principal, its
     /// in-memory queue, the Jobs channel and any unconsumed orders at the chosen boundary.

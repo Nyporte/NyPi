@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use anyhow::bail;
-use nypi_ai::{Message, Model, StreamFn, text_of};
+use nypi_ai::{Message, Model, text_of};
 use nypi_vault::secrets::LiveScrubber;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -197,9 +197,9 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// Make the reflection call.
-pub async fn reflect(
+pub async fn reflect<'a>(
     model: &Model,
-    stream_fn: &StreamFn,
+    stream_fn: impl Into<crate::oneshot::ModelCall<'a>>,
     api_key: Option<String>,
     system: &str,
     prompt: String,

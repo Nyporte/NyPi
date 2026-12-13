@@ -29,7 +29,7 @@ use nypi_core::principal::handed::{self, Handed, Kind};
 use nypi_core::pulse::{Delivery, PulseSource};
 use nypi_core::runtime::{RunOutcome, Runtime};
 use nypi_core::worker::{WorkerEvent, WorkerHandle};
-use nypi_hub_proto::{Request, StreamingBehavior};
+use nypi_hub_proto::StreamingBehavior;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +51,7 @@ const REFLECTIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(5)
 /// process left; the newest is resumed before anything else.
 pub async fn serve(
     mut runtime: Runtime,
-    commands: mpsc::UnboundedReceiver<Request>,
+    commands: mpsc::UnboundedReceiver<impl Into<super::Input>>,
     out: mpsc::UnboundedSender<Outgoing>,
     channel: &str,
     interrupted: Vec<TaskRecord>,
@@ -523,6 +523,7 @@ mod tests {
     /// A conversation's runtime, whose worker is scripted by `worker`; chat and the Principal
     /// get scripts of their own (`options`, `with_principal`).
     fn thread(home: &std::path::Path, work: &std::path::Path, worker: &FauxProvider) -> Runtime {
+        crate::daemon::tests::native_planes(home);
         Runtime::new(RuntimeOptions {
             cwd: work.to_path_buf(),
             paths: Some(Paths { home: home.to_path_buf() }),
@@ -846,7 +847,7 @@ mod tests {
         assert!(first.starts_with(&format!("{head}\n\nStep back as the General Manager")), "{first}");
         assert!(!first.contains("Open goals:") && !first.contains("Recent tasks:"), "{first}");
         let log = PassLog::new(paths.dmn_passes());
-        let passes = log.load();
+        let passes = log.day(chrono::Utc::now()).unwrap().passes;
         assert_eq!(passes.len(), 1, "the review that ran, and not the one refused");
         assert_eq!(
             (passes[0].kind, passes[0].why, passes[0].outcome),
@@ -861,7 +862,7 @@ mod tests {
             second.starts_with(&format!("{head}\nReview the goals first.\n\nStep back as the General Manager")),
             "{second}"
         );
-        assert_eq!(log.load().len(), 2);
+        assert_eq!(log.day(chrono::Utc::now()).unwrap().passes.len(), 2);
         assert_eq!(principal.requests().len(), 2);
         drop(commands);
         tokio::time::timeout(std::time::Duration::from_secs(15), server)
@@ -976,7 +977,7 @@ mod tests {
     #[tokio::test]
     async fn a_report_under_review_is_held_and_then_told_or_shown() {
         let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let settings = json!({ "chat": { "review": "always" } });
+        let settings = json!({ "chat": { "review": "always" }, "principal":{"runnerOrder":["native"]}, "tasks":{"runnerOrder":["native"]} });
         std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
         let said = |ctx: &nypi_ai::Context| {
             ctx.messages

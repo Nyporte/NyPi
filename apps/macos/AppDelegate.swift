@@ -149,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             nextPermissionCheck = Date().addingTimeInterval(60)
             notifier.refreshPermission()
         }
-        notifier.show(home.takeNotices())
+        notifier.show(home.pendingNotices(), finish: home.finishNotice)
         let board = home.board
         if board == nil { bootstrap() }
         if board != client?.address {
@@ -228,8 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusActions, WindowA
             if shown != .node { main.showNode(name: name, trust: trust); shown = .node }
         case .hub:
             if let board = home.board {
-                if shown != .board || pendingPath != nil || main.address != board {
-                    main.show(board: board, path: pendingPath ?? "/")
+                if shown != .board || pendingPath != nil || main.address != board || main.boardRetryDue {
+                    main.show(board: board, path: pendingPath)
                     pendingPath = nil
                     shown = .board
                 }

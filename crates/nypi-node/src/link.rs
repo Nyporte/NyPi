@@ -72,7 +72,6 @@ where
     let stopped = tokio_util::sync::CancellationToken::new();
     let events = Output { frames, bytes: Arc::new(tokio::sync::Semaphore::new(64 << 20)), stopped: stopped.clone() };
     let hello = FromNode::Hello { report: crate::NodeLink::fleet_report(node.as_ref()) };
-    let journal = node.unacknowledged();
     // Numbered and made current under one lock: two links starting at once can never leave the
     // older one current with the newer number, which would send everything into the old link
     // and let its end take the newer one away.
@@ -95,6 +94,9 @@ where
         *current = Some(events.clone());
         generation
     };
+    // Publish the link before taking the journal snapshot. A call finishing during reconnect
+    // is then in the snapshot or can send its result through this link; a duplicate has the same id.
+    let journal = node.unacknowledged();
     // One writer, so two calls' messages never interleave within a line.
     let writer_stop = stopped.clone();
     let writing = tokio::spawn(async move {

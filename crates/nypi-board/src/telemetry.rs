@@ -9,13 +9,16 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use nypi_board_proto::{
-    DailyBucket, ModelMetrics, Plane as WirePlane, PlaneMetrics, ReliabilityMetrics, Telemetry, ToolMetrics,
+    DailyBucket, ModelMetrics, ModelService as WireService, Plane as WirePlane, PlaneMetrics, ReliabilityMetrics,
+    ServiceMetrics, Telemetry, ToolMetrics,
 };
 use nypi_core::config::Paths;
 use nypi_core::ledger::{Ledger, TaskState};
+use nypi_core::oneshot::ModelService;
 use nypi_core::principal::ActivationEvent;
 use nypi_core::read_model::activations::{self, event_at};
 use nypi_core::read_model::audit::{Note, ms_of};
+use nypi_core::read_model::economics::SpendSource;
 use nypi_core::read_model::{Plane, ReadCache, Usage, economics};
 
 /// Spending and calls, summed.
@@ -130,6 +133,7 @@ pub fn build(
         })
         .collect();
     let (mut chat, mut principal_plane, mut worker) = (Tally::default(), Tally::default(), Tally::default());
+    let mut services: BTreeMap<ModelService, Tally> = BTreeMap::new();
     let mut models: BTreeMap<String, Tally> = BTreeMap::new();
     let mut tools: BTreeMap<String, ToolTally> = BTreeMap::new();
     let mut reliability = ReliabilityMetrics { dropped, ..Default::default() };
@@ -140,19 +144,23 @@ pub fn build(
         let Some(day) = window.of(spend.at) else { continue };
         let bucket = &mut daily[day];
         add_tokens(bucket, &spend.usage);
-        let tally = match spend.plane {
-            Plane::Chat => {
+        let tally = match spend.source {
+            SpendSource::Plane(Plane::Chat) => {
                 bucket.chat_cost += spend.usage.cost;
                 bucket.turns += 1;
                 &mut chat
             }
-            Plane::Principal => {
+            SpendSource::Plane(Plane::Principal) => {
                 bucket.principal_cost += spend.usage.cost;
                 &mut principal_plane
             }
-            Plane::Worker => {
+            SpendSource::Plane(Plane::Worker) => {
                 bucket.worker_cost += spend.usage.cost;
                 &mut worker
+            }
+            SpendSource::Service(service) => {
+                bucket.service_cost += spend.usage.cost;
+                services.entry(service).or_default()
             }
         };
         bucket.errors += u32::from(spend.error);
@@ -162,7 +170,7 @@ pub fn build(
         }
     }
     // Chat's reads.
-    for turn in nypi_core::chat::turns(paths).iter() {
+    for turn in nypi_core::chat::try_turns(paths)?.iter() {
         let Some(day) = window.of_text(&turn.at) else { continue };
         for call in &turn.tool_calls {
             tools.entry(call.name.clone()).or_default().call(
@@ -179,7 +187,7 @@ pub fn build(
 
     // The Principal's tools, nudges, and reviews, from the activations' own logs.
     let mut external_runs = 0;
-    for act in activations::since(reads, paths, window.start_ms) {
+    for act in activations::since(reads, paths, window.start_ms)? {
         if act.events.iter().any(|event| matches!(event, ActivationEvent::AssistantTurn { at, external:true, .. } if window.of_text(at).is_some())) {
             external_runs += 1;
         }
@@ -255,7 +263,7 @@ pub fn build(
         .then(|| pct(reliability.retries_recovered.min(reliability.retries), reliability.retries));
 
     // Tasks that finished, and those that changed a file nothing checked afterwards.
-    for task in Ledger::new(paths.ledger()).snapshot().values() {
+    for task in Ledger::new(paths.ledger()).try_snapshot()?.values() {
         let Some(day) = window.of_text(&task.heartbeat_at) else { continue };
         match task.state {
             TaskState::Done => {
@@ -293,6 +301,20 @@ pub fn build(
         plane(WirePlane::Principal, &principal_plane),
         plane(WirePlane::Worker, &worker),
     ];
+    // Distinguish background work from its caller while keeping each call in the model total.
+    let by_service = services
+        .into_iter()
+        .map(|(kind, tally)| {
+            let service = match kind {
+                ModelService::Reflection => WireService::Reflection,
+                ModelService::Portrait => WireService::Portrait,
+                ModelService::Observer => WireService::Observer,
+                ModelService::Guardian => WireService::Guardian,
+                ModelService::Compaction => WireService::Compaction,
+            };
+            ServiceMetrics { service, calls: tally.calls, cost: tally.usage.cost }
+        })
+        .collect();
     let mut by_model: Vec<ModelMetrics> = models
         .into_iter()
         .map(|(model, tally)| ModelMetrics {
@@ -326,7 +348,16 @@ pub fn build(
         })
         .collect();
     tools.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.name.cmp(&b.name)));
-    Ok(Telemetry { external_runs, days: window.count as u32, daily, by_plane, by_model, tools, reliability })
+    Ok(Telemetry {
+        external_runs,
+        days: window.count as u32,
+        daily,
+        by_plane,
+        by_service,
+        by_model,
+        tools,
+        reliability,
+    })
 }
 
 #[cfg(test)]
@@ -436,6 +467,32 @@ mod tests {
         assert_eq!((reliability.fabric_calls, reliability.fabric_errors), (2, 1));
         // One day only: the same, in one bucket.
         assert_eq!(build(&ReadCache::new(), &home.paths, 1, 0, home.now).unwrap().daily.len(), 1);
+    }
+
+    /// A failed accounting read cannot turn a populated bill into a partial or zero bill.
+    #[test]
+    fn telemetry_reports_unreadable_inputs_and_recovers() {
+        let home = home();
+        let reads = ReadCache::new();
+        let query = || build(&reads, &home.paths, 7, 0, home.now);
+        let before = serde_json::to_value(query().unwrap()).unwrap();
+        let sources = [
+            home.paths.chat_turns(),
+            home.paths.activations_index(),
+            home.paths.decisions(),
+            home.paths.activation_log("a-p2"),
+            home.paths.ledger(),
+        ];
+        for source in sources {
+            // A directory in place of the journal reliably fails even for an owner with write access.
+            let saved = source.with_extension("saved");
+            std::fs::rename(&source, &saved).unwrap();
+            std::fs::create_dir(&source).unwrap();
+            assert!(query().is_err(), "served an incomplete bill for {source:?}");
+            std::fs::remove_dir(&source).unwrap();
+            std::fs::rename(&saved, &source).unwrap();
+            assert_eq!(serde_json::to_value(query().unwrap()).unwrap(), before, "recovered {source:?}");
+        }
     }
 
     /// Several ACP tool spans in one worker round or one Principal activation count as one run.
@@ -565,7 +622,7 @@ mod tests {
         };
         let calls: u32 = telemetry.by_plane.iter().map(|plane| plane.calls).sum();
         assert_eq!(spent.total.calls, u64::from(calls));
-        let all = line("All planes", u64::from(calls), input, read, write, output, cost);
+        let all = line("All model calls", u64::from(calls), input, read, write, output, cost);
         assert!(text.contains(&all), "{all}\n{text}");
         for metrics in &telemetry.by_plane {
             let plane = match metrics.plane {

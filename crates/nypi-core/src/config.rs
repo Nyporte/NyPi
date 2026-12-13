@@ -328,8 +328,12 @@ pub struct PrincipalSettings {
     /// on `model`, or `auto` for what `tasks.defaultRunner` names (`runner_for`). A scripted test
     /// model never starts a real agent, whatever this says.
     pub runner: WorkerRunner,
-    /// When the ACP agent cannot start, sign in, or finish, NyPi's own loop takes the activation
-    /// over on `model`. Without it the activation fails, and what it was of is told (D104).
+    /// Ordered executors allowed for this plane. Absence loads the legacy single-runner settings.
+    #[serde(default, deserialize_with = "read_runner_order")]
+    pub runner_order: Option<Vec<WorkerRunner>>,
+    /// Each harness has its own model namespace. Null explicitly chooses the harness default.
+    pub runner_models: std::collections::BTreeMap<String, Option<String>>,
+    /// Append native to the legacy single-runner policy when explicitly enabled.
     pub fallback_to_native: bool,
     /// How long the agent is left alone after it failed, so an outage does not slow every
     /// activation: doubled with each failure in a row, up to an hour; 0 tries it every time.
@@ -353,7 +357,9 @@ impl Default for PrincipalSettings {
     fn default() -> Self {
         PrincipalSettings {
             runner: WorkerRunner::Acp("agy".into()),
-            fallback_to_native: true,
+            runner_order: None,
+            runner_models: Default::default(),
+            fallback_to_native: false,
             fallback_cooldown_seconds: 300,
             acp_model: None,
             model: None,
@@ -368,12 +374,32 @@ impl PrincipalSettings {
     /// The ACP agent the Principal runs on, None for NyPi's own loop. `auto` is what tasks run on
     /// by default, and `agy` when that is left open too.
     pub fn runner_for(&self, tasks: &TaskSettings) -> Option<String> {
-        let runner = if self.runner.is_auto() { &tasks.default_runner } else { &self.runner };
-        match runner {
-            WorkerRunner::Native => None,
-            WorkerRunner::Acp(agent) => Some(agent.clone()),
-            WorkerRunner::Auto => Some("agy".into()),
+        match self.order(tasks).into_iter().next()? {
+            WorkerRunner::Acp(name) => Some(name),
+            _ => None,
         }
+    }
+
+    /// The fallback model in an older file belongs only to the agent that file named.
+    pub fn model_for(&self, name: &str, tasks: &TaskSettings) -> Option<String> {
+        self.runner_models
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| (self.legacy_runner(tasks).name() == name).then(|| self.acp_model.clone()).flatten())
+    }
+
+    fn legacy_runner(&self, tasks: &TaskSettings) -> WorkerRunner {
+        match &self.runner {
+            // A Worker order belongs to that plane. Older automatic Principals inherited only
+            // tasks.defaultRunner, including the harness namespace of their saved acpModel.
+            WorkerRunner::Auto => tasks.legacy_executor(),
+            runner => runner.clone(),
+        }
+    }
+
+    /// Resolve a plane once at admission. Native participates only when the policy includes it.
+    pub fn order(&self, tasks: &TaskSettings) -> Vec<WorkerRunner> {
+        self.runner_order.clone().unwrap_or_else(|| legacy_order(self.legacy_runner(tasks), self.fallback_to_native))
     }
 }
 
@@ -405,6 +431,9 @@ pub struct TaskSettings {
     /// Where a task the Principal starts runs when its brief does not say (decision D109):
     /// `native`, or the name of an ACP agent (`agy`, `codex`, or one under `acpAgents`).
     pub default_runner: WorkerRunner,
+    /// Allowed executors in admission order; an explicit task can only select a listed executor.
+    #[serde(default, deserialize_with = "read_runner_order")]
+    pub runner_order: Option<Vec<WorkerRunner>>,
     /// The Antigravity CLI, the ACP agent NyPi knows out of the box (decision D109).
     pub agy: AcpAgentSettings,
     /// Codex uses the app-server protocol on its device.
@@ -444,6 +473,7 @@ impl Default for TaskSettings {
             require_report: ReviewMode::Off,
             batch_hold_seconds: 900,
             default_runner: WorkerRunner::Acp("agy".into()),
+            runner_order: None,
             agy: AcpAgentSettings::agy(),
             codex: AcpAgentSettings::codex(),
             acp_agents: Default::default(),
@@ -452,7 +482,73 @@ impl Default for TaskSettings {
     }
 }
 
+/// Reject ambiguous routes at the settings boundary, including directly edited files.
+fn read_runner_order<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<WorkerRunner>>, D::Error> {
+    let order = Option::<Vec<WorkerRunner>>::deserialize(de)?;
+    if let Some(items) = &order
+        && (items.is_empty() || items.iter().enumerate().any(|(i, item)| item.is_auto() || items[..i].contains(item)))
+    {
+        return Err(serde::de::Error::custom("runnerOrder needs distinct, named executors"));
+    }
+    Ok(order)
+}
+
+/// An older single-runner configuration opts into native through its own explicit fallback switch.
+fn legacy_order(runner: WorkerRunner, fallback: bool) -> Vec<WorkerRunner> {
+    let mut order = vec![runner];
+    if fallback && order[0] != WorkerRunner::Native {
+        order.push(WorkerRunner::Native);
+    }
+    order
+}
+
 impl TaskSettings {
+    /// First worker for an automatic brief, before availability checks.
+    pub fn default_executor(&self) -> WorkerRunner {
+        self.runner_order.as_ref().and_then(|order| order.first()).cloned().unwrap_or_else(|| self.legacy_executor())
+    }
+
+    /// Resolve the single-runner setting exactly as a home without an ordered Worker policy would.
+    fn legacy_executor(&self) -> WorkerRunner {
+        if self.default_runner.is_auto() { WorkerRunner::Acp("agy".into()) } else { self.default_runner.clone() }
+    }
+
+    /// A named brief starts at its place in the user's list. It cannot re-enable a removed executor.
+    pub fn order(&self, wanted: &WorkerRunner) -> Result<Vec<WorkerRunner>, String> {
+        if let Some(order) = &self.runner_order {
+            let start = if wanted.is_auto() {
+                0
+            } else {
+                order
+                    .iter()
+                    .position(|item| item == wanted)
+                    .ok_or_else(|| format!("The {} executor is outside tasks.runnerOrder", wanted.name()))?
+            };
+            return Ok(order[start..].to_vec());
+        }
+        // A named request must not bypass the user's decision to keep the native API out.
+        if wanted == &WorkerRunner::Native {
+            let default = self.default_executor();
+            if default != WorkerRunner::Native
+                && !self.acp_agent(default.name()).is_some_and(|profile| profile.fallback_to_native)
+            {
+                return Err("Native execution is disabled; enable native in tasks.runnerOrder".into());
+            }
+        }
+        let first = if wanted.is_auto() { self.default_executor() } else { wanted.clone() };
+        let fallback = self.acp_agent(first.name()).is_some_and(|profile| profile.fallback_to_native);
+        Ok(legacy_order(first, fallback))
+    }
+
+    /// A running task keeps its admitted order. Before starting a later candidate, intersect
+    /// that admission with the user's current membership (including an older single-runner setup).
+    pub(crate) fn allows_admitted(&self, wanted: &WorkerRunner, candidate: &WorkerRunner) -> bool {
+        match &self.runner_order {
+            Some(order) => order.contains(candidate),
+            None => self.order(wanted).is_ok_and(|order| order.contains(candidate)),
+        }
+    }
+
     /// The ACP agent named `name`: `agy`, `codex`, or one the user set up under `acpAgents`.
     pub fn acp_agent(&self, name: &str) -> Option<&AcpAgentSettings> {
         match name {
@@ -476,7 +572,7 @@ impl TaskSettings {
 ///
 /// A runtime on a scripted test model (`Api::Faux`) never starts a real agent: a task routed to
 /// one there runs only on an ACP connection the test supplies (`RuntimeOptions::acp`), and
-/// otherwise on the native worker, so the tests stay offline and deterministic.
+/// fails on that candidate without launching a program.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkerRunner {
     /// The brief leaves it to `tasks.defaultRunner`.
@@ -597,7 +693,7 @@ impl Default for AcpAgentSettings {
             skip_permissions: false,
             skip_permissions_flag: None,
             pass_env: Vec::new(),
-            fallback_to_native: true,
+            fallback_to_native: false,
             startup_timeout_seconds: 30,
             mcp_transport: nypi_node::proto::FabricTransport::Stdio,
             model: None,
@@ -723,14 +819,7 @@ impl Settings {
     pub fn load(paths: &Paths, cwd: &Path) -> Result<Self, SettingsError> {
         let store = crate::trust::TrustStore::new(paths);
         let trust = store.resolve(cwd);
-        let defaults = serde_json::to_value(Settings::default()).expect("the default settings are JSON");
-        let mut merged = defaults.clone();
-        if let Some(mut users) = read_settings_file(&paths.settings(), SettingsFile::Own)? {
-            fold_daemon(&mut users);
-            // The user's file alone: what a project's says of the review is never read (D145).
-            fold_review(&mut users);
-            merge(&mut merged, users);
-        }
+        let (defaults, mut merged) = global_values(read_settings_file(&paths.settings(), SettingsFile::Own)?);
         let (mut ignored, mut unpinned) = (Vec::new(), Vec::new());
         // In the user's home the project's file is the user's own (`~/.nypi/settings.json`),
         // already read as theirs.
@@ -796,17 +885,46 @@ impl Settings {
     /// object becomes one. What waits on the settings in this process (the Principal's review
     /// clocks, decision D145) is told at once.
     pub fn save_global(paths: &Paths, key: &[&str], value: Value) -> anyhow::Result<()> {
+        Self::write_global(paths, key, value, |_| Ok(None::<()>)).map(|_| ())
+    }
+
+    /// Save only when the condition accepts the effective global settings under the write lock.
+    /// A refusal returns to the caller without rewriting the file or waking settings watchers.
+    pub fn save_global_if<E>(
+        paths: &Paths,
+        key: &[&str],
+        value: Value,
+        refusal: impl FnOnce(&Settings) -> Option<E>,
+    ) -> anyhow::Result<Option<E>> {
+        Self::write_global(paths, key, value, |root| {
+            let (defaults, merged) = global_values(Some(root.clone()));
+            let mut settings = settings_of(merged, &defaults).map_err(std::io::Error::other)?;
+            settings.bound_nonsense();
+            Ok(refusal(&settings))
+        })
+    }
+
+    /// Preserve unknown keys and evaluate any precondition against the same bytes that are edited.
+    fn write_global<E>(
+        paths: &Paths,
+        key: &[&str],
+        value: Value,
+        refusal: impl FnOnce(&Value) -> std::io::Result<Option<E>>,
+    ) -> anyhow::Result<Option<E>> {
         let file = paths.settings();
-        let Some((last, parents)) = key.split_last() else { return Ok(()) };
+        let Some((last, parents)) = key.split_last() else { return Ok(None) };
         // Read and written under the file's lock, whole and through a draft of its own, so a
         // crash never leaves half a file and two changes made at once never lose one (D126).
-        nypi_vault::atomic::update(&file, false, |before| {
+        let refused = nypi_vault::atomic::update(&file, false, |before| {
             let mut root = match before {
                 Some(bytes) => settings_json(&bytes, SettingsFile::Own).map_err(std::io::Error::other)?,
                 None => Value::Object(Default::default()),
             };
             if !root.is_object() {
                 return Err(std::io::Error::other("settings.json is not a JSON object"));
+            }
+            if let Some(reason) = refusal(&root)? {
+                return Ok((None, Some(reason)));
             }
             let mut node = &mut root;
             for part in parents {
@@ -817,11 +935,25 @@ impl Settings {
             }
             node[*last] = value;
             let text = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
-            Ok((Some(format!("{text}\n").into_bytes()), ()))
+            Ok((Some(format!("{text}\n").into_bytes()), None))
         })?;
-        crate::shared::notify_settings_changed(&paths.home);
-        Ok(())
+        if refused.is_none() {
+            crate::shared::notify_settings_changed(&paths.home);
+        }
+        Ok(refused)
     }
+}
+
+/// Use the same defaults and legacy interpretation for a runtime and a conditional settings edit.
+fn global_values(users: Option<Value>) -> (Value, Value) {
+    let defaults = serde_json::to_value(Settings::default()).expect("the default settings are JSON");
+    let mut merged = defaults.clone();
+    if let Some(mut users) = users {
+        fold_daemon(&mut users);
+        fold_review(&mut users);
+        merge(&mut merged, users);
+    }
+    (defaults, merged)
 }
 
 /// Whether `a` and `b` are one file, however each is spelled.

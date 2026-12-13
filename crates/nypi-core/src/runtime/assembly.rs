@@ -875,6 +875,7 @@ impl Runtime {
         let mut runtime = Runtime {
             agent: Agent::new(config, restored),
             driver: Driver::Model,
+            remaining_executors: Default::default(),
             paths,
             settings,
             cwd,
@@ -902,6 +903,7 @@ impl Runtime {
             folder_seen,
             live_settings,
             live_cursor: Default::default(),
+            thread_models: None,
             handing_over,
             citations,
             reflections,

@@ -60,6 +60,11 @@ pub fn running(paths: &Paths) -> Option<NodeStatus> {
     status_file(paths).running()
 }
 
+/// The unattended updater must know whether it could read the node's current call count.
+pub(super) fn try_running(paths: &Paths) -> std::io::Result<Option<NodeStatus>> {
+    status_file(paths).try_running()
+}
+
 /// Serve this machine's node to its hub until stopped: directly when it can, else through the
 /// entry, moving to a direct way when one works (decision D94).
 pub async fn run(paths: &Paths) -> anyhow::Result<i32> {

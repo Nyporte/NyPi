@@ -56,8 +56,8 @@ use assembly::{folder_fingerprint, resolve_model_scope};
 use compactor::report_retry;
 use preparation::{TurnPreparation, TurnSettings};
 pub use run::{RunRequest, RunThinking};
-pub use runs_on::RunsOn;
 pub(crate) use runs_on::agent_on;
+pub use runs_on::{RunsOn, ThreadModels};
 
 /// Whether the hub these runtimes work for is handing over to another machine (decision D95),
 /// shared by the hub with every runtime it makes (decision D128). A move has two moments. It
@@ -354,6 +354,8 @@ pub struct Runtime {
     /// The transcript, the model and tools, and the run control every driver shares.
     pub agent: Agent,
     driver: Driver,
+    /// Later executors admitted for this pool task. Consumed only after a proven refusal.
+    pub(crate) remaining_executors: std::collections::VecDeque<crate::config::WorkerRunner>,
     session: Arc<Mutex<SessionStore>>,
     inspector: Arc<Inspector>,
     alerts: Option<mpsc::UnboundedReceiver<Alert>>,
@@ -402,6 +404,8 @@ pub struct Runtime {
     live_settings: Arc<crate::live_settings::LiveSettings>,
     /// What of `live_settings` this runtime has taken (decision D106).
     live_cursor: crate::live_settings::LiveCursor,
+    /// Created only for a thread whose interfaces can request a model greeting.
+    pub(crate) thread_models: Option<ThreadModels>,
     /// The hub's flag for a move under way: a run stopped while it is on stays running. Given in
     /// its options, or its own, which a hub made on this runtime takes as the hub's (decision D156).
     handing_over: HandingOver,
@@ -435,6 +439,8 @@ pub struct Runtime {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RunState {
     pub(crate) request: RunRequest,
+    /// The current driver if its admitted route permits a paid observer. Cleared between runs.
+    service_runner: Option<crate::config::WorkerRunner>,
     /// What the task was asked, for the observer of its course.
     pub(crate) asked: String,
     /// What the folder of a run on another device says about itself, read there when it began.
@@ -473,6 +479,14 @@ impl Runtime {
         if matches!(self.driver, Driver::Model) {
             let config = &self.agent.config;
             self.runs_on.model(config.model.reference(), config.thinking);
+        }
+    }
+
+    /// A durable change made by a model command or a session switch, outside per-run focus overrides.
+    pub(super) fn note_model_selection(&self) {
+        self.note_runs_on();
+        if let Some(view) = &self.thread_models {
+            view.observe_work(self);
         }
     }
 
@@ -578,6 +592,15 @@ impl Runtime {
         } else {
             resolve_model_key(&model, &self.paths.auth())
         };
+        let (state, live, inspector) = (self.run.clone(), self.live_settings.clone(), self.inspector.clone());
+        let permits = Arc::new(move |cause: &crate::pulse::PulseId| {
+            // The runtime may already be serving a different prompt on this thread.
+            if inspector.cause().as_ref() != Some(cause) {
+                return false;
+            }
+            let admitted = state.lock().unwrap().service_runner.clone();
+            run::native_service_permitted(&live, admitted.as_ref())
+        });
         let (run, vault) = (self.run.clone(), self.vault.clone());
         let task = Arc::new(move || {
             let (asked, workspace) = {
@@ -606,6 +629,7 @@ impl Runtime {
                 retry: self.settings.retry.clone(),
                 inspector: self.inspector.clone(),
                 agent: self.agent.handle(),
+                permits,
                 task,
                 prompts: crate::prompt_book::PromptBook::new(&self.paths),
             },
@@ -817,9 +841,9 @@ impl Runtime {
     /// Take what the settings files changed since this runtime last looked (decision D106): the
     /// work model and thinking level for its next run, and the models of the passes it starts.
     /// A specialist's runtime and delegated work keep the model they were given.
-    pub fn refresh_live(&mut self, sink: &RuntimeSink) {
-        if self.made_from.agent_name.is_some() || self.made_from.parent_task.is_some() {
-            return;
+    pub fn refresh_live(&mut self, sink: &RuntimeSink) -> anyhow::Result<()> {
+        if !self.follows_work_settings() {
+            return Ok(());
         }
         use crate::live_settings::SlotId;
         let live = self.live_settings.clone();
@@ -837,26 +861,48 @@ impl Runtime {
                 crate::live_settings::set_thinking_setting(&mut self.settings, slot, text);
             }
         }
-        if let Some(Some(reference)) = self.live_cursor.model(&live, SlotId::Work.key()) {
-            self.settings.default_model = Some(reference.clone());
-            if reference != self.model().reference()
-                && let Err(error) = self.set_model(&reference)
-            {
+        // Stage this runtime's work edits until the session accepts them. A manual choice made
+        // after a committed edit still wins, and an I/O error leaves the edit pending for retry.
+        let mut cursor = self.live_cursor.clone();
+        let model = cursor.model(&live, SlotId::Work.key());
+        let thinking = cursor.thinking(&live, "defaultThinking");
+        if model.is_none() && thinking.is_none() {
+            self.live_cursor = cursor;
+            return Ok(());
+        }
+        let reference = model.flatten();
+        let new_model = reference.as_deref().filter(|name| *name != self.model().reference()).and_then(|name| {
+            let found = self.registry.find(name).cloned();
+            if found.is_none() {
                 self.raise(
                     sink,
                     Alert::new(
                         AlertLevel::Warning,
-                        format!("defaultModel: {error:#}; staying on {}", self.model().reference()),
+                        format!("defaultModel: Unknown model: {name}; staying on {}", self.model().reference()),
                     ),
                 );
             }
+            found
+        });
+        if let Some(model) = new_model {
+            self.switch_model(model, thinking).context("could not record the selected work model in the session")?;
+        } else if let Some(level) = thinking {
+            self.set_thinking(level).context("could not record the selected thinking level in the session")?;
         }
-        if let Some(level) = self.live_cursor.thinking(&live, "defaultThinking") {
-            if let Some(text) = live.changed("defaultThinking").and_then(|value| value.as_str().map(str::to_string)) {
-                self.settings.default_thinking = text;
-            }
-            let _ = self.set_thinking(level);
+        if let Some(reference) = reference {
+            self.settings.default_model = Some(reference);
         }
+        if let Some(level) = thinking {
+            self.settings.default_thinking = level.as_str().to_owned();
+        }
+        self.live_cursor = cursor;
+        self.note_model_selection();
+        Ok(())
+    }
+
+    /// Specialists and task runtimes keep the choices fixed for that run.
+    fn follows_work_settings(&self) -> bool {
+        self.made_from.agent_name.is_none() && self.made_from.parent_task.is_none()
     }
 
     pub(super) fn refresh_folder(&mut self, sink: &RuntimeSink) {

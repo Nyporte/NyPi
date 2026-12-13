@@ -158,6 +158,8 @@ fn shorten(value: &mut Value) {
 /// the cost index keeps it: the line's time, its source (`agent` is a worker's), and what it spent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoggedCall {
+    /// Present for a background or compaction request billed separately from the plane's turns.
+    pub service: Option<crate::oneshot::ModelService>,
     pub external: bool,
     pub at: i64,
     pub source: String,
@@ -172,6 +174,18 @@ pub struct LoggedCall {
 /// (`ReadCache`, decision D157), so no line is parsed twice.
 pub(super) fn logged_call(record: &Value) -> Option<LoggedCall> {
     let payload = &record["payload"];
+    if record["source"] == "model_service" {
+        return Some(LoggedCall {
+            service: Some(serde_json::from_value(payload["service"].clone()).ok()?),
+            external: false,
+            at: record["ts"].as_str().and_then(ms_of)?,
+            source: "model_service".into(),
+            model: payload["model"].as_str()?.into(),
+            usage: Usage::of_message(&payload["usage"]),
+            error: payload["error"].as_bool()?,
+            latency_ms: payload["durationMs"].as_u64(),
+        });
+    }
     let message = &payload["message"];
     if payload["type"] != "message_end" || message["role"] != "assistant" {
         return None;
@@ -179,6 +193,7 @@ pub(super) fn logged_call(record: &Value) -> Option<LoggedCall> {
     let at = record["ts"].as_str().and_then(ms_of)?;
     let started = message["timestamp"].as_i64().filter(|started| *started > 0 && *started <= at);
     Some(LoggedCall {
+        service: None,
         external: message["api"] == "acp",
         at,
         source: record["source"].as_str().unwrap_or_default().to_string(),

@@ -31,9 +31,10 @@ fn codex_sessions_select_model_and_effort_and_bind_live_input_to_one_turn() {
             "session/set_config_option",
             json!({"sessionId":"s","configId":"effort","value":"xhigh"}),
         )));
-        let input = json!({"sessionId":"s","prompt":[{"type":"text","text":"task"}]});
+        let input = json!({"sessionId":"s","prompt":[{"type":"text","text":"task"},{"type":"image","mimeType":"image/png","data":"AA=="}]});
         let turn = to_server(bridge.client(ask(4, "session/prompt", input.clone())));
         assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["input"][1], json!({"type":"image","url":"data:image/png;base64,AA=="}));
         assert_eq!((&turn["params"]["model"], &turn["params"]["effort"]), (&json!("model"), &json!("xhigh")));
         to_client(bridge.server(json!({"id":turn["id"],"result":{"turn":{"id":"t"}}})));
         let frame = to_server(bridge.client(ask(5, "_nypi/steer", input)));
@@ -65,4 +66,88 @@ fn codex_sessions_select_model_and_effort_and_bind_live_input_to_one_turn() {
         ));
         assert_eq!(done["result"]["stopReason"], "cancelled");
     }
+}
+
+/// App-server service codes select fallback. Model prose and mid-stream failures cannot do so.
+#[test]
+fn account_refusals_use_structured_turn_errors() {
+    for (info, stop) in [
+        (json!("usageLimitExceeded"), "quota_exceeded"),
+        (json!("sessionBudgetExceeded"), "quota_exceeded"),
+        (json!({"httpConnectionFailed":{"httpStatusCode":429}}), "rate_limited"),
+        (json!("unauthorized"), "authentication_required"),
+    ] {
+        let frame = wire::failure(json!(7), &json!({"message":"request failed","codexErrorInfo":info}));
+        assert_eq!(to_client(vec![frame])["result"]["stopReason"], stop);
+    }
+    for info in [json!("other"), json!({"responseStreamDisconnected":{"httpStatusCode":429}})] {
+        let frame = wire::failure(json!(7), &json!({"message":"usageLimitExceeded","codexErrorInfo":info}));
+        let response = to_client(vec![frame]);
+        assert!(response["result"].is_null());
+        assert_eq!(response["error"]["data"]["nypiDispatch"] == "outcomeUnknown", info.is_object());
+    }
+}
+
+/// Discovering limits must neither conflate model-specific windows with the account nor interpret
+/// a full window as a refusal. Only the server's conclusive reason can answer the latter.
+#[test]
+fn the_account_probe_keeps_only_the_general_codex_window_and_reported_refusal() {
+    use nypi_node::proto::HarnessUnavailable::{Quota, RateLimited};
+    let window = json!({"limitId":"codex","primary":{"usedPercent":100},"secondary":{"usedPercent":0}});
+    let selected = wire::account_limits(&json!({"rateLimits":window}));
+    assert!(selected.signed_in);
+    assert_eq!(
+        (selected.primary_used_percent, selected.secondary_used_percent, selected.unavailable),
+        (Some(100), Some(0), None)
+    );
+    for (kind, why) in [("rate_limit_reached", RateLimited), ("workspace_member_credits_depleted", Quota)] {
+        let mut general = window.clone();
+        general["rateLimitReachedType"] = json!(kind);
+        let answer = json!({"rateLimitsByLimitId":{"codex":general,"other":window}, "rateLimits":{"limitId":"other"}});
+        assert_eq!(wire::account_limits(&answer).unavailable, Some(why));
+    }
+    let other = json!({"primary":{"usedPercent":100},"rateLimitReachedType":"rate_limit_reached"});
+    let partial = wire::account_limits(&json!({"rateLimitsByLimitId":{"other":other},"rateLimits":other}));
+    assert_eq!((partial.primary_used_percent, partial.unavailable), (None, None));
+}
+
+/// Local app-server queries retain only an account discriminator. Authentication and limits reads never start a turn.
+#[test]
+fn the_account_probe_requests_read_only_facts_and_discards_identity() {
+    let mut bridge = Bridge::new(CodexMode::Inspect);
+    for (reply, state) in [
+        (
+            json!({"result":{"account":{"type":"chatgpt","email":"probe@example.com","planType":"plus"}}}),
+            json!("Subscription"),
+        ),
+        (json!({"result":{"account":{"type":"apiKey"}}}), json!("Other")),
+        (json!({"result":{"account":null,"requiresOpenaiAuth":true}}), json!("SignedOut")),
+        (json!({"error":{"code":401}}), json!("SignedOut")),
+        (json!({"result":{"account":null,"requiresOpenaiAuth":false}}), Value::Null),
+        (json!({"error":{"code":-32601}}), Value::Null),
+    ] {
+        let request = to_server(bridge.client(json!({"id":7,"method":PROBE_ACCOUNT,"params":{}})));
+        assert_eq!(request["method"], "account/read");
+        assert_eq!(request["params"], json!({"refreshToken":false}));
+        let mut reply = reply;
+        reply["id"] = request["id"].clone();
+        let safe = to_client(bridge.server(reply));
+        assert_eq!(safe["result"], state);
+        assert!(!safe.to_string().contains("probe@example.com"));
+    }
+    let limits = to_server(bridge.client(json!({"id":8,"method":PROBE_LIMITS,"params":{}})));
+    assert_eq!(limits["method"], "account/rateLimits/read");
+    assert!(limits["params"].is_null());
+}
+
+/// The initial model list can report an account failure before either plane can open a thread.
+#[test]
+fn a_startup_refusal_keeps_its_rpc_code_across_the_adapter() {
+    let mut bridge = Bridge::new(CodexMode::Principal);
+    let init = to_server(bridge.client(json!({"id":4,"method":"initialize","params":{}})));
+    let id = init["id"].clone();
+    let reply = to_client(bridge.server(json!({"id":id,"error":{
+        "code":-32603,"message":"authentication required","data":{"codexErrorInfo":"unauthorized"}
+    }})));
+    assert_eq!(reply["error"]["code"], -32000);
 }

@@ -6,6 +6,9 @@
 //! are one turn, and one sent while chat answers joins that answer; and the task pool neither
 //! waits on a slow MCP server nor carries one project's transcript into the next.
 
+#[path = "fixtures/native.rs"]
+mod native;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +26,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+    native::enable(home, &["principal", "tasks"]);
     let mut runtime = Runtime::new(RuntimeOptions {
         cwd: work.to_path_buf(),
         paths: Some(Paths { home: home.to_path_buf() }),
@@ -1157,6 +1161,7 @@ async fn abort_stops_a_stimulus_being_phrased() {
     let turns = chat::read_turns(&Paths { home: home.path().to_path_buf() });
     let stimulus = turns.iter().rev().find(|turn| turn.origin == "principalStimulus").unwrap();
     assert_eq!(stimulus.reply_text, "(stopped by the user)");
+    assert!(stimulus.skipped, "a withdrawn stimulus cannot appear as an open decision");
 }
 
 /// A Principal that answers the user's signal by having chat tell them `stimulus`.
@@ -1373,6 +1378,207 @@ async fn stimuli_not_told_before_a_stop_are_told_at_the_next_start() {
         assert_eq!(replied(&mut events).await, "Told: the first");
         assert_eq!(replied(&mut events).await, "Told: the second");
         until_none_waits(home.path()).await;
+    }
+}
+
+/// Finish the current turn before another isolated instance opens this home.
+async fn stop_after_recording(chat: ChatHandle) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while chat.is_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("chat finished recording its turn");
+    chat.close();
+}
+
+/// A crash can leave a recorded question in the pending queue. Restore it before and after a reply.
+#[tokio::test]
+async fn recovering_a_decision_reuses_the_same_turn_and_honors_its_answer() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let paths = Paths { home: home.path().to_path_buf() };
+    let queue = paths.home.join("chat/stimuli.json");
+    std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    let pending = json!([{ "id": "delivery-id", "stimulus": { "kind": "question", "headline": "Pick a folder", "askUser": "Which folder?" } }]);
+    let nothing = FauxProvider::new(vec![]);
+    let model = FauxProvider::new(vec![FauxResponse::text("Which folder?"), FauxResponse::text("Got it.")]);
+    let mut target = String::new();
+    for launch in 0..3 {
+        // Reinstall the exact pre-acknowledgement queue, as if the hub had stopped between writes.
+        std::fs::write(&queue, pending.to_string()).unwrap();
+        let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &model, &nothing);
+        // A streaming-only interface receives the stored text as well as the final settlement.
+        if launch == 1 {
+            while piece(&next(&mut events).await).as_deref() != Some("Which folder?") {}
+        }
+        let words = replied(&mut events).await;
+        assert_eq!(words, if launch == 2 { "" } else { "Which folder?" });
+        until_none_waits(home.path()).await;
+        let turns = chat::read_turns(&paths);
+        let questions: Vec<_> = turns.iter().filter(|turn| turn.origin == "principalStimulus").collect();
+        assert_eq!(questions.len(), 1, "one question across all launches");
+        if launch == 0 {
+            target.clone_from(&questions[0].turn_id);
+        }
+        assert_eq!(questions[0].turn_id, target);
+        if launch == 1 {
+            chat.say_to("Use the project folder", None, Vec::new(), Some(target.clone()));
+            assert_eq!(replied(&mut events).await, "Got it.");
+        }
+        stop_after_recording(chat).await;
+    }
+    assert_eq!(model.requests().len(), 2, "the initial phrasing and the user's own answer");
+}
+
+/// A failed Principal handoff leaves the question answerable after repairing the journal and restarting Chat.
+#[tokio::test]
+async fn an_unaccepted_decision_reply_can_be_retried_directly_or_after_lookup() {
+    for lookup in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        settings(home.path(), json!({ "sandbox": "off" }));
+        let paths = Paths { home: home.path().into() };
+        std::fs::create_dir_all(paths.chat_turns().parent().unwrap()).unwrap();
+        let question = json!({"turnId": "c-pending", "origin": "principalStimulus", "replyText": "Which folder?",
+            "stimulus": {"kind": "question", "askUser":"Which folder?"}});
+        std::fs::write(paths.chat_turns(), format!("{question}\n")).unwrap();
+        std::fs::create_dir_all(paths.activation_logs().parent().unwrap()).unwrap();
+        std::fs::write(paths.activation_logs(), "unavailable").unwrap();
+        let worker = FauxProvider::new(vec![]);
+        let model = FauxProvider::answering(move |ctx| {
+            Some(FauxResponse::text(if lookup && !in_lookup(ctx) {
+                "I'll check.\n[[LOOKUP]]"
+            } else {
+                "I'll pass that on.\n[[PRINCIPAL]]"
+            }))
+        });
+        let principal = FauxProvider::answering(|ctx| {
+            Some(if after_a_tool(ctx) {
+                FauxResponse::text("Done.")
+            } else {
+                FauxResponse::tool_call("accept", "conclude_activation", json!({"reason":"Recorded."}))
+            })
+        });
+        for retry in [false, true] {
+            if retry {
+                std::fs::remove_file(paths.activation_logs()).unwrap();
+            }
+            let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &worker), &model, &principal);
+            let trace = chat.say_to("Use this folder".to_string(), None, vec![], Some("c-pending".into()));
+            loop {
+                match next(&mut events).await {
+                    ModuleEvent::ChatFailed { delegated, trace_id: Some(id), .. } if id == trace => {
+                        assert!(!retry && !delegated);
+                        break;
+                    }
+                    ModuleEvent::Replied { signalled: true, trace_id: Some(id), .. } if id == trace => {
+                        assert!(retry);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            stop_after_recording(chat).await;
+            let open = chat::turn_log(&paths).read(|log| log.decision_open("c-pending")).unwrap();
+            assert_eq!(open, !retry, "lookup: {lookup}, retry: {retry}");
+        }
+        assert_eq!(nypi_core::principal::activation_lines(&paths).iter().filter(|a| a.state == "created").count(), 1);
+    }
+}
+
+/// A second device can still have an actionable-looking card after another device answered it.
+#[tokio::test]
+async fn a_decision_can_authorize_principal_work_only_once_across_devices_and_restart() {
+    let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    settings(home.path(), json!({ "sandbox": "off" }));
+    let paths = Paths { home: home.path().to_path_buf() };
+    let question = json!({ "turnId": "c-choice", "origin": "principalStimulus", "at": chrono::Utc::now().to_rfc3339(),
+        "replyText": "Which folder?", "stimulus": { "kind": "question", "askUser": "Which folder?" } });
+    std::fs::create_dir_all(paths.chat_turns().parent().unwrap()).unwrap();
+    let reset_to_question = || std::fs::write(paths.chat_turns(), format!("{question}\n")).unwrap();
+    reset_to_question();
+    let no_worker = FauxProvider::new(vec![]);
+    let model = FauxProvider::answering(|_| Some(FauxResponse::text("I'll pass that on.\n[[PRINCIPAL]]")));
+    let principal = FauxProvider::answering(|ctx| {
+        Some(if after_a_tool(ctx) {
+            FauxResponse::text("Done.")
+        } else {
+            FauxResponse::tool_call("accept", "conclude_activation", json!({ "reason": "Decision handled." }))
+        })
+    });
+    for (attempt, device) in ["laptop", "phone", "tablet"].into_iter().enumerate() {
+        if attempt == 2 {
+            // The durable Principal acceptance survived, but the Chat receipt was lost during shutdown.
+            reset_to_question();
+        }
+        let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &no_worker), &model, &principal);
+        let focus = Focus { device: Some(device.into()), folder: "/work".into() };
+        let trace = chat.say_to(format!("Use {device}"), Some(focus), vec![], Some("c-choice".into()));
+        loop {
+            match next(&mut events).await {
+                ModuleEvent::Replied { signalled, trace_id: Some(id), .. } if id == trace => {
+                    assert!(attempt == 0 && signalled, "a second answer was accepted from {device}");
+                    break;
+                }
+                ModuleEvent::ChatFailed { delegated, trace_id: Some(id), .. } if id == trace => {
+                    assert!(attempt > 0 && !delegated, "the first reply must reach the Principal");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        stop_after_recording(chat).await;
+        let accepted: Vec<_> =
+            nypi_core::principal::activation_lines(&paths).into_iter().filter(|line| line.state == "created").collect();
+        assert_eq!(accepted.len(), 1);
+        let story = nypi_core::principal::read_activation(&paths, &accepted[0].id).unwrap();
+        assert!(matches!(&story[0], nypi_core::principal::ActivationEvent::Created { trigger, .. }
+            if matches!(trigger.as_ref(), nypi_core::principal::Trigger::UserSignal { topic, .. } if topic == "Use laptop")));
+    }
+}
+
+/// A live delivery may still get through during a disk fault. Keep the question until it has an address on disk.
+#[tokio::test]
+async fn a_decision_stays_pending_when_the_turn_journal_cannot_be_written() {
+    for fail_while_phrasing in [false, true] {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        settings(home.path(), json!({ "sandbox": "off" }));
+        let paths = Paths { home: home.path().to_path_buf() };
+        let journal = paths.chat_turns();
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        if !fail_while_phrasing {
+            std::fs::create_dir(&journal).unwrap();
+        }
+        let queue = paths.home.join("chat/stimuli.json");
+        let pending = json!([{ "id": "disk-fault", "stimulus": { "kind": "question", "headline": "Choose", "askUser": "Which folder?" } }]);
+        std::fs::write(&queue, pending.to_string()).unwrap();
+        let nothing = FauxProvider::new(vec![]);
+        let first_phrasing = std::sync::atomic::AtomicBool::new(true);
+        let model = FauxProvider::answering(move |ctx| {
+            if last_said(ctx).contains("[The Principal asks you") {
+                // The reader already saw a healthy log. Fail the append, then let the restarted hub write.
+                if fail_while_phrasing && first_phrasing.swap(false, Ordering::SeqCst) {
+                    std::fs::create_dir(&journal).unwrap();
+                }
+                Some(FauxResponse::text("Which folder?"))
+            } else {
+                Some(FauxResponse::text("Still here."))
+            }
+        });
+        let (chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &model, &nothing);
+        assert!(replied(&mut events).await.contains("Which folder?"));
+        assert!(history_of(home.path(), &chat.worker().session_id()).contains("Which folder?"));
+        chat.say("Are you there?");
+        assert_eq!(replied(&mut events).await, "Still here.");
+        assert_eq!(waiting_stimuli(home.path()), 1, "a failed write cannot retire the durable question");
+        stop_after_recording(chat).await;
+        std::fs::remove_dir(paths.chat_turns()).unwrap();
+        let (_chat, mut events) = chat_with(runtime(home.path(), work.path(), &nothing), &model, &nothing);
+        assert_eq!(replied(&mut events).await, "Which folder?");
+        until_none_waits(home.path()).await;
+        assert_eq!(chat::turn_log(&paths).read(|log| log.visible(0, |_| true).len()).unwrap(), 1);
+        assert_eq!(model.requests().len(), if fail_while_phrasing { 3 } else { 2 });
     }
 }
 

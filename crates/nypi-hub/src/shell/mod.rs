@@ -44,6 +44,51 @@ use records::{alert_record, hint_record};
 /// A command's id as the interface sent it (any JSON value), repeated on its response.
 pub(crate) type CommandId = Option<Value>;
 
+/// Requests whose replies a channel will relay. The shell marks a dispatched request; the pump consumes its response.
+pub(crate) type ChannelRequests = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// An in-process shell delivery. An external channel can hold its provider cursor until the
+/// shell has handled this command. Dropping an unread delivery also drops its receipt.
+pub(crate) struct Input {
+    pub(crate) request: Request,
+    handled: Option<tokio::sync::oneshot::Sender<()>>,
+    relays: Option<ChannelRequests>,
+}
+
+impl Input {
+    /// Attach the port's provenance to the request before it enters the shared shell queue.
+    pub(crate) fn channel(
+        request: Request,
+        relays: ChannelRequests,
+        handled: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
+        Self { request, handled, relays: Some(relays) }
+    }
+
+    /// Receipt ownership ends with the channel. An abandoned prompt that has not been taken
+    /// remains the provider's to redeliver, and cannot start an extra turn in the surviving hub.
+    async fn dispatch<P: Planes>(self, shell: &mut Shell, planes: &mut P) {
+        if self.handled.as_ref().is_some_and(tokio::sync::oneshot::Sender::is_closed) {
+            return;
+        }
+        if let Some(relays) = self.relays
+            && let Some(id) = self.request.id.as_ref().and_then(Value::as_str)
+        {
+            relays.lock().unwrap().insert(id.to_string());
+        }
+        shell.line(planes, self.request).await;
+        if let Some(handled) = self.handled {
+            let _ = handled.send(());
+        }
+    }
+}
+
+impl From<Request> for Input {
+    fn from(request: Request) -> Self {
+        Self { request, handled: None, relays: None }
+    }
+}
+
 /// Where a thread's records go: the daemon's pump, or stdout in RPC mode. Cheap to clone, for
 /// work that answers after the loop has moved on. Records go out typed (decision D128) and are
 /// serialized once, where they leave the process.
@@ -241,8 +286,8 @@ pub(crate) struct Shell {
     hints: Subscription,
     approvals: mpsc::UnboundedReceiver<Approval>,
     alerts: Option<mpsc::UnboundedReceiver<Alert>>,
-    /// Waiting requests by the Inspector's own id, the one the board and every interface use.
-    pending: HashMap<String, ApprovalRequest>,
+    /// An id stays until the Inspector closes the wait. Its one local responder is consumed on use.
+    pending: HashMap<String, Option<ApprovalRequest>>,
     /// Sourced prompts that arrived while the conversation's own work ran, in order.
     pub(crate) later: VecDeque<Sourced>,
     /// Between a retry's start and the retried run: `abort_retry` ends only this wait.
@@ -320,7 +365,7 @@ impl Shell {
         match approval {
             Approval::Asked(request) => {
                 self.records.emit(records::approval_record(&request));
-                self.pending.insert(request.id.clone(), request);
+                self.pending.insert(request.id.clone(), Some(request));
             }
             Approval::Closed { id, approved } => {
                 if self.pending.remove(&id).is_some() {
@@ -331,14 +376,12 @@ impl Shell {
     }
 
     fn answer(&mut self, id: &str, approved: bool, reason: Option<String>) {
-        let Some(request) = self.pending.remove(id) else { return };
+        let Some(request) = self.pending.get_mut(id).and_then(Option::take) else { return };
         if approved {
             request.approve();
         } else {
             request.deny(reason);
         }
-        // Every interface showing the question learns it is answered, whoever answered.
-        self.records.emit(FromHub::ApprovalResolved { id: id.to_string(), approved });
     }
 
     /// The user's current draft (decision D34): recall runs on it before it is sent.
@@ -426,7 +469,12 @@ impl Shell {
             }
             Command::GetState => self.records.success(&id, &kind, Some(planes.state())),
             // The hub's commands come on a link of their own (decision D96).
-            Command::Admin { .. } | Command::WechatLogin | Command::WechatNotice { .. } => {
+            Command::Admin { .. }
+            | Command::WechatLogin
+            | Command::WechatNotice { .. }
+            | Command::NoticesDisplayed
+            | Command::ReadMissedNotices
+            | Command::NoticeDisplayed { .. } => {
                 self.records.error(&id, &kind, "the hub's commands are not taken in a conversation")
             }
             // The runtime carries it out once nothing runs: having chat in front never takes a
@@ -596,7 +644,7 @@ pub(crate) fn bash_result(ran: anyhow::Result<BashExecution>) -> Result<Option<V
 pub(crate) async fn serve<P: Planes>(
     mut shell: Shell,
     mut planes: P,
-    mut commands: mpsc::UnboundedReceiver<Request>,
+    mut commands: mpsc::UnboundedReceiver<impl Into<Input>>,
 ) -> Vec<String> {
     let mut input_open = true;
     loop {
@@ -606,7 +654,7 @@ pub(crate) async fn serve<P: Planes>(
         planes.between(&mut shell).await;
         tokio::select! {
             request = commands.recv(), if input_open => match request {
-                Some(request) => shell.line(&mut planes, request).await,
+                Some(input) => input.into().dispatch(&mut shell, &mut planes).await,
                 None => {
                     input_open = false;
                     planes.input_closed();
@@ -662,6 +710,70 @@ mod tests {
         commands.iter().map(Value::to_string).collect()
     }
 
+    /// A channel may stop while its prompt is queued. Only the still-owned submission may
+    /// reach the conversation or take responsibility for relaying a response.
+    #[tokio::test]
+    async fn a_withdrawn_channel_input_is_skipped_before_dispatch() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let faux = FauxProvider::new(vec![]);
+        let runtime = runtime(home.path(), work.path(), &faux);
+        let (out, mut records) = wire();
+        let (commands, inbox) = mpsc::unbounded_channel::<Input>();
+        let relays = ChannelRequests::default();
+        let (dropped, closed) = tokio::sync::oneshot::channel();
+        drop(closed);
+        let old = Request::new(Some("abandoned".into()), Command::Prompt(Prompt::said("obsolete input")));
+        commands.send(Input::channel(old, relays.clone(), Some(dropped))).unwrap();
+        let (handled, receipt) = tokio::sync::oneshot::channel();
+        let current = Request::new(Some("current".into()), Command::GetState);
+        commands.send(Input::channel(current, relays.clone(), Some(handled))).unwrap();
+        drop(commands);
+        let serving = tokio::spawn(three_planes::serve(runtime, inbox, out, "hub", Vec::new(), Default::default()));
+        receipt.await.unwrap();
+        serving.await.unwrap();
+        // The state response follows every command already dispatched by this shell.
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while let Some(record) = records.recv().await {
+                assert_ne!(record["type"], "user_said");
+                if record["id"] == "current" && record["type"] == "response" {
+                    return;
+                }
+            }
+            panic!("the second channel input received no response");
+        })
+        .await
+        .unwrap();
+        assert_eq!(*relays.lock().unwrap(), ["current".into()].into());
+        assert!(faux.requests().is_empty());
+    }
+
+    /// The first answer given to the Inspector is the one every interface must see.
+    #[tokio::test]
+    async fn a_late_terminal_approval_cannot_replace_the_boards_denial_on_the_stream() {
+        let (home, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut runtime = runtime(home.path(), work.path(), &FauxProvider::new(vec![]));
+        let inspector = runtime.inspector();
+        let (out, mut records) = wire();
+        let mut shell = Shell::open(&mut runtime, "test", out);
+        let check = crate::daemon::tests::harmless_approval(inspector.clone());
+        let wait = std::time::Duration::from_secs(4);
+        let asked = tokio::time::timeout(wait, shell.approvals.recv()).await.unwrap().unwrap();
+        shell.approval(asked);
+        let request = tokio::time::timeout(wait, records.recv()).await.unwrap().unwrap();
+        assert_eq!(request["type"], "approval_request");
+        let id = request["id"].as_str().unwrap();
+        // The board and the terminal answer in opposite directions before the shell processes Closed.
+        assert!(inspector.answer(id, false, Some("Declined on board".into())));
+        assert!(tokio::time::timeout(wait, check).await.unwrap().unwrap());
+        shell.answer(id, true, None);
+        let closed = tokio::time::timeout(wait, shell.approvals.recv()).await.unwrap().unwrap();
+        shell.approval(closed);
+        let resolved = tokio::time::timeout(wait, records.recv()).await.unwrap().unwrap();
+        assert_eq!(resolved["type"], "approval_resolved");
+        assert_eq!(resolved["id"], id);
+        assert_eq!(resolved["approved"], false, "the Inspector denied this call");
+    }
+
     /// Every response to `lines`, by id, once all have come.
     async fn answers(mut records: mpsc::UnboundedReceiver<Value>, expected: usize) -> BTreeMap<String, Value> {
         let mut answered = BTreeMap::new();
@@ -680,6 +792,7 @@ mod tests {
     }
 
     fn runtime(home: &std::path::Path, work: &std::path::Path, faux: &FauxProvider) -> Runtime {
+        crate::daemon::tests::native_planes(home);
         Runtime::new(RuntimeOptions {
             cwd: work.to_path_buf(),
             paths: Some(Paths { home: home.to_path_buf() }),

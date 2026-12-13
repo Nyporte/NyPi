@@ -45,6 +45,7 @@ pub(crate) use shell::is_check_command;
 
 pub use alerts::{Alert, AlertLevel};
 pub use approval::{Approval, ApprovalEvent, ApprovalRequest, ExternalDecision, call_summary};
+pub(crate) use audit::ServiceOrigin;
 pub use audit::Work;
 pub use guard::Guard;
 pub use judge::CallRouter;
@@ -60,6 +61,26 @@ use judge::Judge;
 struct Trail {
     audit: AuditWriter,
     alerts: AlertRing,
+}
+
+/// A service's audit destination for one call; recording never includes prompt or reply text.
+pub(crate) struct ServiceMeter<'a> {
+    trail: &'a Trail,
+    origin: ServiceOrigin,
+    service: crate::oneshot::ModelService,
+}
+
+impl ServiceMeter<'_> {
+    pub(crate) fn received(&self, model: &nypi_ai::Model, reply: &nypi_ai::AssistantMessage, elapsed: Duration) {
+        self.trail.audit.service_receipt(
+            &self.origin,
+            json!({
+                "service": self.service, "model": model.reference(), "usage": &reply.usage,
+                "error": matches!(reply.stop_reason, nypi_ai::StopReason::Error | nypi_ai::StopReason::Aborted),
+                "durationMs": elapsed.as_millis() as u64,
+            }),
+        );
+    }
 }
 
 impl Trail {
@@ -251,6 +272,21 @@ impl Inspector {
         if let Some(payload) = audited(event) {
             self.trail.audit.write(source, payload, cause);
         }
+    }
+
+    /// Capture the initiating session and task while its guard is still active.
+    pub(crate) fn service_origin(&self) -> ServiceOrigin {
+        self.trail.audit.service_origin()
+    }
+
+    /// Attach the initiating context to a tool-free service request.
+    pub(crate) fn metered<'a>(
+        &'a self,
+        service: crate::oneshot::ModelService,
+        stream: &'a nypi_ai::StreamFn,
+        origin: ServiceOrigin,
+    ) -> crate::oneshot::ModelCall<'a> {
+        crate::oneshot::ModelCall::with_meter(stream, Some(ServiceMeter { trail: &self.trail, service, origin }))
     }
 
     /// Append an arbitrary harness record (alerts, compactions, model changes, front-end input).
@@ -840,7 +876,12 @@ mod tests {
         assert!(why.is_some_and(|why| why.contains("keys or tokens")), "from work, ../.env is the user's .env");
 
         let request = |target| ExternalApprovalRequest {
-            origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None },
+            origin: ApprovalOrigin::Acp {
+                native_admitted: true,
+                agent: "agy".into(),
+                task_id: "t-1".into(),
+                device: None,
+            },
             call_id: "c1".into(),
             tool: "read_file".into(),
             kind: Some("read".into()),
@@ -912,7 +953,8 @@ mod tests {
             arguments: arguments.clone(),
             arguments_error: None,
         };
-        let acp = ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None };
+        let acp =
+            ApprovalOrigin::Acp { native_admitted: true, agent: "agy".into(), task_id: "t-1".into(), device: None };
         let direct = call("http_request", &request);
         assert!(inspector.check(&direct, &request, None).await.is_some(), "NyPi's own call");
         assert!(inspector.before_tool_call_as(&acp, &direct, &request, None).await.is_some(), "an agent's, by Fabric");
@@ -977,6 +1019,8 @@ mod tests {
             let mut settings = crate::config::Settings::default();
             settings.approval.mode = mode;
             settings.approval.tools = tools.iter().map(|tool| tool.to_string()).collect();
+            // This probe asks the native reviewer to judge external harness calls.
+            settings.tasks.agy.fallback_to_native = true;
             settings.approval.guardian.model = Some("faux/faux-1".into());
             let (alerts, _rx) = mpsc::unbounded_channel();
             std::mem::forget(_rx);
@@ -1001,7 +1045,12 @@ mod tests {
             let decision = self
                 .inspector
                 .approve_external(ExternalApprovalRequest {
-                    origin: ApprovalOrigin::Acp { agent: "agy".into(), task_id: "t-1".into(), device: None },
+                    origin: ApprovalOrigin::Acp {
+                        native_admitted: true,
+                        agent: "agy".into(),
+                        task_id: "t-1".into(),
+                        device: None,
+                    },
                     call_id: "c1".into(),
                     tool: tool.into(),
                     kind: (!kind.is_empty()).then(|| kind.to_string()),
@@ -1136,6 +1185,16 @@ mod tests {
         let send = lazy("gmail", "send", json!({ "to": "a@example.com" }));
         assert_eq!(probe.ask("call_mcp_tool", "execute", send, &[]).await, Went::Reviewer);
         assert!(probe.last_review().contains("mcp__gmail__send is on your approval list"), "{}", probe.last_review());
+        // Only real provider reviews contribute a receipt. Local approvals above contributed none.
+        let paths = Paths { home: probe.nypi_home.clone() };
+        let bill = crate::read_model::Economics::over(
+            &Default::default(),
+            &paths,
+            0,
+            chrono::Utc::now().timestamp_millis() + 1,
+        )
+        .unwrap();
+        assert_eq!(bill.services[&crate::oneshot::ModelService::Guardian].calls, probe.faux.requests().len() as u64);
     }
 
     /// Under `all` only what does nothing but read, and that NyPi's rules read, runs unasked.

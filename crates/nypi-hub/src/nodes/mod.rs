@@ -62,6 +62,9 @@ type Calls = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<FromNode>>>>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Known {
+    /// Authenticated by the hub separately from the device's report. Older registers have no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<String>,
     /// What its node last said about itself.
     pub report: Report,
     pub connected: bool,
@@ -73,6 +76,8 @@ pub struct Known {
 
 /// A node the hub reaches over a link.
 pub struct RemoteNode {
+    /// An authenticated machine keeps this fingerprint across reconnects.
+    peer_key: Option<String>,
     report: Mutex<Report>,
     to_node: mpsc::UnboundedSender<ToNode>,
     /// The calls under way on any link, each with where its events go: shared by every link of
@@ -129,6 +134,7 @@ impl nypi_core::place::DeviceLookup for Nodes {
             .into_values()
             .map(|known| nypi_core::place::DeviceInfo {
                 name: known.report.identity.name,
+                peer_key: known.peer_key,
                 kind: format!("{:?}", known.report.identity.kind).to_lowercase(),
                 system: known.report.identity.system,
                 home: known.report.identity.home,
@@ -141,8 +147,8 @@ impl nypi_core::place::DeviceLookup for Nodes {
 
     fn node(&self, device: &str) -> Result<Arc<dyn NodeLink>, String> {
         let Some(nodes) = self.me.upgrade() else { return Err("the hub is stopping".to_string()) };
-        if self.get(device).is_some() {
-            return Ok(Arc::new(ByName { nodes, name: device.to_string() }));
+        if let Some(host) = self.get(device) {
+            return Ok(Arc::new(ByName { nodes, name: device.to_string(), peer_key: host.peer_key.clone() }));
         }
         match self.known.lock().unwrap().contains_key(device) {
             true => Err(format!("{device} is not connected (nypi devices shows when it was last seen)")),
@@ -207,8 +213,8 @@ impl Nodes {
     /// The device named `name`, for a thread to work at. None when no node of that name is
     /// connected now: a conversation is not opened at a device that is away.
     pub fn place(self: &Arc<Self>, name: &str, folder: &str) -> Option<nypi_core::place::Remote> {
-        self.get(name)?;
-        let node = Arc::new(ByName { nodes: self.clone(), name: name.to_string() });
+        let host = self.get(name)?;
+        let node = Arc::new(ByName { nodes: self.clone(), name: name.to_string(), peer_key: host.peer_key.clone() });
         Some(nypi_core::place::Remote { node, folder: folder.to_string() })
     }
 
@@ -234,15 +240,27 @@ impl Nodes {
         }
     }
 
-    fn note(&self, report: Report, connected: bool) {
+    fn note(&self, node: &Arc<RemoteNode>, connected: bool) {
+        let report = node.report();
         let name = report.identity.name.clone();
+        // A displaced link must never overwrite the replacement's state, even between lock acquisitions.
+        let links = self.connected.lock().unwrap();
+        let current = links.get(&name);
+        if (connected && !current.is_some_and(|live| Arc::ptr_eq(node, live))) || (!connected && current.is_some()) {
+            return;
+        }
         let since = chrono::Utc::now().to_rfc3339();
         let mut known = self.known.lock().unwrap();
         let heartbeat =
             if connected { Some(since.clone()) } else { known.get(&name).and_then(|k| k.heartbeat.clone()) };
-        let since = known.get(&name).filter(|k| connected && k.connected).map(|k| k.since.clone()).unwrap_or(since);
-        known.insert(name, Known { report, connected, since, heartbeat });
+        let since = known
+            .get(&name)
+            .filter(|k| connected && k.connected && k.peer_key == node.peer_key)
+            .map(|k| k.since.clone())
+            .unwrap_or(since);
+        known.insert(name, Known { peer_key: node.peer_key.clone(), report, connected, since, heartbeat });
         drop(known);
+        drop(links);
         self.save();
     }
 

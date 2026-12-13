@@ -6,10 +6,11 @@
 import clsx from "clsx";
 import { useEffect, useState } from "react";
 import { act } from "@/api/client";
-import type { Action, ActionResult, GlobalReviewSetting } from "@/api/types";
+import type { Action, ActionResult, GlobalReviewSetting, ReviewView } from "@/api/types";
 import { ago } from "@/lib/format";
 import { REVIEW, REVIEW_OUTCOME } from "@/lib/words";
-import { SectionTitle } from "@/components/ui";
+import { ErrorNote, SectionTitle } from "@/components/ui";
+import { useApi } from "@/lib/useApi";
 
 /** Minutes as the card says them: 10 分钟, 1 小时, 90 分钟. */
 function span(minutes: number): string {
@@ -21,13 +22,18 @@ export function cadenceLine(review: Pick<GlobalReviewSetting, "quietMinutes" | "
   return `没有任务运行时，每 ${span(review.quietMinutes)}复盘一次；任务持续运行时，每 ${span(review.periodicMinutes)}复盘一次。`;
 }
 
-/** What comes of the switch: off, how to ask for a review by hand; on, the day's count and the
- * last review. A review is the Principal's alone (decision D149), and every home has one (D152). */
-export function standingLine(review: GlobalReviewSetting, now: number = Date.now()): string {
-  if (!review.enabled) return "已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。";
-  const today = review.reviewsToday > 0 ? `今日已复盘 ${review.reviewsToday} 次` : "今日尚未复盘";
-  const last = review.lastAt ? `，上次 ${ago(review.lastAt, now)}${review.lastOutcome ? `（${REVIEW_OUTCOME[review.lastOutcome]}）` : ""}` : "";
-  return `${today}${last}。`;
+/** The live review endpoint returns newest first and counts all passes since local midnight. */
+export function standingLine(review: Pick<ReviewView, "usedToday" | "passes">, now = Date.now()): string {
+  const today = review.usedToday > 0 ? `今日已复盘 ${review.usedToday} 次` : "今日尚未复盘";
+  const last = review.passes[0];
+  return last ? `${today}，上次 ${ago(last.at, now)}（${REVIEW_OUTCOME[last.outcome]}）。` : `${today}。`;
+}
+
+/** A broken history is local to this read. All configuration controls keep working. */
+function ReviewHistory() {
+  const { data, error, reload } = useApi<ReviewView>("/api/brain/review", 60_000);
+  if (error) return <ErrorNote compact error={error} onRetry={reload} />;
+  return <p className="mt-2 text-xs text-ink-3" role="status">{data ? standingLine(data) : "正在读取复盘记录…"}</p>;
 }
 
 /** Save the switch. The board writes `globalReview.enabled` and the hub follows it at once. */
@@ -69,9 +75,7 @@ function ReviewCard({ review, reload }: { review: GlobalReviewSetting; reload: (
         Lucia 以总经理的身份逐项履职：盯住进行中的任务，核对承诺是否兑现，推进目标并把验证过的工作直接落地；清单上的事做完了或正在等你时，继续做更深一层的排查、准备与沉淀。没有值得你看的结果，就不打扰你。
       </p>
       <p className={clsx("mt-4 text-sm", shown ? "text-ink" : "text-ink-3")}>{cadenceLine(review)}</p>
-      <p className="mt-2 text-xs text-ink-3" role="status">
-        {standingLine(review)}
-      </p>
+      {shown ? <ReviewHistory /> : <p className="mt-2 text-xs text-ink-3" role="status">已关闭：不会自动复盘。需要时运行 nypi review run，请 Principal 复盘一次。</p>}
     </article>
   );
 }

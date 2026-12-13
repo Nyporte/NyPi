@@ -376,7 +376,7 @@ mod project_settings_tests {
     /// they say otherwise, and nothing a trusted folder says changes it.
     #[test]
     fn who_runs_the_principal_is_the_users_own() {
-        let keys = ["runner", "fallbackToNative", "fallbackCooldownSeconds", "acpModel"];
+        let keys = ["runner", "runnerOrder", "runnerModels", "fallbackToNative", "fallbackCooldownSeconds", "acpModel"];
         for key in keys {
             let key = format!("principal.{key}");
             assert!(USER_ONLY_SETTINGS.contains(&key.as_str()), "{key}");
@@ -384,7 +384,7 @@ mod project_settings_tests {
         }
         let own = Settings::default().principal;
         assert_eq!(own.runner, WorkerRunner::Acp("agy".into()));
-        assert!(own.fallback_to_native && own.fallback_cooldown_seconds == 300 && own.acp_model.is_none());
+        assert!(!own.fallback_to_native && own.fallback_cooldown_seconds == 300 && own.acp_model.is_none());
 
         let hostile = json!({ "principal": {
             "runner": "evil", "fallbackToNative": false, "fallbackCooldownSeconds": 1, "acpModel": "evil-1",
@@ -457,6 +457,19 @@ mod project_settings_tests {
         assert_eq!(on("auto", "native"), None);
         assert_eq!(on("auto", "other").as_deref(), Some("other"));
         assert_eq!(on("auto", "auto").as_deref(), Some("agy"));
+    }
+
+    /// A new home and an older home with native fallback off cannot spend through named briefs.
+    #[test]
+    fn native_worker_requests_need_an_explicit_opt_in() {
+        for file in [json!({}), json!({"tasks":{"agy":{"fallbackToNative":false}}})] {
+            let settings: Settings = serde_json::from_value(file).unwrap();
+            assert!(settings.tasks.order(&WorkerRunner::Native).is_err());
+            assert_eq!(settings.tasks.order(&WorkerRunner::Auto).unwrap(), [WorkerRunner::Acp("agy".into())]);
+        }
+        for invalid in [json!([]), json!(["auto"]), json!(["agy", "agy"])] {
+            assert!(serde_json::from_value::<Settings>(json!({"tasks":{"runnerOrder":invalid}})).is_err());
+        }
     }
 
     /// The hub's own values a device's file is laid over.

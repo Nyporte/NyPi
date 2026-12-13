@@ -89,6 +89,12 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// The address whose page has loaded, so its cookie is set: from then on this window goes there
     /// without the token (D133).
     private var signedIn: BoardAddress?
+    // The app's run-directory tick also drives retries, including a restart on the same port.
+    private var retryAfter: Date?
+    private var retryDelay: TimeInterval = 0.5
+    private var boardPath = "/"
+    private var navigationInFlight: WKNavigation?
+    var boardRetryDue: Bool { retryAfter.map { Date() >= $0 } ?? false }
     private var lastRetry = Date.distantPast
     private var log: NSTextView?
     /// The card's column, where buttons are added after a command.
@@ -101,12 +107,12 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// How wide the native card's text runs.
     private let measure: CGFloat = 440
 
-    init(actions: WindowActions) {
+    init(actions: WindowActions, dataStore: WKWebsiteDataStore = .default()) {
         self.actions = actions
         let configuration = WKWebViewConfiguration()
         // The page tells it runs in the app by this (decision D102: it adds `body.in-app`).
         configuration.applicationNameForUserAgent = "NyPiApp/\(appVersion)"
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = dataStore
         web = WKWebView(frame: .zero, configuration: configuration)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -185,24 +191,41 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let url = webView.url, isBoard(url) { signedIn = address }
-        loadEnded()
+        guard navigation === navigationInFlight, let url = webView.url, isBoard(url) else { return }
+        rememberBoardPath(url)
+        signedIn = address
+        retryAfter = nil
+        retryDelay = 0.5
+        pageLoaded = true
+        showPage()
     }
 
-    /// The load is over, well or not: the page (or what is there of it) shows.
-    private func loadEnded() {
-        if !pageLoaded {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navigationInFlight = navigation
+    }
+
+    /// Only a failure of the current board navigation may schedule a retry.
+    private func failed(_ navigation: WKNavigation?, _ error: Error) {
+        guard navigation === navigationInFlight, !Self.superseded(error), address != nil else { return }
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain,
+           [NSURLErrorCannotConnectToHost, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost,
+            NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost].contains(failure.code) {
+            showLoading(Words.startingNyPi)
+            retryAfter = Date().addingTimeInterval(retryDelay)
+            retryDelay = min(4, retryDelay * 2)
+        } else {
             pageLoaded = true
-            updatePage()
+            showPage()
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if !Self.superseded(error) { loadEnded() }
+        failed(navigation, error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if !Self.superseded(error) { loadEnded() }
+        failed(navigation, error)
     }
 
     /// A load that did not fail but gave way: cancelled by the load after it, or stopped by this
@@ -221,19 +244,26 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// Show the page at `path`. The first load, or a board with a new address or token, goes
     /// through the token link; later ones by the cookie it set. A cookie the board no longer takes
     /// is answered with a 401, which goes through the link once more.
-    func show(board: BoardAddress, path: String = "/") {
+    func show(board: BoardAddress, path: String? = nil) {
         let changed = address != board
+        let retry = retryAfter != nil
+        let returning = !showingPage && navigationInFlight == nil
+        if let path { boardPath = path }
         address = board
-        showPage()
-        if changed || path != "/" || web.url == nil, let link = target(board, path) {
-            web.load(URLRequest(url: link))
+        if changed { retryDelay = 0.5 }
+        retryAfter = nil
+        if changed || retry || returning || path != nil || web.url == nil {
+            if !pageLoaded && !retry { showLoading(Words.startingNyPi) }
+            if let link = target(board, boardPath) {
+                // The endpoint is local. Bound WebKit's own wait as well as the retry delay.
+                navigationInFlight = web.load(URLRequest(url: link, timeoutInterval: 4))
+            }
         }
     }
 
     func navigate(_ path: String) {
-        guard let address, let link = target(address, path) else { return }
-        showPage()
-        web.load(URLRequest(url: link))
+        guard let address else { return }
+        show(board: address, path: path)
     }
 
     /// Where `path` is loaded from: the token link until the board's cookie is set.
@@ -241,8 +271,23 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         signedIn == board ? board.url(path) : board.link(path)
     }
 
+    /// Keep the displayed deep link across a reconnect, including changes made by the page.
+    /// A token-bearing request belongs to authentication and never becomes the saved route.
+    private func rememberBoardPath(_ url: URL) {
+        guard isBoard(url), let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              !(parts.queryItems ?? []).contains(where: { $0.name == "token" }) else { return }
+        boardPath = parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath
+        if let query = parts.percentEncodedQuery { boardPath += "?\(query)" }
+        if let fragment = parts.percentEncodedFragment { boardPath += "#\(fragment)" }
+    }
+
     func reload() {
-        if web.url == nil, let address { show(board: address) } else { web.reload() }
+        if let url = web.url { rememberBoardPath(url) }
+        if web.url == nil || retryAfter != nil {
+            if let address { show(board: address) }
+        } else {
+            navigationInFlight = web.reload()
+        }
     }
 
     func zoom(by factor: CGFloat?) {
@@ -277,6 +322,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         // the board's page makes, and one put in front of the window would carry the window's look
         // without being the board.
         if isBoard(url) || url.absoluteString.lowercased() == "about:blank" {
+            if navigationAction.targetFrame?.isMainFrame == true { rememberBoardPath(url) }
             return decisionHandler(.allow)
         }
         if opensOutside(url) {
@@ -295,13 +341,12 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
            Date().timeIntervalSince(lastRetry) > 10, let url = navigationResponse.response.url {
             lastRetry = Date()
             decisionHandler(.cancel)
-            var path = url.path.isEmpty ? "/" : url.path
-            if let query = url.query { path += "?\(query)" }
+            rememberBoardPath(url)
             // Without a board serving now, the app's next look at `run/` shows the page again.
             guard let fresh = actions?.reloadState() else { return }
             address = fresh
             signedIn = nil
-            if let link = fresh.link(path) { webView.load(URLRequest(url: link)) }
+            if let link = fresh.link(boardPath) { navigationInFlight = webView.load(URLRequest(url: link, timeoutInterval: 4)) }
             return
         }
         decisionHandler(.allow)
@@ -373,6 +418,9 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// Show `views` in a card in the middle of the window, top to bottom, aligned at the left.
     private func present(_ views: [NSView]) {
         showingPage = false
+        pageLoaded = false
+        navigationInFlight = nil
+        retryAfter = nil
         updatePage()
         native.subviews.forEach { $0.removeFromSuperview() }
         log = nil

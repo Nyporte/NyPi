@@ -34,6 +34,19 @@ impl Runtime {
         task: Option<&TaskId>,
         focus: Option<crate::place::Focus>,
     ) -> Result<Arc<crate::acp_worker::AcpWorker>, String> {
+        let worker = self.acp_agent(name, task, focus)?;
+        self.select_acp(worker.clone());
+        Ok(worker)
+    }
+
+    /// Prepare a candidate independently of the active driver. A failed session opening
+    /// cannot replace the task's executor or misattribute the round's final report.
+    pub(super) fn acp_agent(
+        &self,
+        name: &str,
+        task: Option<&TaskId>,
+        focus: Option<crate::place::Focus>,
+    ) -> Result<Arc<crate::acp_worker::AcpWorker>, String> {
         let focus = self.place.focus_of(focus);
         let local = self.settings.tasks.acp_agent(name).cloned();
         let startup =
@@ -53,7 +66,7 @@ impl Runtime {
                 env_clear: Vec::new(),
                 cwd,
             };
-            return Ok(self.install_acp(name, launch, connector, startup, None, None, None, None, wants));
+            return Ok(self.make_acp(name, launch, connector, startup, None, None, None, None, wants));
         }
         let crate::place::HarnessSite { node, folder, target } = self.place.node_for(focus.as_ref())?;
         // How the agent reaches the fabric is its device's to say (decision D111): a harness on
@@ -66,6 +79,7 @@ impl Runtime {
         let fabric = self.settings.tasks.fabric.clone();
         let session = fabric.enabled.then(|| {
             Arc::new(crate::fabric::FabricSession::new(crate::fabric::FabricSetup {
+                native_admitted: self.has_native_fallback(),
                 settings: fabric,
                 tools: &self.agent.config.tools,
                 place: self.place.clone(),
@@ -92,13 +106,13 @@ impl Runtime {
             cwd: std::path::PathBuf::from(folder),
         };
         let worker =
-            self.install_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note, session, wants);
+            self.make_acp(name, launch, connector, startup, target, server.map(|s| (s, log)), note, session, wants);
         Ok(worker)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_acp(
-        &mut self,
+    fn make_acp(
+        &self,
         name: &str,
         launch: crate::acp::AcpLaunch,
         connector: crate::acp::AcpConnector,
@@ -113,7 +127,8 @@ impl Runtime {
             Some((server, log)) => (Some(server), Some(log)),
             None => (None, None),
         };
-        let worker = Arc::new(crate::acp_worker::AcpWorker::new(crate::acp_worker::AcpWorkerSetup {
+        Arc::new(crate::acp_worker::AcpWorker::new(crate::acp_worker::AcpWorkerSetup {
+            native_admitted: self.has_native_fallback(),
             agent: name.to_string(),
             launch,
             connector,
@@ -128,12 +143,14 @@ impl Runtime {
             fabric_note,
             fabric_session,
             wants,
-        }));
+        }))
+    }
+
+    pub(super) fn select_acp(&mut self, worker: Arc<crate::acp_worker::AcpWorker>) {
+        self.inspector.record("harness", serde_json::json!({ "acpAgent": worker.agent() }));
         self.driver = Driver::Acp(worker.clone());
-        self.runs_on.acp(worker.clone());
+        self.runs_on.acp(worker);
         self.settings.compaction.enabled = false;
-        self.inspector.record("harness", serde_json::json!({ "acpAgent": name }));
-        worker
     }
 
     /// What the agent's brief says of the fabric (`worker-acp-fabric`): where it runs, the
@@ -217,6 +234,24 @@ impl Runtime {
             let (task, at) = (id.clone(), ledger::now());
             events.push(LedgerEvent::Campaign { task, at, goal, activation, trace_id, review_policy });
         }
+        // A lost external session cannot be resumed by replaying its prompt on a native model.
+        if let Driver::Acp(worker) = &self.driver {
+            events.push(LedgerEvent::Harness {
+                task: id.clone(),
+                at: ledger::now(),
+                agent: Some(worker.agent().into()),
+            });
+        }
+        // The ledger points at a session marker already written. A crash between these writes
+        // leaves an unaccepted marker with no model or tool dispatch.
+        {
+            let mut session = self.session.lock().unwrap();
+            if session.is_persistent() {
+                let entry = session.append_task_round(&id, round).map_err(std::io::Error::other)?;
+                let start = crate::ledger::SessionRound { entry, attachments: request.attachments.clone() };
+                events.push(LedgerEvent::SessionRound { task: id.clone(), at: ledger::now(), start });
+            }
+        }
         // A complete start includes its attribution even if the write tears before Running.
         events.push(running);
         if let Err(error) = self.ledger.append_all(&events) {
@@ -274,6 +309,8 @@ impl Runtime {
         };
         if let Err(error) = self.ledger.append(&event) {
             self.raise(sink, Alert::new(AlertLevel::Error, format!("Task ledger write failed: {error}")));
+            // The model has finished, but callers and reviewers still need a durable task result.
+            return Err(error).context("could not record task settlement");
         }
         outcome.map(|mut outcome| {
             outcome.task = Some(id);
@@ -295,16 +332,43 @@ impl Runtime {
         cancel: CancellationToken,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
-        let record = self.ledger.get(id).ok_or_else(|| anyhow!("No task {id} in the ledger"))?;
+        let record =
+            self.ledger.try_snapshot()?.get(id).cloned().ok_or_else(|| anyhow!("No task {id} in the ledger"))?;
+        // The watchdog, a manual resume and a cancellation can all observe the interrupted task.
+        // Claim or settle only the exact record this worker inspected, before its first model call.
+        let record_event = |event| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.ledger.append_when(event, |current| current == &record)?,
+                "Task {id} changed before its resume was recorded"
+            );
+            Ok(())
+        };
         if record.session_id != self.session_id() {
             return Err(anyhow!("Task {id} belongs to another session; open that session to resume it"));
         }
         if !record.is_interrupted() {
             return Err(anyhow!("Task {id} is {} and not interrupted", record.state.label()));
         }
+        let refusal = if let Some(agent) = &record.harness {
+            Some(format!("The {agent} session was interrupted with an uncertain outcome."))
+        } else if matches!(self.driver, Driver::Model) {
+            self.live_settings.settings().tasks.order(&crate::config::WorkerRunner::Native).err()
+        } else {
+            None
+        };
+        if let Some(note) = refusal {
+            record_event(LedgerEvent::State {
+                task: id.clone(),
+                at: ledger::now(),
+                state: TaskState::Failed,
+                note: note.clone(),
+            })?;
+            self.raise(sink, Alert::new(AlertLevel::Error, format!("Task {id} cannot resume: {note}")));
+            return Err(anyhow!(note));
+        }
         if record.attempt() >= RESTART_LIMIT {
             let note = format!("interrupted {} times; not resumed again (restart limit)", record.attempt());
-            self.ledger.append(&LedgerEvent::State {
+            record_event(LedgerEvent::State {
                 task: id.clone(),
                 at: ledger::now(),
                 state: TaskState::Failed,
@@ -324,7 +388,7 @@ impl Runtime {
                 text: format!("resume {id} (attempt {attempt}): {}", record.goal),
             },
         );
-        self.ledger.append(&LedgerEvent::Resumed {
+        record_event(LedgerEvent::Resumed {
             task: id.clone(),
             at: ledger::now(),
             pid: std::process::id(),
@@ -364,9 +428,11 @@ impl Runtime {
         }));
         let outcome = run.continue_interrupted(&record, &pulse, &scope, sink).await;
         let outcome = run.settle(outcome, sink);
+        // Reflection can return after a different task has taken this runtime.
+        let origin = run.inspector.service_origin();
         drop(run);
         if let Ok(outcome) = &outcome {
-            self.reflect_on(&record.prompt, outcome);
+            self.reflect_on(&record.prompt, outcome, origin);
         }
         outcome
     }
@@ -378,11 +444,34 @@ impl Runtime {
         scope: &RunScope,
         sink: &RuntimeSink,
     ) -> anyhow::Result<RunOutcome> {
-        let prompt_seen =
-            self.agent.messages.iter().any(|m| matches!(m, Message::User(u) if text_of(&u.content) == record.prompt));
+        let prompt_seen = match record.session_round.as_ref() {
+            Some(start) => {
+                let accepted = self.ledger.try_snapshot()?;
+                self.session.lock().unwrap().round_saw_prompt(&start.entry, &record.id, record.round, &accepted)?
+            }
+            // Older ledgers did not record a session marker. Preserve their text-based recovery.
+            None => self
+                .agent
+                .messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if text_of(&u.content) == record.prompt)),
+        };
         if !prompt_seen {
+            anyhow::ensure!(
+                record.unreconciled_calls().next().is_none(),
+                "Dispatched tools lack their opening prompt in the session; their effects are uncertain"
+            );
             // The process died before the prompt reached the session.
-            return self.run_prompt(Some(Message::user_text(&record.prompt)), pulse, scope, sink).await;
+            let mut prompt = Message::user_text(&record.prompt);
+            if let Some(start) = record.session_round.as_ref().filter(|s| !s.attachments.is_empty()) {
+                self.attach(&mut prompt, &start.attachments, scope.focus.as_ref());
+            }
+            let outcome = self.run_prompt(Some(prompt), pulse, scope, sink).await;
+            // The source file stays in the vault; image bytes were for this prompt alone.
+            if record.session_round.as_ref().is_some_and(|start| !start.attachments.is_empty()) {
+                crate::attachments::strip_images(&mut self.agent.messages);
+            }
+            return outcome;
         }
         // A reply cut off mid-stream ends in an aborted or errored message; it is not replayed.
         if let Some(Message::Assistant(last)) = self.agent.messages.last()
@@ -391,7 +480,11 @@ impl Runtime {
         {
             self.agent.messages.pop();
         }
-        self.answer_interrupted_calls(record);
+        self.answer_interrupted_calls(record)?;
+        if record.unreconciled_calls().next().is_some() {
+            // A second recovery can trust the session only after every owed result was saved.
+            self.ledger.append(&LedgerEvent::InterruptionsSaved { task: record.id.clone(), at: ledger::now() })?;
+        }
         match self.agent.messages.last() {
             // The reply was complete; only its end state was lost.
             Some(Message::Assistant(last)) if last.tool_calls().is_empty() => {
@@ -425,23 +518,37 @@ impl Runtime {
     }
 
     /// Give every unanswered call of the last reply a result: cut off while running, or never started.
-    fn answer_interrupted_calls(&mut self, record: &TaskRecord) {
-        let Some(Message::Assistant(last)) =
-            self.agent.messages.iter().rev().find(|m| matches!(m, Message::Assistant(_))).cloned()
-        else {
-            return;
-        };
-        let answered: Vec<String> = self
+    fn answer_interrupted_calls(&mut self, record: &TaskRecord) -> anyhow::Result<()> {
+        // Tool call IDs are scoped to their own assistant reply. A previous reply may reuse them.
+        let reply = self
             .agent
             .messages
             .iter()
-            .filter_map(|m| match m {
-                Message::ToolResult(r) => Some(r.tool_call_id.clone()),
+            .enumerate()
+            .rev()
+            .find(|(_, m)| matches!(m, Message::Assistant(_) | Message::User(_)));
+        let Some((at, Message::Assistant(last))) = reply else {
+            anyhow::ensure!(
+                record.unreconciled_calls().next().is_none(),
+                "The session is missing the dispatched tool call; its effects are uncertain"
+            );
+            return Ok(());
+        };
+        let last = last.clone();
+        let calls = last.tool_calls();
+        anyhow::ensure!(
+            record.unreconciled_calls().all(|id| calls.iter().any(|call| call.id == id)),
+            "The session does not identify every dispatched tool call; their effects are uncertain"
+        );
+        let answered: Vec<String> = self.agent.messages[at + 1..]
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => Some(result.tool_call_id.clone()),
                 _ => None,
             })
             .collect();
-        for call in last.tool_calls().into_iter().filter(|c| !answered.contains(&c.id)) {
-            let text = if record.open_tools.iter().any(|t| t.call_id == call.id) {
+        for call in calls.into_iter().filter(|c| !answered.contains(&c.id)) {
+            let text = if record.unreconciled_calls().any(|id| id == call.id) {
                 "Interrupted: NyPi stopped while this tool was running, and it was not run again. Its effects may be \
                  partial; check them before retrying."
             } else {
@@ -456,11 +563,14 @@ impl Runtime {
                 timestamp: nypi_ai::now_ms(),
                 duration_ms: None,
             });
-            if let Err(error) = self.session.lock().unwrap().append_message(result.clone()) {
-                self.inspector.alert(Alert::new(AlertLevel::Error, format!("Session write failed: {error}")));
-            }
+            self.session
+                .lock()
+                .unwrap()
+                .append_message(result.clone())
+                .context("could not save an interrupted tool result")?;
             self.agent.messages.push(result);
         }
+        Ok(())
     }
 }
 

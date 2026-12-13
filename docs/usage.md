@@ -196,15 +196,16 @@ publishing a package, `gh pr create`, `kill -9`, `terraform apply`, `DROP TABLE`
 - In the terminal: type `y` to approve or `n` to deny; `/deny <reason>` tells the agent why not. Anything else you
   type is a message to her, not an answer. In the full-screen UI the editor asks: `y` approves, Enter denies, other
   text denies with that reason.
-- In Telegram: reply `/approve` or `/deny <reason>`.
+- To answer a particular terminal question, use its 12-character hexadecimal id, for example `/approve 0123456789ab` or `/deny #0123456789ab choose another file`. A displayed id or a target prefixed with `#` must still be waiting. Bare `/approve` or `/deny <reason>` answers the oldest question you have yet to answer.
+- In Telegram, reply `/approve` or `/deny <reason>`.
 - With `nypi -p` nobody is at the run. With the hub running, the question goes to your paired Telegram chat, or
   waits for you as a notice (answer in a terminal attached to that folder). Without the hub and without Telegram
   it is denied at once, and the agent reports `Blocked`.
 - A terminal request still unanswered after `notify.approvalSeconds` is also sent to Telegram, or to your other
-  notification channels. Answer in either place; the first answer counts, and the terminal says when it was
-  answered elsewhere.
-- Several requests can wait at once in Telegram. Each one has a number: `/approve 3`, `/deny 3 not today`. A bare
-  `/approve` answers the oldest.
+  notification channels. The Inspector accepts the first answer. The terminal displays the question id and the
+  final verdict. Telegram sends the result to the chat that submitted an answer, including when the board acted first.
+- For several waiting requests, copy the reference from the Telegram question, for example `/approve #id-0123456789ab` or `/deny #id-0123456789ab not today`. The same reference works in a terminal. A bare `/approve` in Telegram answers the oldest open question delivered to that chat. References stay attached to their original requests across channel and hub restarts. Previous per-session numbers such as `/approve 3` are refused.
+- Telegram replays open questions when it connects, a chat pairs, or its live stream loses events. Normal fallback reminders remain available for any question the Bot API did not accept, or whose answering channel has since stopped.
 
 Settings (the defaults are shown, plus two example rules):
 
@@ -240,7 +241,7 @@ a change applies to the next request. Set `"enabled": false` to be asked about e
 may be `low` or `medium`. These settings, `mode`, and `timeoutSeconds` are read from your own `~/.nypi/settings.json`
 only: a project's `.nypi/settings.json` cannot change them, even in a folder you trust. Catastrophic commands (`rm -rf ~`, `mkfs`,
 ...) are always refused, whatever the mode. Using one of your stored secrets is always asked about, whatever the
-mode, unless you trusted it for that host (see [Secrets](#secrets)).
+mode, unless you trusted it for that host (see [Secrets](#secrets)). For a harness on a plane that excludes native, a call needing approval goes straight from the Guard to the user. Its approval review spends no model tokens.
 
 ### What the agent cannot touch
 
@@ -316,7 +317,7 @@ NyPi reports out of band, so you hear about things when you are not watching the
 
 - The status of any run longer than `afterSeconds`.
 - A notice when a run shows no progress for `stallSeconds`.
-- A notice when an approval waits in the terminal for longer than `approvalSeconds`.
+- A notice when an approval waits in the terminal for longer than `approvalSeconds`. If every channel refuses the reminder, NyPi tries again while the question is open. A channel accepting the reminder ends these attempts.
 - The watchdog's alerts: stalled, resumed, and failed tasks.
 
 They go to paired Telegram chats and the ordinary outlets in `notify.channels`. WeChat tries ClawBot first and uses its configured fallback webhooks in list order. Unless you
@@ -502,33 +503,69 @@ she hands the work over.
 - If the chat model fails, your message goes straight to the Principal.
 - With nobody attached, what chat tells you for the Principal arrives as a notice (Telegram, `notify.channels`).
 
-**The Principal.** It runs on a coding agent you already use (`agy`, the Antigravity CLI, by default), which spends
-that agent's plan, at high reasoning effort. The agent has NyPi’s Principal tools and its own tools and plugins. It can read local output and make small edits in the focused local folder, or in the hub’s working folder when the focus is remote or unavailable. Its native permission requests use the same approval settings as a worker’s. When it cannot start, sign in, or finish, NyPi's own loop takes the work over on `principal.model` (the worker's
-model unless you name one), without doing anything twice; you are told when that begins and when it is over.
+**Principal and Worker executors.** In Settings → Models, each plane has its own ordered list.
+Move an executor up or down to set priority, add it to enable it, or remove it to disable it.
+The next activation or task reads the saved order. Running work keeps its session. Each coding
+agent can use a different model in each plane. Opening Settings or returning to its tab reloads the saved order and requests a fresh model list
+from each local harness in an empty folder. **Refresh** repeats the handshake. This checks
+session access and advertised IDs without sending a model prompt. A provider can still refuse
+a later request because of quota. A disconnected harness keeps its saved model. When a harness cannot supply a list, enter a model ID or clear it to use the harness default.
+The Principal uses its own tools and the harness’s native tools in the local focus folder under the worker’s Inspector policy (D166).
 
 ```json
 {
   "principal": {
-    "runner": "agy",
-    "fallbackToNative": true,
+    "runnerOrder": ["agy", "codex"],
+    "runnerModels": { "agy": "gemini-4-neon", "codex": null },
     "fallbackCooldownSeconds": 300,
-    "acpModel": null,
-    "model": "anthropic/claude-opus-5-5",
-    "thinking": "high",
-    "maxActivationsQueued": 32
+    "thinking": "high"
+  },
+  "tasks": {
+    "runnerOrder": ["codex", "agy"],
+    "codex": { "model": null },
+    "agy": { "model": "gemini-4-neon" }
   }
 }
 ```
 
-`runner` is `agy`, `codex`, the name of an agent under `tasks.acpAgents`, `native` (NyPi's own loop, on `model`), or `auto` (what
-`tasks.defaultRunner` says). `acpModel` is the agent's own model, as the agent names it (for agy either
-`gemini-4-neon`, with `thinking` setting its level, or an id `agy models` prints, such as `gemini-4-neon-xhigh`, whose
-level stands). For Codex, choose an ID offered by the signed-in account. `model` selects the native model.
-The Principal's harness model and effort come from `principal.acpModel` and `principal.thinking`.
-After a failure the agent is left alone for `fallbackCooldownSeconds`, longer after each failure in a row, up to an
-hour. With `fallbackToNative` off, what the agent fails at fails, and you are told. The board's Settings page has the
-runner and the fallback on its Principal card; a change applies from the next activation, with no restart. The first
-four are read from your own settings only.
+Both optional `runnerOrder` arrays take one or more unique names from `agy`, `codex`,
+`tasks.acpAgents`, and `native`. The example excludes native execution for the Principal and pooled Workers.
+Text `nypi -p` uses Chat through the conversation. JSON mode and `nypi rpc` run the selected direct Worker model in their own process.
+If two boards edit the same plane, a stale save shows a conflict and reloads the current order.
+To change it, edit the refreshed list. An edit on the other plane can still be saved independently.
+A run keeps the order it started with. On a handoff, it skips any candidate removed before that candidate starts.
+This also applies when a Worker is waiting for a previous harness to open. Newly added candidates apply to later runs.
+A clean Principal handoff includes instructions you added during native retries. If the native Principal used a tool
+earlier in that activation, including before a suspension, a provider failure is recorded and the user is told.
+A named worker brief starts at the named executor's position in an explicit list. A name
+outside that list is refused. The native Principal uses `principal.model` (inheriting the
+work model when unset), and the native Worker uses `defaultModel`. Harness model IDs come
+from that harness. A null selection lets it choose. Worker models for custom agents live
+in `tasks.acpAgents.<name>.model`. Remote worker sessions negotiate with the target device.
+Opening Settings or returning to the tab refreshes the hub's local models without a model turn.
+For the Codex app-server protocol, the two cards also show the currently reported account state and the percentage
+used in each general subscription window when available. A full window alone does not prove the account refused
+work. An older server or a slow quota endpoint can still provide a catalog. The last run or manual self-check is
+labelled separately. Generic ACP harnesses provide the facts available from their session handshake.
+Turning off a harness profile takes effect at the next Principal activation, even when its process
+is warm. A worker sent back for another round must still be allowed to use its current executor
+on the task's device. If it was disabled, the task keeps its settled round and report.
+For a paired remote worker, another machine taking the same name cannot accept the review.
+Resubmit the feedback when the original machine reconnects, or start a fresh task on the replacement.
+
+Without an explicit list a home uses its single-runner settings, defaulting to agy.
+A legacy `principal.runner: "auto"` follows `tasks.defaultRunner`, including the model saved in `principal.acpModel`. Editing the Worker's ordered list only changes Worker.
+An explicit legacy `fallbackToNative: true` appends native. Its default is false.
+`principal.acpModel` continues to select the legacy Principal runner's model until a
+per-runner selection overrides it. Native specialists, delegation, send-backs and native recovery require the worker policy to allow native.
+A harness worker also needs native in its eligible order to run the Thinking Observer or a post-task reflection,
+because both use the direct model API. The task needs permission at admission, at each observer request and at the start of reflection. Enabling native while a harness-only task is running takes effect on a later task. If you withdraw native during an auxiliary request, Reflection, Guardian and the Thinking Observer recheck before submitting a retry. Only attempts sent to the provider have usage receipts.
+An external Principal or Worker can consult the approval reviewer only when native follows that harness in both
+the admitted route and the current role order. Otherwise a tool requiring approval goes directly to the user.
+
+Both planes advance when a session cannot open or the harness refuses a fresh prompt because of quota, rate limits or sign-in. If the native provider returns an error after its configured retries, the next allowed executor can also take the original opening prompt, provided no tool was dispatched. A native specialist stays with its own profile. Agy can return its fixed credit warning with a normal end-of-turn marker. Codex supplies structured service errors. An uncertain dispatch or a worker round with prior actions ends visibly and retains its evidence. A missing allowed executor is an error. A crashed external session cannot be replayed on the native worker.
+
+An account refusal cools down that harness on its hosting device for both planes. `principal.fallbackCooldownSeconds` defaults to 300 seconds. Zero makes the next admission eligible immediately. The hub reports the outage once. Repeated local refusals renew the cooldown across restarts. A local self-check that reaches the model and succeeds clears the refusal for the next task or activation. A self-check that fails at startup leaves the account state in force. For a Worker on another device, the hub uses that node's most recent fleet report and any newer prompt result from the same device. A successful check on the node takes effect when the hub receives its next report. Mid-task fallback checks the next executor before opening it. If review feedback is declined during its executor's cooldown, retry it on the same task after recovery. A refusal observed during a task on a paired machine survives a restart of this hub. The board and the next worker look it up by the machine's paired public key. A newly paired machine with the same display name has its own account state. For local-socket nodes without a pairing, prompt observations last for the life of the hub. Overview and Settings show the account reason. `nypi acp check <agent>` exercises a real prompt and exits unsuccessfully for a refused account.
 
 Nothing you hand it is dropped in silence: whatever it handles ends with a task, a change to its notes, goals, or
 schedules, a word to you, or a stated reason why none is needed (`noted_only`, `already_handled`,
@@ -617,7 +654,7 @@ Telegram is a channel of the hub: a paired chat talks to the same Lucia as `nypi
 
 Only paired chats are served. A chat that is not paired is told nothing about the agent and is recorded in the audit
 log. A code pairs one chat and is then replaced. Five wrong codes replace it and raise an alert; after fifteen,
-pairing closes until the hub restarts.
+pairing closes until the hub restarts. The hub adds the new chat to the latest `~/.nypi/telegram.json`. If a running hub cannot save the binding, repair the file and retry with the same code. If this file is unreadable at startup, the Telegram receiver stays off; repair it and restart the hub.
 
 In the chat, send tasks as normal messages. A message while Lucia is working goes into the task she is on, `/abort`
 (or `/stop`) stops everything she works on, and the other commands work once she is idle. What the chat receives:
@@ -628,6 +665,8 @@ In the chat, send tasks as normal messages. A message while Lucia is working goe
 - an approval question from any task, wherever it was started: answer `/approve` or `/deny [reason]`, with the
   number when several wait. The first answer counts, from the chat or from a terminal;
 - a task started elsewhere is not shown step by step; its result arrives as a notice when nobody was watching it.
+
+Telegram retains a conversation message while NyPi downloads its attachments and while it waits in the hub’s command queue. The channel confirms the update after the hub handles the prompt command. If the hub stops before then, the next hub can fetch the message again.
 
 `"channels": { "telegram": { "enabled": false } }` in settings turns the channel off. The channel is the always-on
 hub's. A terminal-held hub starts no channels automatically.
@@ -646,6 +685,8 @@ exchange. Open **总览 → 全部设备** to see the last inbound time and whet
 and latest reply context live in the encrypted secret store. The reply context survives a restart. NyPi stops using it
 24 hours after the last eligible inbound message. Tencent may close it sooner. Send another message to reopen the
 window. Tencent documents the reply context and does not promise a 24-hour delivery window. [Tencent iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)
+
+WeChat records a received prompt’s message ID and advances its polling cursor after the hub dispatches the prompt. A message still waiting in the hub’s command queue can be delivered again after restart. The model’s reply follows separately.
 
 ### Push to WeChat with the reply window closed
 
@@ -690,7 +731,7 @@ lists open tasks (`id  state  last heartbeat  origin  goal`); `--all` includes f
 If NyPi dies in the middle of a task (crash, kill, power loss), the task stays open with the dead process's id and
 shows as `interrupted`. It resumes the next time its session is opened: `nypi -c` in the same directory, or the
 hub when it restarts. A tool call that was cut off is not run again; the model is told it was interrupted
-and checks its effects before deciding what to do. A task interrupted five times fails instead of resuming. Print-mode
+and checks its effects before deciding what to do. Persistent tasks bookmark the start of each round. A prompt still owed after a crash is submitted with its original vault attachments. A saved answer belongs to its own round, even when two prompts use the same words. If the session branch has moved to another admitted round, recovery reports the conflict. The caller receives an error if the final task state cannot be saved. A tool interruption result must be saved before the model can continue. If recovery itself stops, the next process retains which tools might have acted. Missing session evidence for a dispatched tool ends the task with a failure. A task interrupted five times fails instead of resuming. Print-mode
 tasks have their own session, so resume them explicitly:
 
 ```bash
@@ -707,12 +748,12 @@ still NyPi's task: it shows on the board as it works, you can steer or stop it, 
 NyPi recorded of each step, and a task sent back goes on in the same agent session. The agent runs inside NyPi's
 sandbox, so it cannot touch NyPi's own folders, and every question it asks goes through the same approvals as NyPi's
 own workers. The task's device hosts the harness and Fabric provides the cross-device and credential tools.
-When an unavailable harness falls back to NyPi's own worker, NyPi tells you.
+The worker tries the next executor in its configured order when session admission fails.
 
 ```json
 {
   "tasks": {
-    "defaultRunner": "agy",
+    "runnerOrder": ["agy", "codex"],
     "codex": {
       "binary": "codex",
       "args": ["app-server"],
@@ -732,7 +773,6 @@ When an unavailable harness falls back to NyPi's own worker, NyPi tells you.
       "skipPermissions": false,
       "skipPermissionsFlag": "--dangerously-skip-permissions",
       "passEnv": [],
-      "fallbackToNative": true,
       "startupTimeoutSeconds": 30,
       "mcpTransport": "http",
       "model": null,
@@ -751,9 +791,8 @@ When an unavailable harness falls back to NyPi's own worker, NyPi tells you.
 }
 ```
 
-`defaultRunner` is `native` (NyPi's own worker) or an agent's name. Any agent under `acpAgents` can be chosen by name.
-Use `"runner": "codex"` on a single `start_task` or `"defaultRunner": "codex"` for all tasks that leave the runner
-on `auto`. Sign in to Codex on the device that runs it. The default binary name uses an executable on PATH or the
+In an explicit worker order, `"runner": "codex"` on a single `start_task` starts at Codex's
+position. A task on `auto` starts at the top of the list. Sign in to Codex on the device that runs it. The default binary name uses an executable on PATH or the
 ChatGPT app's bundled CLI on macOS, preferring the newer working version. An explicit binary path is used as given.
 Codex negotiates model IDs and reasoning efforts with the installed CLI. Its Principal thread has only the
 Principal's MCP tools. A worker allowed to skip questions uses Codex's never-ask and full-access policies inside
@@ -1665,7 +1704,13 @@ shown in full. The day's spend is under 总览 (Overview).
   check establishes access at the recorded time. Cards group work and schedules by destination. Select **取消任务**
   beside a blocked task to cancel that recorded wait. A task that has moved on is protected. The hub card identifies
   the Principal's runner, the Chat model and the Worker default. The daily API total excludes external harness use.
-  The other tabs show cost and Cache Hit, tool health, reliability, and the Outbox.
+  **开销与缓存** shows the estimated API cost over 1, 7 or 30 local days. `GET /api/telemetry?days=7`
+  includes auxiliary calls in each model's totals. `daily[].serviceCost` is their estimated cost in USD for that day.
+  Rows in `byService` contain `service` (one of `reflection`, `portrait`, `observer`, `guardian`, `compaction`),
+  `calls` (returned provider attempts, including retries), and `cost` (estimated USD). Each receipt uses reported
+  tokens and the configured model prices. Provider invoices, subscriptions, and embedding charges are tracked
+  separately. Older logs can only report the usage they recorded.
+  The other tabs show tool health, reliability, and the Outbox.
 - **设置 (Settings)**: the model and thinking level of each part of Lucia, one card each (Chat, Principal, and
   Worker by their own names; a part with no model of its own says whose it uses, 与 Worker 相同), who runs the
   Principal, the Global Duty Review's one switch (自主推进: 关闭 or 开启), the specialists she can hand work to (read

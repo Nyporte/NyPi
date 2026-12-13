@@ -66,14 +66,12 @@ pub(crate) async fn route_hub_command(cli: &Cli, cwd: &std::path::Path) -> Optio
         },
         _ => None,
     };
-    let said = match socket {
-        Some(socket) => client::admin_over(socket, argv, input, Some(cwd)).await,
-        None => client::admin(&paths, &nypi_mesh::reach::Reach::local(), argv, input).await,
-    };
-    Some(said.map(|(text, code)| {
-        print!("{text}");
-        code
-    }))
+    // The terminal is the receiver. Its successful flush precedes any receipt sent back to the hub.
+    let mut output = std::io::stdout();
+    Some(match socket {
+        Some(socket) => client::admin_over(socket, argv, input, Some(cwd), &mut output).await,
+        None => client::admin(&paths, &nypi_mesh::reach::Reach::local(), argv, input, &mut output).await,
+    })
 }
 
 /// The value of a carried `secrets set`, read on this machine (decision D96).

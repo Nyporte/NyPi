@@ -15,6 +15,11 @@ tokio::task_local! {
 /// Print `text` (with a newline when `line`) where this command's output goes: the buffer of a
 /// command run for a node, or the terminal (stderr when `error`).
 pub fn write(text: &str, line: bool, error: bool) {
+    let _ = try_write(text, line, error);
+}
+
+/// Report a failed write to commands that record delivery only after printing.
+pub(crate) fn try_write(text: &str, line: bool, error: bool) -> std::io::Result<()> {
     let captured = CAPTURE.try_with(|buffer| {
         let mut buffer = buffer.lock().unwrap();
         buffer.extend_from_slice(text.as_bytes());
@@ -23,18 +28,19 @@ pub fn write(text: &str, line: bool, error: bool) {
         }
     });
     if captured.is_ok() {
-        return;
+        return Ok(());
     }
     let newline = if line { "\n" } else { "" };
     if error {
-        let _ = write!(std::io::stderr(), "{text}{newline}");
+        write!(std::io::stderr(), "{text}{newline}")?;
     } else {
-        let mut stdout = std::io::stdout();
-        let _ = write!(stdout, "{text}{newline}");
+        let mut stdout = std::io::stdout().lock();
+        write!(stdout, "{text}{newline}")?;
         if !line {
-            let _ = stdout.flush();
+            stdout.flush()?;
         }
     }
+    Ok(())
 }
 
 /// Run `command`, keeping what it prints: its result and its text.

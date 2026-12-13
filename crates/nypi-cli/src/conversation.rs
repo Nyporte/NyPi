@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nypi_hub::records::{HubRecord, Tone, Wording};
+use nypi_hub::records::{HubRecord, Tone, Wording, said_of};
 use nypi_hub_proto::{
     ApprovalAsked, Command, ExchangeTracker, FromHub, Hello, JoinAsked, LaneSummary, Prompt, Request,
 };
@@ -25,8 +25,8 @@ const MINE_LIMIT: usize = 32;
 pub struct Observed {
     /// Somebody else's words (another interface's, a chat's), to show as theirs.
     pub said: Option<String>,
-    /// A question waiting here was answered elsewhere: approved, or not.
-    pub elsewhere: Option<bool>,
+    /// The Inspector's wording for a question this interface saw close.
+    pub approval: Option<Wording>,
     /// How long the run that just settled took, as seen from here.
     pub took: Option<Duration>,
     /// A join request waiting here was answered or went: who asked.
@@ -35,17 +35,13 @@ pub struct Observed {
 
 impl Observed {
     /// What it says to the user here, in the wording the hub's records have (decision D155):
-    /// a question answered elsewhere, a join request gone. Somebody else's words are drawn as theirs.
+    /// a question resolved or a join request gone. Somebody else's words are drawn as theirs.
     pub fn notes(&self) -> Vec<Wording> {
-        let elsewhere = self.elsewhere.map(|approved| match approved {
-            true => Wording::new(Tone::Aside, "approval granted elsewhere"),
-            false => Wording::new(Tone::Aside, "approval denied elsewhere"),
-        });
         let gone = self
             .join_gone
             .as_ref()
             .map(|name| Wording::new(Tone::Aside, format!("the join request of {name} was answered, or expired")));
-        elsewhere.into_iter().chain(gone).collect()
+        self.approval.clone().into_iter().chain(gone).collect()
     }
 }
 
@@ -67,6 +63,13 @@ pub enum Typed {
     Local(String),
 }
 
+/// A submitted answer leaves the editor free while the Inspector determines the final result.
+#[derive(Debug)]
+struct Question {
+    request: ApprovalAsked,
+    submitted: bool,
+}
+
 /// The conversation as one interface follows it.
 #[derive(Debug)]
 pub struct Conversation {
@@ -75,7 +78,7 @@ pub struct Conversation {
     /// What was asked here and is not over, and what works: the own run, and the pool's tasks.
     exchanges: ExchangeTracker<()>,
     /// Questions waiting, oldest first.
-    asked: VecDeque<ApprovalAsked>,
+    asked: VecDeque<Question>,
     /// What this interface said and has not seen come back: the command's id, and the words as
     /// the hub takes them (trimmed).
     mine: VecDeque<(String, String)>,
@@ -129,9 +132,14 @@ impl Conversation {
         self.ready() && !self.following() && !self.exchanges.lanes_work() && !self.exchanges.reviewing()
     }
 
+    /// Questions this interface can still answer, in arrival order.
+    fn unanswered(&self) -> impl Iterator<Item = &ApprovalAsked> {
+        self.asked.iter().filter(|q| !q.submitted).map(|q| &q.request)
+    }
+
     /// The ids of the questions waiting, oldest first.
     pub fn waiting(&self) -> Vec<String> {
-        self.asked.iter().map(|asked| asked.id.clone()).collect()
+        self.unanswered().map(|asked| asked.id.clone()).collect()
     }
 
     /// The join requests waiting, oldest first.
@@ -141,7 +149,8 @@ impl Conversation {
 
     /// The oldest question waiting, and how many wait.
     pub fn oldest(&self) -> Option<(&ApprovalAsked, usize)> {
-        self.asked.front().map(|asked| (asked, self.asked.len()))
+        let mut waiting = self.unanswered();
+        Some((waiting.next()?, 1 + waiting.count()))
     }
 
     /// A message sent under the command's `id`: not shown again when it comes back, and let go
@@ -160,11 +169,13 @@ impl Conversation {
         }
     }
 
-    /// A command this interface sends: an answer takes its question off here at once.
+    /// Free the answer prompt on submission. The final outcome still comes from the Inspector.
     pub fn sending(&mut self, request: &Request) {
         match &request.command {
             Command::ApprovalResponse { id, .. } => {
-                self.answered(id);
+                if let Some(question) = self.asked.iter_mut().find(|q| &q.request.id == id) {
+                    question.submitted = true;
+                }
             }
             Command::Prompt(Prompt { message, .. }) => {
                 let id = request.id.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
@@ -174,10 +185,10 @@ impl Conversation {
         }
     }
 
-    /// A question answered here. True when it was waiting.
-    pub fn answered(&mut self, id: &str) -> bool {
+    /// Close a question shown here once, including one this operator tried to answer.
+    fn closed(&mut self, id: &str) -> bool {
         let before = self.asked.len();
-        self.asked.retain(|asked| asked.id != id);
+        self.asked.retain(|q| q.request.id != id);
         self.asked.len() < before
     }
 
@@ -212,11 +223,10 @@ impl Conversation {
                     observed.join_gone = self.joins.remove(index).map(|asked| asked.name);
                 }
             }
-            FromHub::ApprovalRequest(asked) if !self.asked.iter().any(|known| known.id == asked.id) => {
-                self.asked.push_back(asked.clone());
+            FromHub::ApprovalRequest(asked) if !self.asked.iter().any(|q| q.request.id == asked.id) => {
+                self.asked.push_back(Question { request: asked.clone(), submitted: false });
             }
-            // Still waiting here: somebody else answered it (another terminal, Telegram).
-            FromHub::ApprovalResolved { id, approved } if self.answered(id) => observed.elsewhere = Some(*approved),
+            FromHub::ApprovalResolved { id, .. } if self.closed(id) => observed.approval = said_of(record),
             // The questions still waiting stay: a task beside this run may have asked them, and
             // each goes by its own `approval_resolved`.
             FromHub::AgentSettled(_) => observed.took = self.started.take().map(|at| at.elapsed()),
@@ -279,16 +289,29 @@ pub fn typed(line: &str, waiting: &[String], own_run: bool, answering: Answering
         },
         "/approve" | "/yes" | "/y" | "/deny" | "/no" | "/n" => {
             let approved = matches!(word, "/approve" | "/yes" | "/y");
-            // The approval named first, else the oldest one waiting.
-            let (named, reason) = match rest.split_once(char::is_whitespace) {
-                Some((first, more)) if waiting.iter().any(|id| id == first) => (Some(first), more.trim()),
-                None if waiting.iter().any(|id| id == rest) => (Some(rest), ""),
-                _ => (None, rest),
-            };
-            match named.map(str::to_string).or_else(|| waiting.first().cloned()) {
+            let (first, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let reference = nypi_core::inspector::ApprovalRequest::reference_target(first);
+            let target = reference.unwrap_or_else(|| first.strip_prefix('#').unwrap_or(first));
+            let named = waiting.iter().find(|id| id.eq_ignore_ascii_case(target));
+            // A stale id must never select the next question. A denial can still carry an
+            // ordinary explanation for the oldest question when no target was specified.
+            if named.is_none()
+                && !first.is_empty()
+                && (approved
+                    || reference.is_some()
+                    || first.starts_with('#')
+                    || nypi_core::inspector::ApprovalRequest::is_id(target))
+            {
+                return Typed::Local(format!("Approval {first} is not waiting."));
+            }
+            let reason = if named.is_some() { after.trim() } else { rest };
+            match named.or_else(|| waiting.first()) {
                 Some(id) => {
-                    let reason = (!reason.is_empty()).then(|| reason.to_string());
-                    Typed::Command(Box::new(Request::new(None, Command::ApprovalResponse { id, approved, reason })))
+                    let reason = (!approved && !reason.is_empty()).then(|| reason.to_string());
+                    Typed::Command(Box::new(Request::new(
+                        None,
+                        Command::ApprovalResponse { id: id.clone(), approved, reason },
+                    )))
                 }
                 None => Typed::Local("No approval is waiting.".into()),
             }
@@ -329,6 +352,35 @@ mod tests {
     fn taken(conversation: &mut Conversation, id: &str, trace: &str) {
         conversation.observe(&record(json!({ "type": "response", "id": id, "command": "prompt", "success": true,
                                              "data": { "disposition": "started" }, "trace_id": trace })));
+    }
+
+    /// The user's explicit target remains binding even after another interface closes it.
+    #[test]
+    fn a_late_named_decision_never_answers_a_different_pending_question() {
+        let mut c = conversation();
+        for id in ["0123456789ab", "abcdef012345"] {
+            c.observe(&record(json!({"type":"approval_request", "id":id, "tool":"read"})));
+        }
+        c.observe(&record(json!({"type":"approval_resolved", "id":"0123456789ab", "approved":false})));
+        for line in [
+            "/approve 0123456789ab",
+            "/deny 0123456789ab reviewed elsewhere",
+            "/approve mistyped",
+            "/deny #mistyped",
+            "/approve #0123456789ab",
+            "/deny #id-0123456789ab",
+            "/deny id-typo",
+        ] {
+            assert!(matches!(c.typed(line, Answering::Bare), Typed::Local(_)), "unexpected command for {line}");
+        }
+        // A reference copied from Telegram selects the same live request in a terminal.
+        let Typed::Command(command) = c.typed("/deny #id-ABCDEF012345 reviewed", Answering::Bare) else {
+            panic!("valid reference")
+        };
+        assert!(
+            matches!(command.command, Command::ApprovalResponse { id, approved: false, reason: Some(reason) } if id == "abcdef012345" && reason == "reviewed")
+        );
+        assert_eq!(c.waiting(), ["abcdef012345"]);
     }
 
     #[test]
@@ -385,7 +437,7 @@ mod tests {
     }
 
     /// One's own words are not shown twice, a review keeps the result coming, and a question
-    /// answered elsewhere is said to be.
+    /// resolved by the Inspector is reported here, whoever submitted an answer.
     #[test]
     fn the_conversation_follows_its_records_once() {
         let mut conversation = conversation();
@@ -406,15 +458,17 @@ mod tests {
         conversation.observe(&record(json!({ "type": "approval_request", "id": "a1", "tool": "bash" })));
         let answered =
             conversation.observe(&record(json!({ "type": "approval_resolved", "id": "a1", "approved": true })));
-        assert_eq!(answered.elsewhere, Some(true));
+        assert_eq!(answered.approval.unwrap().text, "approval a1 granted");
         conversation.observe(&record(json!({ "type": "approval_request", "id": "a2", "tool": "bash" })));
         conversation
             .sending(&Request::new(None, Command::ApprovalResponse { id: "a2".into(), approved: false, reason: None }));
         assert_eq!(
             conversation
                 .observe(&record(json!({ "type": "approval_resolved", "id": "a2", "approved": false })))
-                .elsewhere,
-            None
+                .approval
+                .unwrap()
+                .text,
+            "approval a2 denied"
         );
 
         let settled = json!({ "type": "agent_settled", "review": "pending", "key": "t-1", "task": "t-1",
