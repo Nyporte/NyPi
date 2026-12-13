@@ -2,14 +2,16 @@
 // Lucia's at the conversation's tail, under her name like a reply of hers, with what it is (审批,
 // 设备加入, 警报), the mark of what waits while it does, and its answer on it. A task is never one
 // (decision D152). A decision she asked for is not here: it is the bubble of its own turn (Turn.tsx),
-// so nothing is drawn twice. Every entity has a DOM id of its own (`needAnchor`), which a link
-// (`/?approval=`, `/?join=`) and the top bar's capsule lead to; `lit` is the one being shown.
+// so nothing is drawn twice. What the user must decide (approvals, join requests) stands above the
+// routine alerts, a quiet rule between the two tiers. Every entity has a DOM id of its own
+// (`needAnchor`), which a link (`/?approval=`, `/?join=`) and the top bar's capsule lead to; `lit` is
+// the one being shown.
 import clsx from "clsx";
 import { Laptop, ShieldCheck, TriangleAlert } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import type { InboxItem } from "@/api/types";
 import { ago } from "@/lib/format";
-import { needAnchor, type TailNeed } from "@/lib/needs";
+import { needAnchor, type TailNeed, tailTier } from "@/lib/needs";
 import { NEED_KIND } from "@/lib/words";
 import { AlertRows, ApprovalCard, JoinCard, useAnswer, WaitingMark } from "@/components/needs/Needs";
 import { useDismiss } from "./dismiss";
@@ -68,25 +70,35 @@ function AlertsEntity({ items, lit }: { items: Of<"alert">[]; lit: string | null
   );
 }
 
-/** The entities of the conversation's tail, in the order given (lib/needs.ts `tailNeeds`: the alerts
- * first). */
+/** The entities of the conversation's tail, in the order given (lib/needs.ts `tailNeeds`), in two
+ * tiers: what the user must decide (approvals, join requests) on top, then, set apart by a quiet
+ * rule, the routine alerts as one entity. */
 export const WaitingTail = memo(function WaitingTail({ items, lit }: { items: readonly TailNeed[]; lit: string | null }) {
   if (!items.length) return null;
   const alerts = items.filter((item): item is Of<"alert"> => item.kind === "alert");
+  const decide = items.filter((item) => tailTier(item.kind) === "decide");
   return (
     <div className="flex flex-col gap-7">
-      {alerts.length > 0 && <AlertsEntity items={alerts} lit={lit} />}
-      {items.map((item) => {
-        const shown = lit === needAnchor(item);
-        switch (item.kind) {
-          case "alert":
-            return null;
-          case "approval":
-            return <ApprovalEntity key={item.key} item={item} lit={shown} />;
-          case "join":
-            return <JoinEntity key={item.key} item={item} lit={shown} />;
-        }
-      })}
+      {decide.length > 0 && (
+        <div className="flex flex-col gap-7" data-tier="decide">
+          {decide.map((item) => {
+            const shown = lit === needAnchor(item);
+            switch (item.kind) {
+              case "approval":
+                return <ApprovalEntity key={item.key} item={item} lit={shown} />;
+              case "join":
+                return <JoinEntity key={item.key} item={item} lit={shown} />;
+              default:
+                return null;
+            }
+          })}
+        </div>
+      )}
+      {alerts.length > 0 && (
+        <div className={clsx("flex flex-col gap-3", decide.length > 0 && "border-t border-ink/[0.07] pt-5")} data-tier="routine">
+          <AlertsEntity items={alerts} lit={lit} />
+        </div>
+      )}
     </div>
   );
 });

@@ -339,6 +339,108 @@ export const MODEL_SERVICE: Record<ModelService, string> = {
   compaction: "上下文压缩",
 };
 
+/** The thinking levels NyPi knows (`ThinkingLevel` in nypi-ai's models.rs), lowest first. The wire
+ * and the actions carry each as its identifier (`settings.json` and the command line take the
+ * same); only what the page shows is worded. */
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export const THINKING_LEVEL: Record<ThinkingLevel, string> = {
+  off: "关闭",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最高",
+};
+
+/** A thinking level in the page's words; a level a harness offers that NyPi has no word for (its own
+ * identifier, advertised on this visit) is shown as the harness names it. */
+export function thinkingLabel(level: string): string {
+  return Object.hasOwn(THINKING_LEVEL, level) ? THINKING_LEVEL[level as ThinkingLevel] : level;
+}
+
+/** A level with its identifier beside it when its word is not the identifier, where the identifier
+ * itself is what the user sees elsewhere (a model id that carries it). */
+export function thinkingWithId(level: string): string {
+  const word = thinkingLabel(level);
+  return word === level ? level : `${word}（${level}）`;
+}
+
+/** What an executor order bills, as its card says: only the harnesses' own accounts, or NyPi's
+ * direct model API too, with the auxiliary services (reflection, portrait, observer, approval
+ * reviewer, compaction) that come with it. */
+export function billingWords(order: readonly string[]): string {
+  return order.includes("native") ? "含内置直连与辅助 API" : "仅外部执行器";
+}
+
+/** Who reads each prompt, and when, in a short Chinese line: keyed by the prompt book's own
+ * description (`reads` in nypi-core's prompt_book.rs), word for word. A description the book has
+ * changed since has no line here and is shown as it is, in English. */
+export const PROMPT_READS: Readonly<Record<string, string>> = {
+  "Lucia, when she talks with you. Read at the start of every turn.": "Lucia 与你对话时使用。每轮对话开始时读取。",
+  "Lucia's read-only lookup after a first reply that promised one (decision D114). Read at every lookup.": "首次回复说要去查时，Lucia 的只读查询（D114）。每次查询时读取。",
+  "The opening message of a lookup: the conversation, the current status, and what Lucia already said.": "查询的开场消息：对话内容、当前状态，以及 Lucia 已经说过的话。",
+  "Lucia's planning, which decides what to do, starts work, and reviews it. Read at the start of every planning step.": "Lucia 的规划：决定做什么、启动工作并审核结果。每个规划步骤开始时读取。",
+  "Every task worker Lucia runs: the first part of its instructions. Read at the start of every turn.": "Lucia 运行的每个任务 Worker 的指令开头。每轮开始时读取。",
+  "Baseline rules added to every worker's `<rules>` section (one rule per line).": "加入每个 Worker `<rules>` 部分的基本规则（每行一条）。",
+  "Per-tool rules added to a worker's `<rules>` section when that tool is enabled (grouped under `## <name>`).": "启用某个工具时加入 Worker `<rules>` 部分的该工具规则（按 `## <name>` 分组）。",
+  "Added to a worker's task brief when recent conversation exchanges are attached.": "附上最近对话时，加入 Worker 的任务简报。",
+  "Added to a message the user sent with images or files (decision D141), for chat, the Principal, and a task's worker.": "你发送的消息带图片或文件时附加（D141），供 Chat、Principal 和任务的 Worker 读取。",
+  "Added to a worker's task brief when the task has a vault workspace.": "任务有 Vault 工作区时，加入 Worker 的任务简报。",
+  "Sent to a worker when the Principal sends a settled task back via `continue_task`.": "Principal 用 `continue_task` 退回已结束的任务时，发给 Worker。",
+  "The first prompt of a task carried out by the Antigravity CLI (`agy`): the brief, how to work, and how to report.": "由 Antigravity CLI（`agy`）执行的任务的首条提示：简报、工作方式和汇报方式。",
+  "Part of a coding agent's first prompt when NyPi gives it the task's Fabric MCP tools: where it runs, the tools, and the user's devices.": "NyPi 为编码 Agent 提供任务的 Fabric MCP 工具时，其首条提示的一部分：运行位置、工具和你的设备。",
+  "The approval reviewer, which answers plainly safe requests before you are asked.": "审批审核员：在问你之前，先放行明显安全的请求。",
+  "Follows the reviewer's role: which actions run without asking you, and which you decide.": "接在审核员角色之后：哪些操作无需问你即可执行，哪些由你决定。",
+  "Sent to the reviewer with each request a worker or agy makes.": "随 Worker 或 agy 的每个请求一起发给审核员。",
+  "The pinned `<task_workspace>` section shown to a worker on every turn.": "每轮都向 Worker 展示的固定 `<task_workspace>` 部分。",
+  "The pinned `<project_plan>` section shown to a worker when a task serves a goal.": "任务服务于某个目标时，向 Worker 展示的固定 `<project_plan>` 部分。",
+  "Introduces `<portrait>` in Chat, Principal, and Worker system prompts.": "在 Chat、Principal 和 Worker 的系统提示词中引出 `<portrait>`。",
+  "Introduces `<goals>` in a worker's system prompt.": "在 Worker 的系统提示词中引出 `<goals>`。",
+  "Introduces `<available_skills>` in a worker's system prompt.": "在 Worker 的系统提示词中引出 `<available_skills>`。",
+  "Wraps the `<briefing_pack>` looked up before a Principal activation.": "包裹 Principal 激活前查好的 `<briefing_pack>`。",
+  "Sent to Chat when the Principal calls `stimulate_chat` to tell the user something, or `ask_chairman` to put a decision to them.": "Principal 调用 `stimulate_chat` 告知你某事，或调用 `ask_chairman` 请你决定时，发给 Chat。",
+  "Opening message of a Principal P0 activation when Chat hands a request up with `[[PRINCIPAL]]`.": "Chat 用 `[[PRINCIPAL]]` 上交请求时，Principal P0 激活的开场消息。",
+  "Steered into a running P0 activation when the user sends another message.": "你再发一条消息时，引导进正在运行的 P0 激活。",
+  "Opening message of a Principal P1 activation reviewing a settled task.": "审核已结束任务的 Principal P1 激活的开场消息。",
+  "Review verdict guidance included when review rounds remain for a settled task.": "已结束任务还有审核轮次时，附上的审核结论指引。",
+  "Review verdict guidance included when no review rounds remain for a settled task.": "已结束任务没有剩余审核轮次时，附上的审核结论指引。",
+  "Wraps multiple settled tasks reviewed together in one Principal P1 activation.": "在一次 Principal P1 激活中一并审核多个已结束任务时的外层包装。",
+  "Opening message of a Principal P1 activation for external inbound material.": "处理外部来件的 Principal P1 激活的开场消息。",
+  "Opening message of a Principal P1 activation when a schedule fires.": "定时任务触发时，Principal P1 激活的开场消息。",
+  "What a fired schedule's prompt is handed over in: when it was set, by whom, and its text. Read at every firing.": "交付已触发定时任务的提示时的包装：设定时间、设定者和原文。每次触发时读取。",
+  "Opening message of a Global Duty Review, the Principal's own look at her duties (P2). {{digest}} is what was handed in with a review you asked for (the goals-first words of nypi goals review), and nothing in one that started by itself.": "全局履职复盘（P2，Principal 对自身职责的检视）的开场消息。手动发起时，{{digest}} 是随之交来的内容（nypi goals review 的目标优先说明）；自动开始时为空。",
+  "Sent to a suspended Principal activation when it resumes with intervening decisions.": "暂停的 Principal 激活带着期间的决定恢复时，发给它。",
+  "The first message of an activation that runs on a coding agent: the charter, how to reach the Principal's tools and that no other may be used, and the activation itself.": "在编码 Agent 上运行的激活的首条消息：章程、如何调用 Principal 的工具（且只能用这些），以及激活本身。",
+  "Sent to NyPi's own model when a coding agent failed in the middle of an activation it had already acted on, with what was done above it.": "编码 Agent 在已经动手的激活中途失败时，连同已完成的内容发给 NyPi 自己的模型。",
+  "Task prompt created when external material arrives on the inbound webhook channel.": "外部材料经入站 Webhook 到达时生成的任务提示。",
+  "What nypi goals review adds to a Global Duty Review: the goals are taken first.": "nypi goals review 为全局履职复盘附加的内容：先处理目标。",
+  "The look back after a finished task, which writes lessons for later.": "任务结束后的回顾，写下以后用得上的经验。",
+  "Follows the finished task's steps and outcome in the look back.": "回顾时接在已结束任务的步骤和结果之后。",
+  "The pass that keeps a short portrait of your lasting preferences from what you write.": "根据你写的内容，维护一份你长期偏好的简短画像。",
+  "Comes before the portrait and your new messages in that pass.": "画像维护时，放在画像和你的新消息之前。",
+  "How she tidies her notes during a Global Duty Review: it heads the vault's upkeep in the review's briefing pack, when there is something to file.": "全局履职复盘时整理笔记的方式：有内容要归档时，放在复盘 Briefing Pack 中 Vault 整理部分的开头。",
+  "The check that watches a long task from outside and steers it when it goes wrong.": "从旁观察长时间任务、出问题时加以引导的检查。",
+  "Comes before the task and its recent steps in that check.": "观察检查时，放在任务及其最近步骤之前。",
+  "Added to the observer's check right after the worker's context was compacted.": "Worker 的 Context 刚被压缩后，加入观察检查。",
+  "Wraps the observer's steering note when injected into a running worker.": "把观察者的引导注入正在运行的 Worker 时的外层包装。",
+  "The call that shortens a long conversation or task so it fits the model.": "把过长的对话或任务压缩到模型能容纳的长度。",
+  "What a first summary must hold.": "首次摘要必须包含的内容。",
+  "How an earlier summary takes in what came after it.": "已有摘要如何并入之后的内容。",
+  "Sent to a task that ended without a status line, when that setting is on.": "开启该设置时，发给结束时没有状态行的任务。",
+  "Sent to a task that ended with Continuing without scheduling a way back.": "发给以 Continuing 结束却没有安排回来时间的任务。",
+  "Inserted into `continue-nudge` when the worker has the `schedule` tool.": "Worker 有 `schedule` 工具时，插入 `continue-nudge`。",
+  "Sent to a task that settled without a verified `report.md`, when that setting is on.": "开启该设置时，发给结束时没有经核验 `report.md` 的任务。",
+  "Sent once to a planning step that ended without acting on what started it.": "规划步骤结束时未处理触发它的事项，发一次提醒。",
+};
+
+/** A prompt's description in the page's words, or null when the prompt book's English is newer than
+ * what is here (it is then shown as it is). */
+export function promptReadsWords(reads: string): string | null {
+  return Object.hasOwn(PROMPT_READS, reads) ? PROMPT_READS[reads] : null;
+}
+
 /** What a part runs on with no model of its own: 与 Worker 相同. */
 export function sameAs(slot: ModelSlot): string {
   return `与 ${SLOT[slot].title} 相同`;
@@ -543,7 +645,7 @@ export function outcomeWords(outcome: Outcome): string {
     case "modelSaved":
       return outcome.model ? `${SLOT[outcome.slot].title} 改用 ${outcome.model}` : `${SLOT[outcome.slot].title} 改用默认模型`;
     case "thinkingSaved":
-      return `${SLOT[outcome.slot].title} 的思考强度改为 ${outcome.level}`;
+      return `${SLOT[outcome.slot].title} 的思考强度改为 ${thinkingLabel(outcome.level)}`;
     case "executorSaved":
       return "已保存执行器设置";
     case "runnerOrderChanged":

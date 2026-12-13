@@ -4,7 +4,9 @@
 // trace's quiet line, and its actions. Older replies' `[tN]` citations still open the cited tool call in the drawer.
 // A reply that asks the user to decide carries its choices beneath it (decision D144), and while it
 // waits on them it is the one thing that says so (decision D146): the mark of what waits beside
-// Lucia's name, and a quiet 忽略. Both go the moment the user picks, replies, or dismisses.
+// Lucia's name, and a quiet 忽略. Both go the moment the user picks, replies, or dismisses. While an
+// answer to it is still being taken in (on its way, or recorded and not yet finished, decision D174),
+// the question and that answer each wear a calm 受理中 instead of the mark of what waits.
 import { focusLabel } from "@/lib/places";
 import clsx from "clsx";
 import { ArrowUpRight, CircleAlert, MapPin, Search, Sparkles } from "lucide-react";
@@ -30,9 +32,19 @@ const STATUS_TEXT = { sending: "发送中…", sent: "已发送" } as const;
 
 const NO_FILES: readonly UserAttachment[] = [];
 
+/** An answer being taken in: still, with no motion, so a refresh that brings its record changes
+ * nothing about it. */
+export function AcceptingMark() {
+  return (
+    <span className="inline-flex shrink-0 items-center rounded-full bg-ink/[0.05] px-2 py-px text-2xs font-medium text-ink-3" title="回复已送达，正在处理">
+      受理中
+    </span>
+  );
+}
+
 /** The user's words and what they attached (either may be missing, not both). `status`, for a
  * message not yet in the conversation's record: how far it got. */
-export function UserBubble({ text, files = NO_FILES, place, status }: { text: string; files?: readonly UserAttachment[]; place?: string | null; status?: keyof typeof STATUS_TEXT }) {
+export function UserBubble({ text, files = NO_FILES, place, status, accepting }: { text: string; files?: readonly UserAttachment[]; place?: string | null; status?: keyof typeof STATUS_TEXT; accepting?: boolean }) {
   return (
     <div className="flex flex-col items-end gap-1.5">
       {files.length > 0 && <BubbleFiles files={files} dim={status === "sending"} />}
@@ -46,7 +58,7 @@ export function UserBubble({ text, files = NO_FILES, place, status }: { text: st
           {text}
         </div>
       )}
-      {(place || status) && (
+      {(place || status || accepting) && (
         <p className="flex items-center gap-1.5 px-1 text-2xs text-ink-3">
           {place && (
             <span className="inline-flex min-w-0 items-center gap-1">
@@ -56,6 +68,7 @@ export function UserBubble({ text, files = NO_FILES, place, status }: { text: st
           )}
           {place && status && <span aria-hidden>·</span>}
           {status && <span>{STATUS_TEXT[status]}</span>}
+          {accepting && !status && <AcceptingMark />}
         </p>
       )}
     </div>
@@ -96,7 +109,7 @@ function Dismiss({ itemKey }: { itemKey: string }) {
   );
 }
 
-export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater, decision, waiting }: {
+export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideTrace, answeredLater, decision, waiting, accepting }: {
   turn: ChatTurn;
   trace?: TraceSummary;
   highlight?: boolean;
@@ -110,6 +123,8 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
   decision?: Decision;
   /** While it waits on the user (decision D146): its key in the inbox, which 忽略 dismisses. */
   waiting?: string;
+  /** An answer to it, or this turn's own answer, is still being taken in (`受理中`). */
+  accepting?: boolean;
 }) {
   const { edit } = useDecide();
   const inspect = useBoard((s) => s.inspect);
@@ -131,7 +146,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
         highlight && LIT,
       )}
     >
-      {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus && focusLabel(turn.focus)} />}
+      {userSaid && <UserBubble text={turn.userText ?? ""} files={turn.userAttachments} place={turn.focus && focusLabel(turn.focus)} accepting={accepting} />}
       {turn.origin === "userSay" && (turn.skipped || !turn.replyText) && !answeredLater && turn.signals.length === 0 && (
         <p className="text-xs text-ink-3">{turn.skipped ? "Lucia 没有要补充的。" : "这条消息没有回复。"}</p>
       )}
@@ -145,7 +160,7 @@ export const Turn = memo(function Turn({ turn, trace, highlight, followUp, hideT
                 更新
               </span>
             )}
-            {waiting && <WaitingMark />}
+            {accepting && turn.stimulus ? <AcceptingMark /> : waiting && <WaitingMark />}
             {lookup && (
               <span className="inline-flex items-center gap-1 text-2xs font-medium text-ink-3">
                 <Search className="h-2.5 w-2.5" />

@@ -8,18 +8,28 @@ export function isGap(live: PlaneLive, seq: number): boolean {
 }
 
 /** The flight with a piece of reasoning or reply text taken in, or the same object when it is old.
- * Its step becomes thinking or writing, since `at` (when the piece came) unless it was that already. */
-export function takeDelta(live: PlaneLive, seq: number, thinking: boolean, text: string, at: string): PlaneLive {
+ * Its step becomes thinking or writing, since `at` (when the piece came) unless it was that already.
+ * With `trim` false the tail may run past `TAIL_CHARS` until `trimTail` is called, so a burst of
+ * pieces taken in together cuts it once (`takePieces` in the store). */
+export function takeDelta(live: PlaneLive, seq: number, thinking: boolean, text: string, at: string, trim = true): PlaneLive {
   if (seq <= live.seq) return live;
   if (thinking) {
     const step: Step = live.step.kind === "thinking" ? live.step : { kind: "thinking", since: at };
     return { ...live, seq, thinkingNow: true, thinking: live.thinking + text, step };
   }
   const step: Step = live.step.kind === "writing" ? live.step : { kind: "writing", since: at };
-  let tail = live.tail + text;
-  const chars = Array.from(tail);
-  if (chars.length > TAIL_CHARS) tail = chars.slice(chars.length - TAIL_CHARS).join("");
-  return { ...live, seq, thinkingNow: false, text: live.text + text, step, tail };
+  const next = { ...live, seq, thinkingNow: false, text: live.text + text, step, tail: live.tail + text };
+  return trim ? trimTail(next) : next;
+}
+
+/** The flight with its tail cut to its last `TAIL_CHARS` characters (code points, as the board counts
+ * them), or the same object when it is within them. A tail no longer in UTF-16 units than the limit
+ * is within it in code points too, so only a long one is counted. */
+export function trimTail(live: PlaneLive): PlaneLive {
+  if (live.tail.length <= TAIL_CHARS) return live;
+  const chars = Array.from(live.tail);
+  if (chars.length <= TAIL_CHARS) return live;
+  return { ...live, tail: chars.slice(chars.length - TAIL_CHARS).join("") };
 }
 
 /** The flight as it stands once it ended: the board's own word for one that is over (`idle`). */

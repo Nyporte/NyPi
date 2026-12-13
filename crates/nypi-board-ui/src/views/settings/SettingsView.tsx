@@ -1,7 +1,8 @@
 // Settings (`/settings`, decision D106): the model and thinking level each part of Lucia runs on,
 // the executor orders and per-harness models (D170), the specialists Lucia can hand
 // work to (read only), and every prompt she reads, editable with ⌘S, the built-in text one click
-// away, and Restore default asked twice. The board sends each card as facts (its slot, what runs
+// away, and Restore default asked twice. A prompt's description is shown in a short Chinese line where
+// the page has one for it, else in the prompt book's English. The board sends each card as facts (its slot, what runs
 // without a model of its own, from when a choice applies) and the page words them (decision D148,
 // lib/words.ts); a card is opened on by its address (`#model-chat`). An unsaved
 // draft is never overwritten by the board's own text and is not left behind without asking:
@@ -19,7 +20,7 @@ import { useApi } from "@/lib/useApi";
 import { byProvider, modelLabel, offered } from "@/lib/models";
 import { RunnerCard } from "./RunnerCard";
 import { modelCardId } from "@/lib/routes";
-import { APPLIES_FROM, SLOT, sameAs } from "@/lib/words";
+import { APPLIES_FROM, SLOT, promptReadsWords, sameAs, thinkingLabel } from "@/lib/words";
 import { Reveal } from "@/components/detail/parts";
 import { Button, CopyButton, ErrorNote, PageHead, SectionTitle, Skeleton, TwoStepButton } from "@/components/ui";
 import { Specialists } from "./Specialists";
@@ -89,13 +90,21 @@ export function ModelSlot({ setting, catalog, levels, all, reload, lit }: { sett
         </label>
         {setting.thinkingKey && (
           <label className="min-w-[120px] flex-1">
-            <span className="text-2xs font-medium text-ink-3">思考强度</span>
+            <span className="text-2xs font-medium text-ink-3">
+              思考强度
+              {/* Set here, or the part's default: said beside the label, so it is seen at a glance. */}
+              <span className={clsx("ml-1.5 rounded-sm px-1 font-normal", setting.thinking ? "bg-accent/10 text-accent" : "bg-ink/[0.05] text-ink-3")}>
+                {setting.thinking ? "单独设定" : "默认继承"}
+              </span>
+            </span>
             <select className="field mt-1 text-sm touch:text-base" value={setting.thinking ?? ""} disabled={busy} onChange={(e) => e.target.value && think(e.target.value)}>
-              {/* Unset, the part thinks at its default; the board cannot set it back to unset. */}
+              {/* Unset, the part thinks at its default; the board cannot set it back to unset. The
+                  levels are worded here and sent as their identifiers. */}
               {!setting.thinking && <option value="">默认</option>}
+              {setting.thinking && !levels.includes(setting.thinking) && <option value={setting.thinking}>{thinkingLabel(setting.thinking)}（已配置）</option>}
               {levels.map((l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {thinkingLabel(l)}
                 </option>
               ))}
             </select>
@@ -132,6 +141,10 @@ export function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: Pr
     reload();
   };
   const rows = Math.min(28, Math.max(8, draft.split("\n").length + 1));
+  // Who reads it and when: the page's own line where it has one, else the prompt book's English.
+  const readsWords = promptReadsWords(prompt.reads);
+  const reads = readsWords ?? prompt.reads;
+  const readsLang = readsWords ? undefined : "en";
   return (
     <li className={clsx("rounded-lg border bg-raised transition-shadow", open && "shadow-lift")}>
       <button type="button" className="flex w-full items-center gap-3 px-5 py-3.5 text-left" onClick={onToggle} aria-expanded={open}>
@@ -142,16 +155,16 @@ export function Prompt({ prompt, open, onToggle, reload, onDirty }: { prompt: Pr
         {changed && <span className="tag tag-warn">未保存</span>}
         <span className="flex-1" />
         {!open && (
-          <span className="hidden min-w-0 truncate text-xs text-ink-3 md:block" lang="en">
-            {prompt.reads}
+          <span className="hidden min-w-0 truncate text-xs text-ink-3 md:block" lang={readsLang} title={readsWords ? prompt.reads : undefined}>
+            {reads}
           </span>
         )}
       </button>
       <Reveal open={open}>
         <div className="border-t px-5 pb-5 pt-4">
-          {/* What reads it and when, in the prompts' own English: a line of its own, whole. */}
-          <p className="text-xs text-ink-3" lang="en">
-            {prompt.reads}
+          {/* What reads it and when: a line of its own, whole. */}
+          <p className="text-xs text-ink-3" lang={readsLang} title={readsWords ? prompt.reads : undefined}>
+            {reads}
           </p>
           <p className="mb-3 mt-1 text-xs text-ink-3">
             {ph.length > 0 ? (

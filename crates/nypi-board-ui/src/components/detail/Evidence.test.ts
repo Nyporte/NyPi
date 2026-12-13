@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { Markdown } from "../Markdown";
 import type { EvidenceManifest } from "@/api/types";
-import { Evidence } from "./Evidence";
+import { Evidence, hoverStore } from "./Evidence";
 
 const draw = (report: string, verifiedRefs: string[] = [], unknownRefs: string[] = [], manifest: EvidenceManifest | null = null) =>
   renderToStaticMarkup(createElement(Evidence, { report, manifest, verifiedRefs, unknownRefs, uncheckedChange: false }));
@@ -132,5 +132,28 @@ describe("Markdown's own citation marks", () => {
     const html = renderToStaticMarkup(createElement(Markdown, { text: "plain [t1]" }));
     expect(html).toContain("plain [t1]");
     expect(html).not.toContain("<button");
+  });
+});
+
+describe("which [tN] is pointed at (hoverStore)", () => {
+  it("tells its readers of a change once, and of no change at all", () => {
+    const hover = hoverStore();
+    const heard: (string | null)[] = [];
+    const stop = hover.subscribe(() => heard.push(hover.get()));
+    hover.set("t2");
+    hover.set("t2");
+    hover.set(null);
+    hover.set(null);
+    expect(heard).toEqual(["t2", null]);
+    stop();
+    hover.set("t3");
+    expect(heard).toEqual(["t2", null]);
+    expect(hover.get()).toBe("t3");
+  });
+
+  it("draws nothing lit on the server, wherever a mark stands", () => {
+    const html = draw("See [t1].", ["t1"], [], { entries: [step("t1")], fileChanges: 0, runSteps: 1, lastChange: null, checkedAfter: null, oversizedSessionBytes: null } as unknown as EvidenceManifest);
+    expect(html).not.toContain("on-fill bg-accent ring-1 ring-accent");
+    expect(html).not.toContain("bg-accent/[0.08]");
   });
 });

@@ -3,10 +3,11 @@
 // for each question and kept current by the live stream's changed traces (decision D122): a trace
 // shown takes its new summary in place, one that no longer answers leaves, and a new one comes in
 // by time; it is read again only when the stream reconnected or missed some, or when a new trace
-// may match the words searched for, which only the board can tell.
+// may match the words searched for, which only the board can tell. A long list (pages loaded one
+// after another) draws only the rows near what can be seen (lib/windowing.ts).
 import clsx from "clsx";
 import { CircleAlert, RotateCw, Search, TriangleAlert, Waypoints } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { TraceList as TraceListData } from "@/api/types";
 import { ago, cost, duration, pct } from "@/lib/format";
@@ -14,9 +15,10 @@ import { traceListQuery, useDebouncedParam, withParam, withoutKeys } from "@/lib
 import { keepScroll, recallScroll } from "@/lib/scroll";
 import { applyToList, type ListFilter } from "@/lib/traceIndex";
 import { useApi } from "@/lib/useApi";
+import { useWindow } from "@/lib/windowing";
 import { TRACE_ORIGIN, spanWords } from "@/lib/words";
 import { useBoard } from "@/store";
-import { Button, Empty, ErrorNote, PlaneDot, Skeleton, Spinner } from "@/components/ui";
+import { Button, Empty, ErrorNote, PlaneDot, RowGap, Skeleton, Spinner } from "@/components/ui";
 
 /** What happened in a trace: `anomaly=` (running is one of them on the board's side). */
 export const STATES: { id: string; label: string; title?: string }[] = [
@@ -37,6 +39,10 @@ export const ORIGINS: { id: string; label: string }[] = [
 ];
 
 const PAGE = 200;
+/** Past this many rows the list draws only those near the view. */
+const WINDOW_FROM = 80;
+/** A row's height before one is measured: two lines and their padding. */
+const ROW_ESTIMATE = { trace: 62 } as const;
 /** A new trace the search may match is asked for at most this often. */
 const REREAD_MS = 1500;
 
@@ -76,6 +82,12 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
     const top = recallScroll("traces", filterKey);
     if (hasData && scroller.current && top !== null) scroller.current.scrollTop = top;
   }, [hasData]);
+
+  const rowsRef = useRef<HTMLUListElement>(null);
+  const traces = data?.traces;
+  const kinds = useMemo(() => (traces ?? []).map(() => "trace" as const), [traces]);
+  const windowed = kinds.length > WINDOW_FROM;
+  const { span } = useWindow({ scroller, list: rowsRef, kinds, estimates: ROW_ESTIMATE, enabled: windowed });
 
   const filtered = !!(anomaly || origin || q);
   return (
@@ -118,10 +130,12 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
             {filtered ? "没有匹配项，试试其他筛选或更长的时间范围。" : "此时间范围内还没有运行记录。"}
           </Empty>
         ) : (
-          <ul className="py-1.5">
-            {error && <li className="px-5 pb-1.5 pt-1"><ErrorNote stale error={error} onRetry={reload} /></li>}
-            {data.traces.map((t) => (
-              <li key={t.id} className="px-2">
+          <div className="py-1.5">
+            {error && <div className="px-5 pb-1.5 pt-1"><ErrorNote stale error={error} onRetry={reload} /></div>}
+            <ul ref={rowsRef}>
+            <RowGap as="li" px={span.before} />
+            {data.traces.slice(span.start, span.end).map((t, i) => (
+              <li key={t.id} className="px-2" data-row-kind="trace" aria-setsize={windowed ? data.traces.length : undefined} aria-posinset={windowed ? span.start + i + 1 : undefined}>
                 <Link
                   to={{ pathname: `/trace/${encodeURIComponent(t.id)}`, search: listSearch }}
                   className={clsx("block rounded-md px-3 py-2.5 transition-colors", selected === t.id ? "bg-raised shadow-soft ring-1 ring-ink/[0.06]" : "hover:bg-ink/[0.03]")}
@@ -152,8 +166,10 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
                 </Link>
               </li>
             ))}
+            <RowGap as="li" px={span.after} />
+            </ul>
             {data.total > data.traces.length && (
-              <li className="flex items-center gap-3 px-5 py-3 text-2xs text-ink-3">
+              <div className="flex items-center gap-3 px-5 py-3 text-2xs text-ink-3">
                 <span className="num">
                   已显示 {data.traces.length}/{data.total}
                 </span>
@@ -161,9 +177,9 @@ export function TraceList({ selected, autoSelect }: { selected: string | null; a
                   {stale ? <Spinner className="h-3 w-3" /> : null}
                   加载更多
                 </Button>
-              </li>
+              </div>
             )}
-          </ul>
+          </div>
         )}
       </div>
     </div>

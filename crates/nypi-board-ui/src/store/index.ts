@@ -3,7 +3,7 @@
 // board (decision D146). Every view reads from here; nothing keeps a second copy.
 import { create } from "zustand";
 import type { ChatTurn, ChatView, Now, Plane, PlaneLive, ToolLive, TraceSpan, TraceSummary, TurnAttachment } from "@/api/types";
-import { acceptSnapshot, ended, isFlying, isFresher, isGap, takeDelta, takeTool } from "@/lib/flight";
+import { acceptSnapshot, ended, isFlying, isFresher, isGap, takeDelta, takeTool, trimTail } from "@/lib/flight";
 import { same, shareById, shareList } from "@/lib/share";
 import { applyTraces, emptyIndex, loadTraces, type TraceIndex } from "@/lib/traceIndex";
 import { FlightTimes } from "./flightTimes";
@@ -18,6 +18,12 @@ export type InspectorTarget =
   | { kind: "cite"; ref: string; turn: ChatTurn }
   /** A chip beneath a reply (D114): a task's report or evidence, a vault note, a file, the lookups. */
   | { kind: "attachment"; turn: ChatTurn; attachment: TurnAttachment };
+
+/** A piece of a flight as the stream sends it: words (`planeDelta`) or a tool call's change
+ * (`planeTool`). */
+export type Piece =
+  | { kind: "delta"; plane: Plane; id: string; seq: number; thinking: boolean; text: string }
+  | { kind: "tool"; plane: Plane; id: string; seq: number; tool: ToolLive };
 
 export interface Toast {
   id: number;
@@ -76,6 +82,10 @@ interface BoardState {
   takePlane(live: PlaneLive): void;
   takeDelta(plane: Plane, id: string, seq: number, thinking: boolean, text: string): void;
   takeTool(plane: Plane, id: string, seq: number, tool: ToolLive): void;
+  /** Pieces that arrived together (a frame's worth), taken in order as one change: subscribers hear
+   * of the burst once, and each flight's tail is cut once. A piece after a gap is not joined: the
+   * flight is read again (`onGap`, once per flight), as for a piece alone. */
+  takePieces(pieces: readonly Piece[]): void;
   /** A flight ended; `cancelled` (the user stopped it) lets chat's reply go at once, with nothing
    * of it left standing while its turn is awaited. */
   endPlane(plane: Plane, id: string, cancelled?: boolean): void;
@@ -203,14 +213,6 @@ function flightOf(state: BoardState, plane: Plane, id: string): { live: PlaneLiv
   return slot && live && live.id === id ? { live, slot } : null;
 }
 
-/** The patch that puts `next` where `held` was, or none when the piece changed nothing. */
-function withFlight(state: BoardState, plane: Plane, held: PlaneLive, next: PlaneLive): Partial<BoardState> {
-  if (next === held) return {};
-  if (plane === "worker") return { workers: { ...state.workers, [held.id]: next } };
-  const slot = slotOf(plane);
-  return slot ? { [slot]: next } : {};
-}
-
 export const useBoard = create<BoardState>((set, get) => ({
   now: null,
   chat: null,
@@ -255,7 +257,10 @@ export const useBoard = create<BoardState>((set, get) => ({
   setNow(fresh) {
     const s = get();
     const now = shareNow(s.now, fresh);
-    const patch: Partial<BoardState> = { now };
+    // A snapshot that changes nothing (the same parts, the same flights) changes nothing here either:
+    // nothing that reads the store is drawn again.
+    const patch: Partial<BoardState> = {};
+    if (now !== s.now) patch.now = now;
     // A brief keeps the turn it names: one whose record is here is over, however `now` saw it.
     const named = now.planes?.chat.live ?? null;
     const chat = fromNow(s.flightTimes, "chatLive", s.chatLive, named && recorded(named, s.chat?.turns ?? []) ? null : named);
@@ -272,7 +277,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       const still = [...s.settledNeeds].filter((key) => held.has(key));
       if (still.length !== s.settledNeeds.size) patch.settledNeeds = still.length ? new Set(still) : NO_KEYS;
     }
-    set(patch);
+    if (Object.keys(patch).length) set(patch);
   },
   setChat(chat) {
     const s = get();
@@ -307,31 +312,54 @@ export const useBoard = create<BoardState>((set, get) => ({
     set((state) => ({ [slot]: snapshot(state[slot], live) }));
   },
   takeDelta(plane, id, seq, thinking, text) {
-    set((state) => {
-      const held = flightOf(state, plane, id);
-      if (!held) return {};
-      if (held.slot) state.flightTimes.heard(held.slot);
-      // A piece missing between: joining around it would garble the reply. Read the flight again.
-      if (isGap(held.live, seq)) {
-        state.onGap(held.live);
-        return {};
-      }
-      // The piece came now: the board stamps its own copy of the step the same way.
-      return withFlight(state, plane, held.live, takeDelta(held.live, seq, thinking, text, new Date().toISOString()));
-    });
+    get().takePieces([{ kind: "delta", plane, id, seq, thinking, text }]);
   },
   takeTool(plane, id, seq, tool) {
-    set((state) => {
-      const held = flightOf(state, plane, id);
-      if (!held) return {};
-      if (held.slot) state.flightTimes.heard(held.slot);
-      // A tool call's change is a piece like a word: one missing means the calls shown are wrong.
-      if (isGap(held.live, seq)) {
-        state.onGap(held.live);
-        return {};
+    get().takePieces([{ kind: "tool", plane, id, seq, tool }]);
+  },
+  takePieces(pieces) {
+    if (!pieces.length) return;
+    const state = get();
+    // Each flight the pieces name, as it stands after each piece: `held` is the store's.
+    const flights = new Map<string, { plane: Plane; held: PlaneLive; live: PlaneLive; gap: boolean }>();
+    const gaps: PlaneLive[] = [];
+    // The pieces came now: the board stamps its own copy of the step the same way.
+    const at = new Date().toISOString();
+    for (const piece of pieces) {
+      const key = `${piece.plane}:${piece.id}`;
+      let flight = flights.get(key);
+      if (!flight) {
+        const held = flightOf(state, piece.plane, piece.id);
+        if (!held) continue;
+        flight = { plane: piece.plane, held: held.live, live: held.live, gap: false };
+        flights.set(key, flight);
       }
-      return withFlight(state, plane, held.live, takeTool(held.live, seq, tool));
-    });
+      const slot = slotOf(piece.plane);
+      if (slot) state.flightTimes.heard(slot);
+      // A piece missing between: joining around it would garble the reply (and a tool call's change
+      // missing means the calls shown are wrong). Read the flight again.
+      if (isGap(flight.live, piece.seq)) {
+        if (!flight.gap) gaps.push(flight.live);
+        flight.gap = true;
+        continue;
+      }
+      flight.live = piece.kind === "delta" ? takeDelta(flight.live, piece.seq, piece.thinking, piece.text, at, false) : takeTool(flight.live, piece.seq, piece.tool);
+    }
+    const patch: Partial<BoardState> = {};
+    let workers: Record<string, PlaneLive> | null = null;
+    for (const flight of flights.values()) {
+      const next = trimTail(flight.live);
+      if (next === flight.held) continue;
+      if (flight.plane === "worker") (workers ??= { ...state.workers })[flight.held.id] = next;
+      else {
+        const slot = slotOf(flight.plane);
+        if (slot) patch[slot] = next;
+      }
+    }
+    if (workers) patch.workers = workers;
+    if (Object.keys(patch).length) set(patch);
+    // Read again only once the pieces are in, so a read that ends a flight is not undone by them.
+    for (const live of gaps) state.onGap(live);
   },
   endPlane(plane, id, cancelled = false) {
     set((state) => {

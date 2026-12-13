@@ -105,7 +105,9 @@ The conversation with Chat, with everything that waits on the user in it, and th
 - **The conversation.** The user's words on the right, with where they spoke from; Lucia's on the left, set as
   prose. What the user sends shows at once, until the conversation's record of it arrives (and goes back into the
   box, with the error, if the hub did not take it). A stimulus the Principal had her give is marked, with its
-  activation. Under each reply that looked something up or went to the Principal, its trace as one quiet line with no
+  activation. A citation in a reply opens in the drawer on the cited tool call, looked for first among the tasks the
+  stimulus names (`stimulus.taskIds`), else those its activation touched, else one chat looked up: up to 32 tasks,
+  read six at a time, stopping at the first whose 核验记录 verifies it. Under each reply that looked something up or went to the Principal, its trace as one quiet line with no
   border, part of the reply's prose: the planes it went through (Chat → Principal → Worker), how long it took, and
   whether it still runs, retried, or went wrong. Opened, it is a card with its cost, its Cache Hit, a *Waterfall* link
   to the whole trace, and its spans; a span opens in the Inspector. A reply is read, not billed: cost and cache are
@@ -128,7 +130,14 @@ The conversation with Chat, with everything that waits on the user in it, and th
     *忽略* (Dismiss) at its end. Its choices are the cards beneath its words. The mark clears and the count goes
     down when Chat finishes the addressed reply, the Principal accepts the work, or the board saves a dismissal. A failed save leaves the action
     available. A pending lookup or a failed handoff keeps the question open for a retry.
-    Submitting a draft for a closed question shows that it has ended and makes no Chat request.
+    Submitting a draft for a closed question shows that it has ended and makes no Chat request. The box lets go of
+    its target as soon as the record shows the question answered or dismissed, and a refused send puts the draft back
+    without one when the board says the decision closed (`decisionClosed`); a decision the user picked to answer
+    meanwhile stays the box's target. The
+    pencil on an answered question's choice fills the box as a new message, addressed to nothing.
+    While a reply to a question is accepted but Chat has not yet answered it, the turn's header carries a calm *受理中*
+    in place of the orange mark; it goes from the question and that reply once the question is dismissed or leaves
+    the inbox.
     If the dismissal history cannot be read, the inbox reports the fault until the file reads again. Other decisions stay in the inbox and
     remain reachable in the conversation beyond its recent 200 turns. The composer shows the targeted decision
     and lets the user clear it before sending an independent message.
@@ -137,8 +146,9 @@ The conversation with Chat, with everything that waits on the user in it, and th
     it: a tool call to *允许* or *拒绝* (with a reason Lucia reads), a computer asking to join (*作为我的电脑接纳*,
     *仅执行任务*, *拒绝*, with its six-digit code as six large tiles) or a browser (*允许访问*, *拒绝*); several alerts are
     one entity with a row each, each with *忽略*. The button pressed says what is happening and then what was done.
-    Alerts stand first, approvals and join requests last, nearest the box, since a paused tool call or a person at
-    another screen waits on those.
+    They stand in two groups: first what needs the user's decision (approvals, then join requests), then, below a thin
+    rule, the routine alerts, so that a paused tool call or a person at another screen is never pushed down by a run
+    of alerts.
   - *A task that asked something or stopped* is never one of these (decision D152): what becomes of its question
     is the Principal's to decide, and the user is asked, as a decision, only when it is theirs. The task itself
     stays in Work until it ends (§2.4), and the watchdog's alert for one that stalled or lost its process is an
@@ -149,7 +159,8 @@ The conversation with Chat, with everything that waits on the user in it, and th
   their last messages, or a goal's project folder (the `say` action's `device` and `folder`); the place chosen is kept
   for the next tab and the next start, and the `×` on the chip goes back to *Anywhere* in one click (decision D144).
   An `@` where a word begins opens a menu of goals, project folders, tasks, and vault notes, picked by the arrows and
-  Enter or Tab, closed by Escape; a goal or folder picked becomes the place when none is set. *Stop* stops what Chat is doing, asked twice.
+  Enter or Tab, closed by Escape; a goal or folder picked becomes the place only when none is set, so a device or
+  folder the user chose is never replaced by the hub's. *Stop* stops what Chat is doing, asked twice.
 
 ### 2.3 Traces (`/traces`, `/trace/:id`)
 
@@ -253,8 +264,14 @@ keeps the last numbers in view, dimmed, until its own arrive); the day's spend l
   sent work back, unchecked changes, and events dropped because the board fell behind.
 - **Outbox:** the notices waiting to reach the user (Telegram, mail) and how each went: where it was delivered,
   where it failed, and how many tries it took (`?tab=outbox`).
-- **Devices & Nodes:** each computer or browser linked to the hub, here or away and since when, its NyPi version, how
-  it is linked, and what it can do; join requests on top.
+- **全部设备** (the fleet Overview, decision D167, the default tab): the alerts standing now; today's estimated API
+  cost (auxiliary services such as reflection, Portrait, the observer, the guard, and compaction included), a link to
+  开销与缓存; WeChat ClawBot's binding (when unbound, a hint to run `nypi wechat-login` on the hub's computer); then each
+  computer or browser linked to the hub, here or away and since when, its NyPi version, how it is linked, its coding
+  agents with their model and thinking level, the tasks and schedules it runs, and what it can do. The Principal's and
+  Worker's executor orders link to their cards in Settings. A blocked task is cancelled in two presses (*取消任务*,
+  then *确认取消？*), through the board action against the record shown; *刷新* reads the overview and schedules
+  again.
 
 The System Map that was a sixth tab is gone (decision D151); `/system` and `?tab=system` open Health on its first.
 
@@ -262,13 +279,20 @@ The System Map that was a sixth tab is gone (decision D151); `/system` and `?tab
 
 Local harnesses lists agy, Codex and configured ACP agents with their binary, installation state and last dated protocol or account observation. An account refusal identifies quota exhaustion, rate limits or required sign-in. Opening Settings starts a local discovery session to read the model catalog. Discovery sends no inference prompt. A successful prompt provides evidence that an account has recovered.
 
+Each harness's card says how it is billed (*含内置直连与辅助 API* while the built-in loop is in the order, else
+*仅外部执行器*); executor order, model, and thinking level save through `setRunnerOrder`, `setRunnerModel`, and
+`setRunnerThinking`, and the toast says the outcome with from when it holds (a conflict reloads the card). A harness
+the configuration turned off is still listed in the order's choices, marked *（已在配置中停用）*, and a long observation
+is cut to a line with *展开*.
+
 Decision D106. *Models*: one card per part of Lucia, worded by the page from the slot the board names (decision
 D148): the planes by their own names (*Chat*, *Principal*, *Worker*), the rest by what they do (*Chat 查询*, chat's
 lookup; *反思*, the look back after a task; *Portrait*; *任务观察*, the observer; *审批审核员*, the approval
 reviewer). A Global Duty Review has no card: it runs on the Principal (decision D149). Each has what it does, the
 model it runs on now,
 and a choice of the models NyPi has a key for (those without one when asked, and the one chosen always), grouped by
-provider, with a thinking level beside where the part has one. A part that runs on another's model says so by that
+provider, with a thinking level beside where the part has one, worded in Chinese (关闭, 极低, 低, 中, 高, 超高, 最高) and
+marked *单独设定* or *默认继承*. A part that runs on another's model says so by that
 part's name (*与 Worker 相同*): Chat does until it is given a model of its own, which is a choice of a faster
 model and never what turns chat on (decision D152), so only the Worker's card can be the one that asks for a model.
 Saving a model says from when it holds, by the slot's own fact (`appliesFrom`): the
@@ -276,7 +300,8 @@ next turn, lookup, activation, task, or approval request, the next run of a part
 Principal on a coding agent, when NyPi's own loop next takes over. Every card has an address
 (`/settings#model-<slot>`) that opens the page on it and marks it; the notice that Chat has no model (on an empty
 conversation, and under a message nobody answered) links to the Chat card. *Prompts*: every prompt by its file
-(`chat.md`), with its description from the prompt book as one technical line in English, folded; open, it is an
+(`chat.md`), with what it is read for in Chinese (the prompt book's English description in its tooltip, and shown as
+it is for a prompt the page does not know), folded; open, it is an
 editor with Save, Undo changes, Show the built-in text, and, for one the user changed, Restore the default (asked
 twice). The page says that a change applies from the next turn, activation, or task, and that what is under way
 finishes as it began. Between them, *自主推进*: the Global
@@ -327,7 +352,7 @@ reads over every prompt token, cache writes included; decision D121), *Context*,
 said:
 
 - the views: 实时, 工作 (进行中, 目标, 定时任务), 大脑 (自省, 全局履职复盘, and 资产 beside the three kept names), 健康
-  (开销与缓存, 工具状况, 可靠性, 发件箱, 设备与节点, 系统图), and 设置; Trace's second tab is 原始事件;
+  (全部设备, 开销与缓存, 工具状况, 可靠性, 发件箱), and 设置; Trace's second tab is 原始事件;
 - what waits on the user: 待你处理; an approval: 审批; an alert: 警报; a join request: 设备加入; an activation: 激活;
 - the Global Duty Review: 全局履职复盘 (decisions D145, D149), as Brain's tab, a trace's origin, and an activation's
   kind too; why one ran (没有任务运行时, 任务运行期间的定时复盘, 手动发起) and what came of it (无需处理, 已处理,
@@ -339,6 +364,7 @@ said:
 - what began a trace: 你, 定时任务, Webhook, 全局履职复盘, 直接启动;
 - a task's evidence (decision D159): 核验记录 (系统独立采集) beside the worker's 执行报告 (由任务撰写); a cited step by
   what it did (命令, 写入, 编辑, 删除, 移动, 读取, 搜索, 请求, 其他), `✓ 268ms` or `✗ 失败`, and the filters 全部, 改动, 异常;
+- a thinking level: 关闭, 极低, 低, 中, 高, 超高, 最高 (`THINKING_LEVEL`);
 - Settings' cards: Chat, Chat 查询, Principal, Worker, 反思, Portrait, 任务观察, 审批审核员 (§2.6a);
 - the actions, which speak plainly to the person pressing them: 允许, 拒绝, 允许访问, 作为我的电脑接纳, 仅执行任务,
   忽略, 引导, 中断工具, 停止; and what came of one: 已允许, 已拒绝, 正在停止, 引导已发送, 已接纳 `<name>`, 已不在等待,
@@ -440,7 +466,12 @@ typed `Step` a task's process has too, `idle` when it ends; decision D148), `/ap
 screen opened in the middle of a turn shows it at once. Since D101 that is everything the turn wrote: `live` (and a
 task's `flight`) holds what it answers, the model, its reasoning, its reply, and its tool calls so far; the stream opens
 with the same and goes on with `planeDelta`, `planeTool`, and `planeEnd` events, each with a `seq`, so a page takes
-every piece once. Pieces are scrubbed as they stream (`StreamScrub`): a secret split between two never shows. A task's
+every piece once. Pieces are scrubbed as they stream (`StreamScrub`): a secret split between two never shows. The
+board sends them on two channels: the control channel (the home screen, chat, traces, activations, `plane` steps) and
+the flight channel (`planeDelta`, `planeTool`, `planeEnd`), so a burst of pieces never holds back a decision or the
+inbox. A stream opened with `flights=0` (a reader of the home screen alone, as NyPi.app's menu-bar stream) follows no
+flight at all. The page applies a frame's pieces in one store update, and a gap in a flight's `seq` makes it read
+the flight again. A task's
 pieces go only to a stream that watches its process. A benchmark run (`nypi eval`, also with `--three-planes`, decision D90)
 works in temporary homes of its own and never shows on the board.
 

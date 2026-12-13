@@ -4,7 +4,7 @@
 // sending its notices; in sight again, it is opened again as a viewer.
 import { useEffect, useRef } from "react";
 import { liveAddress, watchAttendance, type Surroundings } from "@/lib/attendance";
-import { useBoard } from "@/store";
+import { type Piece, useBoard } from "@/store";
 import { enc, get, hello } from "./client";
 import type { LiveEvent, Now, PlaneLive, TaskDetail } from "./types";
 
@@ -13,29 +13,63 @@ import type { LiveEvent, Now, PlaneLive, TaskDetail } from "./types";
 export const EVENTS = ["now", "task", "chat", "chatTurns", "activation", "plane", "planeDelta", "planeTool", "planeEnd", "traces"] as const satisfies readonly LiveEvent["event"][];
 
 /** Events that arrived since the last frame, taken in together: React draws once per frame, not
- * once per piece of a reply. */
+ * once per piece of a reply, and a run of pieces in a frame is one change of the store. */
 let queued: LiveEvent[] = [];
+let frame = 0;
+let timer = 0;
 let waiting = false;
 
 function enqueue(event: LiveEvent): void {
   queued.push(event);
   if (waiting) return;
   waiting = true;
-  let frame = 0;
-  let timer = 0;
-  const flush = () => {
-    if (!waiting) return;
-    waiting = false;
-    cancelAnimationFrame(frame);
-    window.clearTimeout(timer);
-    const events = queued;
-    queued = [];
-    for (const e of events) takeLive(e);
-  };
   // The next frame, or a timer if frames do not come: a hidden tab gets none, and a window that
   // is covered may get them only now and then while the page still counts as visible.
   if (!document.hidden) frame = requestAnimationFrame(flush);
   timer = window.setTimeout(flush, document.hidden ? 250 : 100);
+}
+
+function flush(): void {
+  if (!waiting) return;
+  const events = queued;
+  dropQueued();
+  takeLiveBatch(events);
+}
+
+/** Forget what waits for the next frame, and the frame and timer it waits on: the stream it came on
+ * is closed, or opened again (which sends every live slot whole). */
+function dropQueued(): void {
+  waiting = false;
+  queued = [];
+  if (frame) cancelAnimationFrame(frame);
+  window.clearTimeout(timer);
+  frame = 0;
+  timer = 0;
+}
+
+/** Whether a frame's flush is waiting (for tests). */
+export function flushPending(): boolean {
+  return waiting;
+}
+
+/** A frame's events into the store, in the order they came: each run of pieces (`planeDelta`,
+ * `planeTool`) as one change, every other event as itself between them. */
+export function takeLiveBatch(events: readonly LiveEvent[]): void {
+  let run: Piece[] = [];
+  const takeRun = () => {
+    if (!run.length) return;
+    useBoard.getState().takePieces(run);
+    run = [];
+  };
+  for (const event of events) {
+    if (event.event === "planeDelta") run.push({ kind: "delta", plane: event.plane, id: event.id, seq: event.seq, thinking: event.thinking, text: event.text });
+    else if (event.event === "planeTool") run.push({ kind: "tool", plane: event.plane, id: event.id, seq: event.seq, tool: event.tool });
+    else {
+      takeRun();
+      takeLive(event);
+    }
+  }
+  takeRun();
 }
 
 /** The reads under way that bring flights again whole, by what they read. */
@@ -164,7 +198,7 @@ export function openRootStream(around?: Surroundings): () => void {
       if (source !== opened) return;
       backoff = 1000;
       // Events queued before sleep belong to the old connection. The server now sends every live slot.
-      queued = [];
+      dropQueued();
       generation++;
       resyncing.clear();
       useBoard.getState().beginStream();
@@ -203,6 +237,8 @@ export function openRootStream(around?: Surroundings): () => void {
     window.clearTimeout(retry);
     source?.close();
     source = null;
+    // Nothing of a closed stream is taken in a frame later.
+    dropQueued();
   };
 }
 

@@ -7,23 +7,26 @@
 // visit to another view; the place also outlives the tab (decision D144: lib/stickyPlace.ts), and its
 // × goes back to "不限位置" in one click. An `@` where a word begins opens a menu of goals, project
 // folders, tasks, and vault notes (lib/mentions.ts): picking one puts a reference in the words, and a
-// goal or folder with a place on disk becomes the place when none is set. It is the first <textarea>
-// on the page, which NyPi.app's New Message focuses.
+// goal or folder with a place on disk becomes the place when neither a device nor a folder is set. A
+// draft addressed to a decision lets go of it once the decision closes, and a message the board
+// refused because its decision had closed comes back as words addressed to nothing (replyTarget.ts).
+// It is the first <textarea> on the page, which NyPi.app's New Message focuses.
 import clsx from "clsx";
 import { ArrowUp, Check, ChevronDown, CircleDot, FileText, FolderOpen, MapPin, Monitor, Paperclip, Square, Target, X, type LucideIcon } from "lucide-react";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { act } from "@/api/client";
-import type { UserAttachment } from "@/api/types";
+import type { ActionResult, UserAttachment } from "@/api/types";
 import { chatProcess } from "@/lib/derive";
 import { isComposing, isSendKey } from "@/lib/keys";
 import { useMedia } from "@/lib/media";
-import { type MentionItem, type MentionKind, type MentionToken, mentionAt, mentionItems, rankMentions, replaceMention } from "@/lib/mentions";
+import { type MentionItem, type MentionKind, type MentionToken, mentionAt, mentionItems, mentionPlace, rankMentions, replaceMention } from "@/lib/mentions";
 import { goalProjects, placeKey, placeLabel, recentSpots, sayAction } from "@/lib/places";
 import { loadDraft, pageStores, rememberPlace, saveDraft } from "@/lib/stickyPlace";
 import { attachmentUrl, shouldFold } from "@/lib/userAttachments";
 import { useBoard } from "@/store";
 import { Spinner, TwoStepButton } from "@/components/ui";
 import { ComposerFiles } from "./ComposerFiles";
+import { keptReplyTo, reattachedReplyTo } from "./replyTarget";
 import { isReady, useAttachments } from "./useAttachments";
 import { useVaultIndex } from "./useVaultIndex";
 
@@ -57,7 +60,8 @@ function Option({ on, onClick, children }: { on: boolean; onClick: () => void; c
 }
 
 export interface ComposerHandle {
-  /** Puts `text` in the box, the caret after it; with `keep`, after a draft already there. */
+  /** Puts `text` in the box, the caret after it; with `keep`, after a draft already there. Addressed
+   * to `replyTo` when given; with `keep` and none given, the draft keeps whatever it addressed. */
   fill(text: string, opts?: { keep?: boolean; replyTo?: string }): void;
   /** Sends `text` as the user's message, from the place set, as the send button does, leaving the
    * draft as it is (decision D144: a choice picked beneath a reply). False when it did not go: a
@@ -242,12 +246,28 @@ const NO_GOALS: never[] = [];
 
 export const Composer = forwardRef<
   ComposerHandle,
-  { onSent: (p: Pending) => void; onSettled: (id: number, status: Pending["status"] | null) => void; className?: string }
->(function Composer({ onSent, onSettled, className }, handle) {
+  {
+    onSent: (p: Pending) => void;
+    onSettled: (id: number, status: Pending["status"] | null) => void;
+    /** The decisions a draft may still address (`openReplyTargets`), null before the board's first
+     * snapshot. */
+    openDecisions?: ReadonlyMap<string, string> | null;
+    className?: string;
+  }
+>(function Composer({ onSent, onSettled, openDecisions = null, className }, handle) {
   const area = useRef<HTMLTextAreaElement>(null);
   const chip = useRef<HTMLButtonElement>(null);
   const [initial] = useState(() => loadDraft(STORES.session, STORES.local));
   const [replyTo, setReplyTo] = useState(initial.replyTo);
+  // The target as it is now, for a refusal that finishes after an await.
+  const replyNow = useRef(replyTo);
+  replyNow.current = replyTo;
+  // A decision answered, settled, or dismissed meanwhile is let go of (and so is the draft's saved
+  // target, below); not before the board's first snapshot says what is open.
+  useEffect(() => {
+    const kept = keptReplyTo(replyTo, openDecisions);
+    if (kept !== replyTo) setReplyTo(kept);
+  }, [replyTo, openDecisions]);
   const [text, setText] = useState(initial.text);
   // The words as they are now, for what finishes after an await.
   const latest = useRef(text);
@@ -343,9 +363,10 @@ export const Composer = forwardRef<
     if (!token) return;
     const next = replaceMention(latest.current, token, item.insert);
     setText(next.text);
-    if (item.spot && !folder.trim()) {
-      setDevice(item.spot.device);
-      setFolder(item.spot.folder);
+    const brought = mentionPlace(item.spot, device, folder);
+    if (brought) {
+      setDevice(brought.device);
+      setFolder(brought.folder);
     }
     setCaret(next.caret);
     window.setTimeout(() => {
@@ -355,8 +376,8 @@ export const Composer = forwardRef<
   };
 
   /** One message out: its waiting bubble at once, then the board's answer. `restore` puts back what
-   * a refused message took from the box. */
-  const deliver = async (said: string, attachments: UserAttachment[], target: string | undefined, restore: () => void): Promise<boolean> => {
+   * a refused message took from the box, given the board's answer when there was one. */
+  const deliver = async (said: string, attachments: UserAttachment[], target: string | undefined, restore: (refused: ActionResult | null) => void): Promise<boolean> => {
     if (sending.current) return false;
     sending.current = true;
     setBusy(true);
@@ -368,14 +389,14 @@ export const Composer = forwardRef<
       const result = await act(sayAction(said, attachments, device, folder, target), { quiet: true });
       if (!result.ok) {
         onSettled(id, null);
-        restore();
+        restore(result);
         return false;
       }
       onSettled(id, "sent");
       return true;
     } catch {
       onSettled(id, null);
-      restore();
+      restore(null);
       return false;
     } finally {
       sending.current = false;
@@ -385,7 +406,7 @@ export const Composer = forwardRef<
 
   useImperativeHandle(handle, () => ({
     fill(t: string, opts?: { keep?: boolean; replyTo?: string }) {
-      setReplyTo(opts?.replyTo);
+      if (opts?.replyTo !== undefined || !opts?.keep) setReplyTo(opts?.replyTo);
       const now = latest.current;
       const next = opts?.keep && now.trim() ? (t ? `${now.trimEnd()}\n${t}` : now) : t;
       setText(next);
@@ -400,9 +421,14 @@ export const Composer = forwardRef<
     say(t: string, target: string) {
       const said = t.trim();
       if (!said) return Promise.resolve(false);
-      // The words of a choice the board refused wait in the box, unless something is being written.
-      return deliver(said, [], target, () => {
-        if (!latest.current.trim()) { setReplyTo(target); setText(said); }
+      // The words of a choice the board refused wait in the box, unless something is being written
+      // or another decision was picked to answer meanwhile; addressed again only while their decision
+      // is still open.
+      return deliver(said, [], target, (refused) => {
+        const picked = replyNow.current;
+        if (latest.current.trim() || (picked && picked !== target)) return;
+        setReplyTo(reattachedReplyTo(target, refused?.outcome ?? null, { typed: false, picked }));
+        setText(said);
       });
     },
     attach(dropped: File[]) {
@@ -466,8 +492,11 @@ export const Composer = forwardRef<
     setText("");
     area.current?.focus();
     setReplyTo(undefined);
-    await deliver(said, attachments, replyTo, () => {
-      if (!latest.current.trim()) setReplyTo(replyTo);
+    await deliver(said, attachments, replyTo, (refused) => {
+      // A decision that closed meanwhile is not addressed again: the words wait as a message of
+      // the user's own, to send as they are. One picked in the box meanwhile stays addressed.
+      const typed = !!latest.current.trim();
+      setReplyTo((picked) => reattachedReplyTo(replyTo, refused?.outcome ?? null, { typed, picked }));
       // The words and files go back into the box, unless something new was typed or attached meanwhile.
       setText((now) => (now.trim() ? now : said));
       files.restore(sent);

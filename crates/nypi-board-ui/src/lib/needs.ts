@@ -59,10 +59,15 @@ export function waitingDecisions(inbox: readonly InboxItem[], settled: ReadonlyS
   return waiting;
 }
 
-/** Where each kind stands at the tail, top to bottom: what can wait for a glance first, and what
- * somebody is waiting on (a paused tool call, a person at another screen) nearest the box the user
- * talks in. */
-const TAIL_ORDER: Record<TailNeed["kind"], number> = { alert: 0, approval: 1, join: 2 };
+/** Where each kind stands at the tail, top to bottom, in two tiers: first what somebody is waiting
+ * on the user to decide (a paused tool call, a person at another screen), then the routine alerts
+ * that can wait for a glance. The order drawn is the order the top bar's capsule leads through. */
+export const TAIL_ORDER: Record<TailNeed["kind"], number> = { approval: 0, join: 1, alert: 2 };
+
+/** The tier a tail entity is drawn in: what the user must decide, or a routine alert. */
+export function tailTier(kind: TailNeed["kind"]): "decide" | "routine" {
+  return kind === "alert" ? "routine" : "decide";
+}
 
 /** The entities of the conversation's tail, in the order they are drawn; items of a kind keep the
  * inbox's order. */

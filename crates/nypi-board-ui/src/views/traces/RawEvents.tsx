@@ -1,10 +1,12 @@
 // Raw Events: the audit's own record, newest first (what `/activity` was): tasks with how they
 // ended, alerts, approvals, schedules that fired, reflections, and what the user did. Its kind,
-// words, and window live in the address (`kind`, `eq`, `ehours`), beside the Traces tab's own.
+// words, and window live in the address (`kind`, `eq`, `ehours`), beside the Traces tab's own. Its
+// rows are laid out once per answer (`eventRows`: each its key, from what it is, and whether a day's
+// heading goes above it) and drawn a part at a time, so a long window opens at once.
 import { useProgressive } from "@/lib/useProgressive";
 import clsx from "clsx";
 import { Search, ScrollText } from "lucide-react";
-import { Fragment } from "react";
+import { Fragment, useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { ActivityKind, ActivityRow } from "@/api/types";
 import { clock, dayLabel } from "@/lib/format";
@@ -18,6 +20,35 @@ const KINDS: [string, string][] = [["", "全部"], ...Object.entries(ACTIVITY_KI
 
 const DOT: Record<ActivityKind, string> = { task: "bg-worker", alert: "bg-err", approval: "bg-spark", trigger: "bg-principal", reflection: "bg-accent", board: "bg-ink-3" };
 
+/** A row as the list draws it: a key from what it is (its time, kind, what happened, its task and
+ * agent, then its count among rows of the same, counted from the oldest so a new row on top moves no
+ * other's key), and the day's heading above it when it is the day's first. */
+export interface EventRow {
+  key: string;
+  row: ActivityRow;
+  day: string;
+  head: boolean;
+}
+
+export function eventRows(rows: readonly ActivityRow[], now = Date.now()): EventRow[] {
+  const seen = new Map<string, number>();
+  const keys = new Array<string>(rows.length);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    const base = [r.at, r.kind, r.what.kind, r.task?.id ?? "", r.agent].join("|");
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    keys[i] = n ? `${base}#${n}` : base;
+  }
+  let lastDay = "";
+  return rows.map((row, i) => {
+    const day = dayLabel(row.at, now);
+    const head = day !== lastDay;
+    lastDay = day;
+    return { key: keys[i], row, day, head };
+  });
+}
+
 export function RawEvents() {
   const [params, setParams] = useSearchParams();
   const kind = params.get("kind") ?? "";
@@ -27,8 +58,9 @@ export function RawEvents() {
   const set = (key: string, value: string) => setParams(withParam(params, key, value), { replace: true });
 
   const { data, error, stale, reload } = useApi<ActivityRow[]>(`/api/activity?hours=${hours}&kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`, 15_000, { keep: true });
-  const drawn = useProgressive(data?.length ?? 0);
-  let lastDay = "";
+  const rows = useMemo(() => eventRows(data ?? []), [data]);
+  // A new filter draws its rows afresh, a few at a time, not hundreds in one frame.
+  const drawn = useProgressive(rows.length, 0, 40, 30, `${kind}|${hours}|${q}`);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="max-w-[1000px] px-6 pb-16 pt-6 md:px-10">
@@ -63,12 +95,9 @@ export function RawEvents() {
           <>
             {error && <div className="mb-2"><ErrorNote stale error={error} onRetry={reload} /></div>}
             <ol className={clsx("rounded-lg border bg-raised shadow-soft transition-opacity duration-200", stale && "opacity-60")} aria-busy={stale || undefined}>
-              {data.slice(0, drawn).map((row, i) => {
-                const day = dayLabel(row.at);
-                const head = day !== lastDay;
-                lastDay = day;
+              {rows.slice(0, drawn).map(({ key, row, day, head }) => {
                 return (
-                  <Fragment key={i}>
+                  <Fragment key={key}>
                     {head && <li className="sticky top-0 z-[1] border-b bg-raised px-5 py-2 text-2xs font-medium text-ink-3 first:rounded-t-lg">{day}</li>}
                     <li className="cv-auto grid grid-cols-[52px_1fr] gap-3 border-b px-5 py-3 last:border-b-0">
                       <span className="num pt-px text-xs text-ink-3">{clock(row.at)}</span>

@@ -21,7 +21,7 @@ import { useSearchParams } from "react-router-dom";
 import type { ChatTurn, InboxItem, TraceList, TraceSummary, UserAttachment } from "@/api/types";
 import { hoursBack } from "@/lib/traceIndex";
 import { isFollowUp, tracesShownOnce } from "@/lib/attachments";
-import { type Decision, decisions } from "@/lib/decisions";
+import { acceptingDecisions, type Decision, decisions } from "@/lib/decisions";
 import { isFlying } from "@/lib/flight";
 import { dayLabel } from "@/lib/format";
 import { linkedNeed, needOrder, nextNeed, settledNeeds, tailNeeds, turnAnchor, type Visit, waitingDecisions } from "@/lib/needs";
@@ -32,6 +32,7 @@ import { useBoard } from "@/store";
 import { ErrorNote, Skeleton } from "@/components/ui";
 import { Composer, type ComposerHandle, type Pending } from "./Composer";
 import { choiceSender, type Decide, DecideProvider } from "./decide";
+import { openReplyTargets } from "./replyTarget";
 import { DismissedProvider } from "./dismiss";
 import { FollowProvider } from "./follow";
 import { Lightbox, LightboxProvider, type Shown } from "./Lightbox";
@@ -47,7 +48,7 @@ const LIT_MS = 2600;
 /** The settled conversation: drawn again only when a turn, the traces (`rev`), the highlight (`lit`,
  * an entity's DOM id), or what waits changes, and then each turn only when its own trace's summary,
  * its decision's standing, or its place in what waits is another. */
-const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided, waiting }: {
+const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided, waiting, accepting }: {
   turns: ChatTurn[];
   byTurn: Map<string, TraceSummary>;
   rev: number;
@@ -55,6 +56,9 @@ const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided, wait
   decided: Map<string, Decision>;
   /** The turns that wait on the user, each with its key in the inbox (decision D146). */
   waiting: ReadonlyMap<string, string>;
+  /** The decisions whose answer is on its way or not yet finished (`受理中`), and the user turns
+   * that carry such an answer. */
+  accepting: ReadonlySet<string>;
 }) {
   // A reply and the lookup that follows it are one exchange: one trace card, on the lookup.
   // `byTurn` changes in place; `rev` counts its changes.
@@ -85,6 +89,7 @@ const TurnList = memo(function TurnList({ turns, byTurn, rev, lit, decided, wait
               answeredLater={isFollowUp(turns, i + 1)}
               decision={decided.get(turn.turnId)}
               waiting={waiting.get(turn.turnId)}
+              accepting={accepting.has(turn.turnId)}
             />
           </Fragment>
         );
@@ -224,6 +229,12 @@ export function LiveView() {
     if (settled !== held) setSettledNeeds(settled);
   }, [settled, held, setSettledNeeds]);
   const waiting = useMemo(() => waitingDecisions(inbox, settled), [inbox, settled]);
+  // What a draft in the box may still address: the record and confirmed dismissals only, so a send
+  // the board refuses puts its target back (replyTarget.ts); nothing is known before `now`.
+  const openDecisions = useMemo(() => openReplyTargets(hasNow ? inbox : null, turns, dismissed), [hasNow, inbox, turns, dismissed]);
+  // The answers still being taken in: a message on its way, or a recorded one not yet finished
+  // whose decision is still open (a decision dismissed or closed takes its 受理中 with it).
+  const accepting = useMemo(() => acceptingDecisions(turns, pending, openDecisions), [turns, pending, openDecisions]);
   const tail = useMemo(() => tailNeeds(inbox, settled), [inbox, settled]);
   const order = useMemo(() => needOrder(turns, waiting, tail), [turns, waiting, tail]);
 
@@ -270,7 +281,8 @@ export function LiveView() {
   // A choice picked goes out through the composer; one at a time, so a double click sends once.
   const [sendingChoice, setSendingChoice] = useState<string | null>(null);
   const [pickChoice] = useState(() => choiceSender((reply, turnId) => composer.current?.say(reply, turnId) ?? Promise.resolve(false), setSendingChoice));
-  const editChoice = useCallback((reply: string, turnId: string) => composer.current?.fill(reply, { keep: true, replyTo: turnId }), []);
+  // A settled decision's chip gives no turn: its words go in as the user's own, addressed to nothing.
+  const editChoice = useCallback((reply: string, turnId?: string) => composer.current?.fill(reply, turnId ? { keep: true, replyTo: turnId } : { keep: true }), []);
   const decide = useMemo<Decide>(() => ({ pick: pickChoice, edit: editChoice, sending: sendingChoice }), [pickChoice, editChoice, sendingChoice]);
   const fillComposer = useCallback((text: string) => composer.current?.fill(text), []);
 
@@ -501,7 +513,7 @@ export function LiveView() {
                   </button>
                 )}
             </div>
-            <Composer ref={composer} onSent={onSent} onSettled={onSettled} />
+            <Composer ref={composer} onSent={onSent} onSettled={onSettled} openDecisions={openDecisions} />
           </div>
         </div>
         <div
@@ -533,7 +545,7 @@ export function LiveView() {
                       {turns.length >= 200 && drawn >= turns.length && <p className="text-center text-xs text-ink-3">更早的对话在 Trace 中。</p>}
                       <FollowProvider value={follow}>
                         <DecideProvider value={decide}>
-                          <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} decided={decided} waiting={waiting} />
+                          <TurnList turns={shownTurns} byTurn={byTurn} rev={traceRev} lit={lit} decided={decided} waiting={waiting} accepting={accepting} />
                         </DecideProvider>
                         <Tail pending={pending} />
                       </FollowProvider>

@@ -65,14 +65,58 @@ export function taskIdsIn(text: string): string[] {
 }
 
 /**
- * Of the tasks a turn may be citing, the one it most likely means: the first whose report cites
- * `ref`, else the first that has the step at all, else the first.
+ * Of the tasks a turn may be citing, the one it most likely means: the first whose 核验记录 verified
+ * `ref` (a fast-lane task writes no `report.md`, so only its verified refs say it cited the step),
+ * else the first whose report cites it, else the first that has the step at all, else the first.
  */
-export function pickCitedTask<T extends { steps: StoryStep[]; report?: string | null }>(tasks: T[], ref: string): T | null {
+export function pickCitedTask<T extends { steps: StoryStep[]; report?: string | null; verifiedRefs?: readonly string[] }>(tasks: readonly T[], ref: string): T | null {
   return (
+    tasks.find((t) => t.verifiedRefs?.includes(ref)) ??
     tasks.find((t) => (t.report ?? "").includes(`[${ref}]`)) ??
     tasks.find((t) => citedStep(t.steps, ref) !== null) ??
     tasks[0] ??
     null
   );
+}
+
+/** Whether a task surely is the one `ref` cites: its evidence verified it. Only that outranks every
+ * other task in `pickCitedTask`; a report that names `ref` (or a step at that place) may yet be
+ * passed over for a later task whose evidence verified it, so the search goes on past it. */
+export function citesSurely(task: { verifiedRefs?: readonly string[] }, ref: string): boolean {
+  return !!task.verifiedRefs?.includes(ref);
+}
+
+/** The most tasks a reply's citations are looked for in (the pool's own limit), and how many are read
+ * at a time: a reply about one task reads one, and a reply about many never sends them all at once. */
+export const CITE_TASKS_MAX = 32;
+export const CITE_TASKS_BATCH = 6;
+
+/** The tasks a turn tells of by itself, without a read: its stimulus's `taskIds` (decision D114),
+ * each once, in order. */
+export function stimulusTaskIds(turn: { stimulus: { taskIds: readonly string[] } | null }): string[] {
+  return [...new Set(turn.stimulus?.taskIds ?? [])];
+}
+
+/** Reads the tasks of `ids` (at most `CITE_TASKS_MAX`) into `loaded`, `CITE_TASKS_BATCH` at a time,
+ * until one surely cites `ref` (`citesSurely`) or none are left; a task that does not read is kept as `null`, so it
+ * is not read again. Already loaded ids are skipped, so asking again for another `ref` only reads on. */
+export async function loadCitedTasks<T extends { verifiedRefs?: readonly string[] }>(
+  ids: readonly string[],
+  ref: string,
+  read: (id: string) => Promise<T | null>,
+  loaded: Map<string, T | null>,
+  aborted: () => boolean = () => false,
+): Promise<void> {
+  const wanted = ids.slice(0, CITE_TASKS_MAX);
+  const found = () => wanted.some((id) => {
+    const task = loaded.get(id);
+    return !!task && citesSurely(task, ref);
+  });
+  while (!found() && !aborted()) {
+    const next = wanted.filter((id) => !loaded.has(id)).slice(0, CITE_TASKS_BATCH);
+    if (!next.length) return;
+    const tasks = await Promise.all(next.map((id) => read(id).catch(() => null)));
+    if (aborted()) return;
+    next.forEach((id, i) => loaded.set(id, tasks[i]));
+  }
 }

@@ -5,9 +5,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
-import type { Action, GlobalReviewSetting, HarnessModels, ModelSetting, Outcome, SettingsView } from "@/api/types";
+import { readFileSync } from "node:fs";
+import type { Action, ActionResult, GlobalReviewSetting, HarnessModels, ModelSetting, Outcome, PromptSetting, SettingsView } from "@/api/types";
 import { modelCardHref } from "@/lib/routes";
-import { RunnerCard } from "./RunnerCard";
+import { PROMPT_READS, THINKING_LEVEL, outcomeWords, thinkingLabel } from "@/lib/words";
+import { APPLIES, RunnerCard, saveRunner, shortDetail } from "./RunnerCard";
 import { Prompt, ModelSlot } from "./SettingsView";
 import { AutonomySection, cadenceLine, saveReview, standingLine } from "./Autonomy";
 
@@ -117,28 +119,30 @@ describe("an executor's thinking level", () => {
 
   it("offers what a harness advertises, NyPi's own levels offline, and keeps a saved level outside them", () => {
     const html = drawCard("worker", { codex: null }, { codex: "max", agy: "medium" });
-    expect(options(html, "codex 思考强度")).toEqual([":执行器默认", "max:max（已配置）*", "low:low", "xhigh:xhigh"]);
-    expect(options(html, "agy 思考强度")).toEqual([":执行器默认", "off:off", "low:low", "medium:medium*", "high:high", "xhigh:xhigh", "max:max"]);
+    // Worded on the page, sent as the identifiers (each option's value).
+    expect(options(html, "codex 思考强度")).toEqual([":执行器默认", "max:最高（已配置）*", "low:低", "xhigh:超高"]);
+    expect(options(html, "agy 思考强度")).toEqual([":执行器默认", "off:关闭", "low:低", "medium:中*", "high:高", "xhigh:超高", "max:最高"]);
     // Native's level is the Worker slot's own, with no harness default to fall back to.
-    expect(options(html, "NyPi 内置循环 思考强度")[0]).toBe("off:off");
-    expect(options(html, "NyPi 内置循环 思考强度")).toContain("medium:medium*");
+    expect(options(html, "NyPi 内置循环 思考强度")[0]).toBe("off:关闭");
+    expect(options(html, "NyPi 内置循环 思考强度")).toContain("medium:中*");
   });
 
   it("falls back to the Principal's own level, named, where a harness has none", () => {
     const html = drawCard("principal", { codex: null }, { codex: null, agy: "low" });
-    expect(options(html, "codex 思考强度")[0]).toBe(":与内置循环相同（high）*");
-    expect(options(html, "agy 思考强度")).toContain("low:low*");
+    expect(options(html, "codex 思考强度")[0]).toBe(":与内置循环相同（高）*");
+    expect(options(html, "agy 思考强度")).toContain("low:低*");
   });
 
   it("says when the chosen model's id fixes the level", () => {
-    expect(drawCard("principal", { codex: "model-c-xhigh" }, { codex: "low" })).toContain("模型 ID 已固定 xhigh，此项暂不生效");
+    // The model id names the identifier, so the notice says it beside the word.
+    expect(drawCard("principal", { codex: "model-c-xhigh" }, { codex: "low" })).toContain("模型 ID 已固定 超高（xhigh），此项暂不生效");
     expect(drawCard("principal", { codex: "model-c" }, { codex: "low" })).not.toContain("已固定");
   });
 
   it("has no plane-wide level below the rows", () => {
     const html = drawCard("worker", {}, {});
     expect(html).not.toContain("内置循环思考强度");
-    expect(html.match(/思考强度<\/span>/g)).toHaveLength(3);
+    expect(html.match(/思考强度<span/g)).toHaveLength(3);
   });
 });
 
@@ -213,5 +217,140 @@ describe("the Global Duty Review card", () => {
       { action: "setGlobalReview", enabled: true },
       { action: "setGlobalReview", enabled: true },
     ]);
+  });
+});
+
+// DESIGN-3: thinking levels in the page's words, sent as their identifiers (decision D219).
+describe("a thinking level's words", () => {
+  const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  it("has a Chinese word for each of NyPi's seven levels, and shows any other as the harness names it", () => {
+    expect(Object.keys(THINKING_LEVEL).sort()).toEqual([...LEVELS].sort());
+    for (const level of LEVELS) {
+      expect(thinkingLabel(level)).toBe(THINKING_LEVEL[level]);
+      expect(thinkingLabel(level)).toMatch(/[\u4e00-\u9fff]/);
+    }
+    expect(new Set(LEVELS.map(thinkingLabel)).size).toBe(LEVELS.length);
+    expect(thinkingLabel("ultra")).toBe("ultra");
+    expect(thinkingLabel("toString")).toBe("toString");
+    expect(outcomeWords({ code: "thinkingSaved", slot: "principal", level: "high" })).toBe("Principal 的思考强度改为 高");
+  });
+
+  it("keeps every option's value the identifier the actions send, in a slot's card and an executor's row", () => {
+    const setting: ModelSetting = { slot: "observer", key: "observer.model", fallback: "work", appliesFrom: "task", thinkingKey: "observer.thinking", thinking: "xhigh" };
+    const slot = renderToStaticMarkup(createElement(ModelSlot, { setting, catalog: view.catalog, levels: [...LEVELS], all: false, reload: () => {} }));
+    for (const level of LEVELS) expect(slot).toContain(`<option value="${level}"${level === "xhigh" ? ' selected=""' : ""}>${THINKING_LEVEL[level]}</option>`);
+    const runner = renderToStaticMarkup(createElement(RunnerCard, {
+      role: "worker", setting: { slot: "work", key: "defaultModel", appliesFrom: "task", thinkingKey: "defaultThinking", thinking: "minimal" },
+      config: { order: ["codex"], models: {}, thinking: { codex: "max" } },
+      probe: { data: null, error: null, stale: false, loading: false, reload: () => {}, set: () => {} },
+      catalog: view.catalog, levels: [...LEVELS], all: false, loading: false, harnesses: [], reload: () => {}, lit: false,
+    }));
+    for (const level of LEVELS) expect(runner).toContain(`<option value="${level}"`);
+    expect(runner).toContain('<option value="max" selected="">最高</option>');
+  });
+
+  it("says whether a level is set on its own or inherited, on a slot's card and on each executor's row", () => {
+    const own: ModelSetting = { slot: "observer", key: "observer.model", appliesFrom: "task", thinkingKey: "observer.thinking", thinking: "low" };
+    const ownCard = renderToStaticMarkup(createElement(ModelSlot, { setting: own, catalog: view.catalog, levels: view.levels, all: false, reload: () => {} }));
+    expect(ownCard).toContain("单独设定");
+    expect(ownCard).not.toContain("默认继承");
+    const inherited = renderToStaticMarkup(createElement(ModelSlot, { setting: { ...own, thinking: undefined }, catalog: view.catalog, levels: view.levels, all: false, reload: () => {} }));
+    expect(inherited).toContain("默认继承");
+    expect(inherited).not.toContain("单独设定");
+    const rows = renderToStaticMarkup(createElement(RunnerCard, {
+      role: "principal", setting: { slot: "principal", key: "principal.model", fallback: "work", appliesFrom: "activation", thinkingKey: "principal.thinking", thinking: "high" },
+      config: { order: ["codex", "agy"], models: {}, thinking: { codex: "low", agy: null } },
+      probe: { data: null, error: null, stale: false, loading: false, reload: () => {}, set: () => {} },
+      catalog: view.catalog, levels: view.levels, all: false, loading: false, harnesses: [], reload: () => {}, lit: false,
+    }));
+    const row = (name: string) => rows.slice(rows.indexOf(`<strong class="text-sm">${name}</strong>`)).split("</li>")[0];
+    expect(row("codex")).toContain("单独设定");
+    expect(row("agy")).toContain("默认继承");
+  });
+});
+
+// DESIGN-2: what an executor order bills, its saves, a harness turned off, and a long diagnostic.
+describe("an executor card's boundaries and answers", () => {
+  const drawOrder = (order: string[], extra: Partial<Parameters<typeof RunnerCard>[0]> = {}) => renderToStaticMarkup(createElement(RunnerCard, {
+    role: "worker", setting: { slot: "work", key: "defaultModel", appliesFrom: "task" },
+    config: { order, models: {}, thinking: {} },
+    probe: { data: null, error: null, stale: false, loading: false, reload: () => {}, set: () => {} },
+    catalog: view.catalog, levels: view.levels, all: false, loading: false, harnesses: [], reload: () => {}, lit: false, ...extra,
+  }));
+
+  it("says whether the order bills NyPi's direct API and its auxiliary services, or only the harnesses' accounts", () => {
+    expect(drawOrder(["codex", "agy"])).toContain(">仅外部执行器</span>");
+    expect(drawOrder(["codex", "native"])).toContain(">含内置直连与辅助 API</span>");
+  });
+
+  it("says why a harness turned off in the configuration cannot be added", () => {
+    const html = drawOrder(["native"], {
+      config: { order: ["native"], models: { codex: null, agy: null }, thinking: {} },
+      harnesses: [{ name: "codex", binary: "codex", readiness: "disabled" }, { name: "agy", binary: "agy", readiness: "installed" }],
+    });
+    expect(html).toContain('<option value="codex" disabled="">codex（已在配置中停用）</option>');
+    expect(html).toContain('<option value="agy">agy</option>');
+  });
+
+  it("cuts a long or many-lined diagnostic, with 展开 to read it whole, and leaves a short one whole", () => {
+    expect(shortDetail("signed out")).toBeNull();
+    const long = `error: ${"x".repeat(200)}`;
+    expect(shortDetail(long)).toBe(`${long.slice(0, 140)}…`);
+    expect(shortDetail("first line\nsecond line")).toBe("first line…");
+    const html = drawOrder(["codex"], {
+      probe: { data: { agents: { codex: { state: "unavailable", detail: long } } }, error: null, stale: false, loading: false, reload: () => {}, set: () => {} },
+    });
+    expect(html).toContain(`<p class="break-words [overflow-wrap:anywhere]" lang="en">${long.slice(0, 140)}…</p>`);
+    expect(html).not.toContain(long);
+    expect(html).toContain('aria-expanded="false">展开</button>');
+  });
+
+  it("says a taken save and from when it holds, and reads the order again after its own save or another page's", async () => {
+    const run = async (result: ActionResult) => {
+      const toasts: string[] = [];
+      let reloads = 0;
+      const sent: unknown[] = [];
+      const ok = await saveRunner({ action: "setRunnerOrder", role: "worker", expectedOrder: ["codex"], order: ["agy"] }, "worker", () => (reloads += 1),
+        async (action, opts) => {
+          sent.push([action, opts]);
+          return result;
+        }, (_, text) => toasts.push(text));
+      return { ok, toasts, reloads, sent };
+    };
+    const saved = await run({ ok: true, outcome: { code: "executorSaved" }, detail: "" });
+    expect(saved).toMatchObject({ ok: true, toasts: [`已保存执行器设置 · ${APPLIES.worker}`], reloads: 1 });
+    // Quiet: a refusal is the board's own toast (`act`), so it is never said twice.
+    expect(saved.sent).toEqual([[{ action: "setRunnerOrder", role: "worker", expectedOrder: ["codex"], order: ["agy"] }, { quiet: true }]]);
+    const overtaken = await run({ ok: false, outcome: { code: "runnerOrderChanged" }, detail: "" });
+    expect(overtaken).toMatchObject({ ok: false, toasts: [], reloads: 1 });
+    expect(outcomeWords({ code: "runnerOrderChanged" })).toContain("另一个页面已更改执行器顺序");
+    const refused = await run({ ok: false, outcome: { code: "invalidRunnerOrder" }, detail: "" });
+    expect(refused).toMatchObject({ ok: false, toasts: [], reloads: 0 });
+  });
+});
+
+// DESIGN-3: what reads each prompt, in a short Chinese line where the page has one.
+describe("a prompt's description in the page's words", () => {
+  /** Every `reads` of the prompt book (nypi-core/src/prompt_book.rs), with Rust's line continuations
+   * joined as the compiler joins them. */
+  const book = readFileSync(new URL("../../../../nypi-core/src/prompt_book.rs", import.meta.url), "utf8");
+  const reads = [...book.matchAll(/reads:\s*"((?:[^"\\]|\\[\s\S])*)"/g)].map((m) => m[1].replace(/\\\n\s*/g, "").replace(/\\"/g, '"'));
+
+  it("has a line for every prompt the book describes, and none for a description it no longer has", () => {
+    expect(reads.length).toBeGreaterThanOrEqual(50);
+    for (const r of reads) expect(PROMPT_READS[r], r).toMatch(/[\u4e00-\u9fff]/);
+    expect(Object.keys(PROMPT_READS).sort()).toEqual([...new Set(reads)].sort());
+  });
+
+  const row = (prompt: PromptSetting, open: boolean) => renderToStaticMarkup(createElement(Prompt, { prompt, open, onToggle: () => {}, reload: () => {}, onDirty: () => {} }));
+  it("shows a known description in Chinese, keeping the English as the line's title", () => {
+    const known: PromptSetting = { ...view.prompts[0], reads: reads[0] };
+    const html = row(known, true);
+    expect(html).toContain(`<p class="text-xs text-ink-3" title="${reads[0].replace(/'/g, "&#x27;")}">${PROMPT_READS[reads[0]]}</p>`);
+    expect(row(known, false)).toContain(PROMPT_READS[reads[0]]);
+  });
+  it("shows an unknown description as it is, in English", () => {
+    const unknown: PromptSetting = { ...view.prompts[0], reads: "Read by a part this page does not know yet." };
+    expect(row(unknown, true)).toContain('<p class="text-xs text-ink-3" lang="en">Read by a part this page does not know yet.</p>');
   });
 });

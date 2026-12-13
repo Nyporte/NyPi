@@ -157,3 +157,11 @@ export function rankMentions(items: readonly MentionItem[], query: string, limit
   scored.sort((a, b) => a.score - b.score || KIND_ORDER[a.item.kind] - KIND_ORDER[b.item.kind] || a.index - b.index);
   return scored.slice(0, limit).map((s) => s.item);
 }
+
+/** The place a picked mention brings: its `spot`, only while the user has set neither a device nor a
+ * folder. A device chosen by hand (`vps`, no folder yet) is the user's, and a mention of a folder on
+ * the hub never takes it away; null when the place stays as it is. */
+export function mentionPlace(spot: Focus | undefined, device: string | null, folder: string): Focus | null {
+  if (!spot || device || folder.trim()) return null;
+  return spot;
+}

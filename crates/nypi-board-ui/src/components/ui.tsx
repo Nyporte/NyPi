@@ -1,8 +1,9 @@
 // The small parts every view is built from: buttons that know they are busy, the two-step button,
-// URL-driven tabs, designed empty states, skeletons, tags, meters, and the copy button.
+// URL-driven tabs, designed empty states, skeletons, tags, meters, the copy button, and the room a
+// windowed list keeps for the rows it does not draw.
 import clsx from "clsx";
 import { Check, Copy } from "lucide-react";
-import { forwardRef, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { forwardRef, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import type { Plane } from "@/api/types";
 import { useBoard } from "@/store";
@@ -56,6 +57,23 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   );
 });
 
+/** What a press of a two-step button does: the first arms it, the second (while armed) confirms and
+ * disarms it. */
+export function twoStepPress(armed: boolean): { armed: boolean; confirm: boolean } {
+  return armed ? { armed: false, confirm: true } : { armed: true, confirm: false };
+}
+
+/** Room a windowed list keeps for the rows it does not draw (lib/windowing.ts). Its height is set on
+ * the element itself, never written into the markup. */
+export function RowGap({ px, as: Tag = "div" }: { px: number; as?: "div" | "li" }) {
+  const ref = useRef<HTMLDivElement & HTMLLIElement>(null);
+  useLayoutEffect(() => {
+    if (ref.current) ref.current.style.height = `${px}px`;
+  }, [px]);
+  if (px <= 0) return null;
+  return <Tag ref={ref} aria-hidden className="pointer-events-none" />;
+}
+
 /** A button that asks once more (Stop, Restore default): armed for four seconds, or until Escape. */
 export function TwoStepButton({ onConfirm, children, armedLabel, size = "md", className, disabled, icon }: {
   onConfirm: () => unknown;
@@ -84,12 +102,9 @@ export function TwoStepButton({ onConfirm, children, armedLabel, size = "md", cl
       className={clsx(armed && "btn-armed", className)}
       disabled={disabled}
       onClick={() => {
-        if (!armed) {
-          setArmed(true);
-          return;
-        }
-        setArmed(false);
-        return onConfirm();
+        const press = twoStepPress(armed);
+        setArmed(press.armed);
+        if (press.confirm) return onConfirm();
       }}
     >
       {icon}

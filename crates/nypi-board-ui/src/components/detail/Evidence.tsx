@@ -3,32 +3,66 @@
 // and a citation that matches nothing is amber. The report is Markdown throughout, its citations
 // marks drawn inside it. Each cited step comes typed from the board and is drawn as one line (what
 // it did, its call in a line, how it went), opened in place for what it was given and what came
-// back: nothing here is parsed out of the text the Principal reads.
+// back: nothing here is parsed out of the text the Principal reads. Which `[tN]` is pointed at is kept
+// outside React's state (`hoverStore`): pointing at one draws again only the marks and rows of that
+// `[tN]` and of the one before, never the report's Markdown or the rest of the list.
 import clsx from "clsx";
 import { ChevronRight, ShieldCheck, TriangleAlert } from "lucide-react";
-import { createContext, useContext, useMemo, useState } from "react";
+import { createContext, useContext, useMemo, useState, useSyncExternalStore } from "react";
 import type { EvidenceAction, EvidenceEntry, EvidenceManifest } from "@/api/types";
 import { duration } from "@/lib/format";
 import { EVIDENCE, EVIDENCE_ACTION, EVIDENCE_SOURCE, REPORT, REPORT_SOURCE } from "@/lib/words";
 import { Markdown } from "../Markdown";
 
-/** What a citation mark needs of the page: which one is lit, and how each was matched. Given by
- * context, so lighting one draws the marks again and never the Markdown around them. */
+/** Which `[tN]` is pointed at, held outside React: each mark and row asks only whether it is the one
+ * (`useLit`), so a change draws again only those whose answer changed. */
+export interface HoverStore {
+  get(): string | null;
+  set(id: string | null): void;
+  subscribe(listener: () => void): () => void;
+}
+
+export function hoverStore(): HoverStore {
+  let current: string | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set(id) {
+      if (id === current) return;
+      current = id;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+/** What a citation mark needs of the page: where the pointed-at `[tN]` is kept, and how each was
+ * matched. The same object for an Evidence's life while its refs do not change, so pointing at a
+ * mark never draws the Markdown around it. */
 interface RefLight {
-  hover: string | null;
-  setHover: (id: string | null) => void;
+  hover: HoverStore;
   verified: ReadonlySet<string>;
   unknown: ReadonlySet<string>;
 }
 
-const RefLightContext = createContext<RefLight>({ hover: null, setHover: () => {}, verified: new Set(), unknown: new Set() });
+const RefLightContext = createContext<RefLight>({ hover: hoverStore(), verified: new Set(), unknown: new Set() });
+
+/** Whether `id` is the `[tN]` pointed at; nothing is pointed at in a page drawn on the server. */
+function useLit(id: string): boolean {
+  const { hover } = useContext(RefLightContext);
+  return useSyncExternalStore(hover.subscribe, () => hover.get() === id, () => false);
+}
 
 /** A `[tN]` mark wherever it stands, inline in the report (as `Markdown` draws it: one component
  * for the page's life) or at the head of a row, where it never shrinks, so a long line beside it can
  * only wrap or be cut, never run over it. */
 function LitRef({ id }: { id: string }) {
-  const { hover, setHover, verified, unknown } = useContext(RefLightContext);
-  return <Ref id={id} active={hover === id} onHover={setHover} verified={verified.has(id)} unknown={unknown.has(id)} />;
+  const { hover, verified, unknown } = useContext(RefLightContext);
+  const active = useLit(id);
+  return <Ref id={id} active={active} onHover={hover.set} verified={verified.has(id)} unknown={unknown.has(id)} />;
 }
 
 function Ref({ id, active, onHover, verified, unknown }: { id: string; active: boolean; onHover: (id: string | null) => void; verified: boolean; unknown: boolean }) {
@@ -64,12 +98,12 @@ const FILTER_FROM = 6;
 
 /** One cited step: a line that opens in place. */
 function EntryRow({ entry, open, onToggle }: { entry: EvidenceEntry; open: boolean; onToggle: () => void }) {
-  const { hover, setHover } = useContext(RefLightContext);
-  const lit = hover === entry.reference;
+  const { hover } = useContext(RefLightContext);
+  const lit = useLit(entry.reference);
   return (
     <li
-      onMouseEnter={() => setHover(entry.reference)}
-      onMouseLeave={() => setHover(null)}
+      onMouseEnter={() => hover.set(entry.reference)}
+      onMouseLeave={() => hover.set(null)}
       className={clsx("rounded-md transition-colors", lit ? "bg-accent/[0.08]" : open && "bg-ink/[0.03]")}
     >
       <div className="flex min-w-0 items-start gap-1.5 px-2 py-1.5">
@@ -123,9 +157,10 @@ function EntryDetail({ entry }: { entry: EvidenceEntry }) {
 
 /** A cited `[tN]` no step of the task has. */
 function UnknownRow({ id }: { id: string }) {
-  const { hover, setHover } = useContext(RefLightContext);
+  const { hover } = useContext(RefLightContext);
+  const lit = useLit(id);
   return (
-    <li onMouseEnter={() => setHover(id)} onMouseLeave={() => setHover(null)} className={clsx("rounded-md transition-colors", hover === id && "bg-warn/[0.08]")}>
+    <li onMouseEnter={() => hover.set(id)} onMouseLeave={() => hover.set(null)} className={clsx("rounded-md transition-colors", lit && "bg-warn/[0.08]")}>
       <div className="flex min-w-0 items-start gap-1.5 px-2 py-1.5 text-warn">
         <span className="flex h-5 w-10 shrink-0 items-center">
           <LitRef id={id} />
@@ -230,10 +265,10 @@ export function Evidence({ report, manifest, verifiedRefs, unknownRefs, unchecke
   /** Show the 核验记录 above the report (when opened from an evidence chip). */
   manifestFirst?: boolean;
 }) {
-  const [hover, setHover] = useState<string | null>(null);
+  const [hover] = useState(hoverStore);
   const verified = useMemo(() => new Set(verifiedRefs), [verifiedRefs]);
   const unknown = useMemo(() => new Set(unknownRefs), [unknownRefs]);
-  const light = useMemo<RefLight>(() => ({ hover, setHover, verified, unknown }), [hover, verified, unknown]);
+  const light = useMemo<RefLight>(() => ({ hover, verified, unknown }), [hover, verified, unknown]);
 
   const reportSection = (
     <section className="min-w-0 rounded-lg border bg-raised">

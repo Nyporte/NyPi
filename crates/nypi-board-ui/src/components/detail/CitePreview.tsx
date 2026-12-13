@@ -1,14 +1,15 @@
 // A `[tN]` a chat reply cites, opened in the drawer: the tool call of the task the reply came from
-// (the task the Principal's activation touched, else one chat looked up), with its line of the
-// task's 核验记录 and the reply's other citations a click away.
+// (the tasks its stimulus names, else those the Principal's activation touched, else one chat looked
+// up), with its line of the task's 核验记录 and the reply's other citations a click away. Up to 32
+// tasks are looked through, a few at a time, and no further than the first that surely cites it.
 import clsx from "clsx";
 import { ArrowUpRight, ShieldCheck, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { get } from "@/api/client";
 import type { ActivationDetail, ChatTurn, TaskDetail } from "@/api/types";
 import { clock, duration } from "@/lib/format";
-import { citedRefs, citedStep, pickCitedTask, taskIdsIn } from "@/lib/refs";
+import { CITE_TASKS_MAX, citedRefs, citedStep, citesSurely, loadCitedTasks, pickCitedTask, stimulusTaskIds, taskIdsIn } from "@/lib/refs";
 import { EVIDENCE, EVIDENCE_ACTION } from "@/lib/words";
 import { useBoard } from "@/store";
 import { ErrorNote, Skeleton } from "../ui";
@@ -16,35 +17,75 @@ import { ToolRow } from "./parts";
 
 type Found = { state: "loading" } | { state: "none"; activation: string | null } | { state: "found"; tasks: TaskDetail[] } | { state: "error"; error: string };
 
-/** The tasks a turn's citations may point into: the stimulus's activation's, else those chat looked up. */
-function useTurnTasks(turn: ChatTurn): Found {
-  const [found, setFound] = useState<Found>({ state: "loading" });
+/** Where a turn's citations may point, without reading anything: the tasks its stimulus names,
+ * else the activation to ask (`/api/activation/:id`, which may be gone from the logs), else the tasks
+ * the reply's own lookups named. */
+export function citeSources(turn: Pick<ChatTurn, "stimulus" | "toolCalls">): { direct: string[]; activation: string | null; lookedUp: string[] } {
+  return {
+    direct: stimulusTaskIds(turn),
+    activation: turn.stimulus?.activation ?? null,
+    lookedUp: taskIdsIn(turn.toolCalls.map((t) => t.arguments).join("\n")),
+  };
+}
+
+/** The task ids to look through: the stimulus's own, else the activation's (read only when the
+ * stimulus names none), else the lookups'. An activation that does not read is no dead end. */
+export async function citeTaskIds(sources: ReturnType<typeof citeSources>, activationTasks: (id: string) => Promise<string[] | null>): Promise<string[]> {
+  if (sources.direct.length) return sources.direct;
+  const ids = sources.activation ? ((await activationTasks(sources.activation).catch(() => null)) ?? []) : [];
+  return ids.length ? [...new Set(ids)] : sources.lookedUp;
+}
+
+type Loaded = Map<string, TaskDetail | null>;
+
+/** The tasks a turn's citations may point into, read only as far as `refId` needs. */
+function useTurnTasks(turn: ChatTurn, refId: string): Found {
+  const sources = useMemo(() => citeSources(turn), [turn.stimulus, turn.toolCalls]);
+  // What the ids are read from: a turn that changes what it names reads them again.
+  const key = `${turn.turnId}|${sources.activation ?? ""}|${sources.direct.join(",")}|${sources.lookedUp.join(",")}`;
+  const [ids, setIds] = useState<{ key: string; ids: string[] } | { key: string; error: string } | null>(null);
   useEffect(() => {
     const abort = new AbortController();
-    setFound({ state: "loading" });
-    (async () => {
-      let ids: string[] = [];
-      const activation = turn.stimulus?.activation ?? null;
-      if (activation) {
-        // An activation gone from the logs is no dead end: the reply's own lookups still name tasks.
-        const detail = await get<ActivationDetail>(`/api/activation/${encodeURIComponent(activation)}`, abort.signal).catch(() => null);
-        ids = detail?.row.tasks ?? [];
-      }
-      if (!ids.length) ids = taskIdsIn(turn.toolCalls.map((t) => t.arguments).join("\n"));
-      const tasks = await Promise.all(ids.slice(0, 6).map((id) => get<TaskDetail>(`/api/task/${encodeURIComponent(id)}`, abort.signal).catch(() => null)));
-      const kept = tasks.filter((t): t is TaskDetail => t !== null);
-      if (!abort.signal.aborted) setFound(kept.length ? { state: "found", tasks: kept } : { state: "none", activation });
-    })().catch((e: unknown) => {
-      if (!abort.signal.aborted) setFound({ state: "error", error: e instanceof Error ? e.message : String(e) });
-    });
+    citeTaskIds(sources, async (id) => (await get<ActivationDetail>(`/api/activation/${encodeURIComponent(id)}`, abort.signal)).row.tasks)
+      .then((found) => !abort.signal.aborted && setIds({ key, ids: found.slice(0, CITE_TASKS_MAX) }))
+      .catch((e: unknown) => !abort.signal.aborted && setIds({ key, error: e instanceof Error ? e.message : String(e) }));
     return () => abort.abort();
-  }, [turn.turnId]);
-  return found;
+    // `key` says everything `sources` holds.
+  }, [key]);
+
+  // The tasks read so far for these ids, kept across citations of the same reply.
+  const cache = useRef<{ key: string; loaded: Loaded }>({ key: "", loaded: new Map() });
+  if (cache.current.key !== key) cache.current = { key, loaded: new Map() };
+  const [, setRead] = useState(0);
+  const [failed, setFailed] = useState<{ key: string; error: string } | null>(null);
+  const list = ids && ids.key === key && "ids" in ids ? ids.ids : null;
+  useEffect(() => {
+    if (!list) return;
+    const abort = new AbortController();
+    const loaded = cache.current.loaded;
+    loadCitedTasks(list, refId, (id) => get<TaskDetail>(`/api/task/${encodeURIComponent(id)}`, abort.signal), loaded, () => abort.signal.aborted)
+      .then(() => !abort.signal.aborted && setRead((n) => n + 1))
+      .catch((e: unknown) => !abort.signal.aborted && setFailed({ key, error: e instanceof Error ? e.message : String(e) }));
+    return () => abort.abort();
+  }, [list, refId, key]);
+
+  if (ids && ids.key === key && "error" in ids) return { state: "error", error: ids.error };
+  if (failed && failed.key === key) return { state: "error", error: failed.error };
+  if (!list) return { state: "loading" };
+  const loaded = cache.current.loaded;
+  const tasks = list.flatMap((id) => {
+    const task = loaded.get(id);
+    return task ? [task] : [];
+  });
+  // Settled for this citation: one surely cites it, or every id has been read.
+  const settled = tasks.some((t) => citesSurely(t, refId)) || list.every((id) => loaded.has(id));
+  if (!settled) return { state: "loading" };
+  return tasks.length ? { state: "found", tasks } : { state: "none", activation: sources.activation };
 }
 
 export function CitePreview({ refId, turn }: { refId: string; turn: ChatTurn }) {
   const inspect = useBoard((s) => s.inspect);
-  const found = useTurnTasks(turn);
+  const found = useTurnTasks(turn, refId);
   const cited = useMemo(() => {
     const all = citedRefs(turn.replyText);
     return all.includes(refId) ? all : [refId, ...all];

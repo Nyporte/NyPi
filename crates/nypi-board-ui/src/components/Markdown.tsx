@@ -3,12 +3,12 @@
 // a worker's `[tN]` citations as marks that open the cited tool call, or, where it gives `cite`,
 // marks it draws itself (a task's 执行报告 beside its 核验记录).
 import clsx from "clsx";
-import { createContext, memo, useContext, useMemo, type ComponentType, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, useRef, type ComponentType, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { Link } from "react-router-dom";
 import remarkGfm from "remark-gfm";
 import { withoutFrontMatter } from "@/lib/format";
-import { blocksOf } from "@/lib/blocks";
+import { BlockScanner } from "@/lib/blocks";
 import { citeOf, linkReferences } from "@/lib/refs";
 import { linkKind } from "@/lib/routes";
 import { CopyButton } from "./ui";
@@ -95,6 +95,10 @@ const components: Components = {
   },
 };
 
+/** The plugins every Markdown here is parsed with: one array for the page's life, so a re-render
+ * never hands react-markdown a new one. */
+const PLUGINS = [remarkGfm];
+
 function transform(url: string): string {
   return defaultUrlTransform(url);
 }
@@ -114,7 +118,7 @@ export const Markdown = memo(function Markdown({ text, className, variant = "rep
   return (
     <div className={clsx("prose-lucia", variant === "note" && "prose-note", variant === "ui" && "prose-ui", className)}>
       <CiteContext.Provider value={way}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={transform} skipHtml>
+        <ReactMarkdown remarkPlugins={PLUGINS} components={components} urlTransform={transform} skipHtml>
           {source}
         </ReactMarkdown>
       </CiteContext.Provider>
@@ -126,18 +130,22 @@ export const Markdown = memo(function Markdown({ text, className, variant = "rep
  * finished block is not parsed again as the reply grows: only the last one changes. */
 const StreamBlock = memo(function StreamBlock({ source }: { source: string }) {
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} urlTransform={transform} skipHtml>
+    <ReactMarkdown remarkPlugins={PLUGINS} components={components} urlTransform={transform} skipHtml>
       {source}
     </ReactMarkdown>
   );
 });
 
 /** A reply as it is being written, all in one `prose-lucia` so it reads as the finished reply will.
- * Drawn as its pieces arrive (the live stream gathers them once a frame, api/live.ts). */
+ * Drawn as its pieces arrive (the live stream gathers them once a frame, api/live.ts); its scanner
+ * reads only what each frame added, not the reply again from its start. */
 export function StreamingMarkdown({ text, className }: { text: string; className?: string }) {
+  const scanner = useRef<BlockScanner | null>(null);
+  scanner.current ??= new BlockScanner();
+  const blocks = scanner.current.blocks(text);
   return (
     <div className={clsx("prose-lucia", className)}>
-      {blocksOf(text).map((block) => (
+      {blocks.map((block) => (
         <StreamBlock key={block.at} source={block.text} />
       ))}
     </div>

@@ -3,7 +3,7 @@
 // home screen.
 import { describe, expect, it } from "vitest";
 import type { VaultFolder } from "@/api/types";
-import { newestNote } from "./Vault";
+import { bySubfolder, newestNote, vaultRows } from "./Vault";
 
 const folder = (name: string, notes: [path: string, modified: string][]): VaultFolder => ({
   name,
@@ -39,5 +39,55 @@ describe("newestNote", () => {
     expect(newestNote([folder("00-inbox", [untimed])])).toBe("00-inbox/untimed.md");
     expect(newestNote([folder("00-inbox", []), folder("90-archive", [])])).toBeNull();
     expect(newestNote([])).toBeNull();
+  });
+});
+
+describe("the list's rows", () => {
+  it("groups notes by their workspace in the order first seen, each note once", () => {
+    const notes = [
+      { path: "20-tasks/261130-a/report.md" },
+      { path: "20-tasks/root.md" },
+      { path: "20-tasks/261129-b/notes.md" },
+      { path: "20-tasks/261130-a/plan.md" },
+      { path: "20-tasks/261130-a/deep/x.md" },
+    ];
+    const groups = bySubfolder(notes);
+    expect(groups.map((g) => [g.rest, g.notes.map((n) => n.path)])).toEqual([
+      ["261130-a", ["20-tasks/261130-a/report.md", "20-tasks/261130-a/plan.md"]],
+      ["", ["20-tasks/root.md"]],
+      ["261129-b", ["20-tasks/261129-b/notes.md"]],
+      ["261130-a / deep", ["20-tasks/261130-a/deep/x.md"]],
+    ]);
+    expect(bySubfolder([])).toEqual([]);
+  });
+
+  it("groups thousands of notes without searching the groups for each", () => {
+    const notes = Array.from({ length: 20_000 }, (_, i) => ({ path: `20-tasks/w${i % 5_000}/n${i}.md` }));
+    const started = performance.now();
+    const groups = bySubfolder(notes);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(groups).toHaveLength(5_000);
+    expect(groups[0].notes).toHaveLength(4);
+  });
+
+  it("lays out each folder with notes: its heading, its workspaces' headings, and their notes", () => {
+    const rows = vaultRows([
+      folder("00-inbox", [["00-inbox/idea.md", ""]]),
+      folder("10-projects", []),
+      folder("20-tasks", [
+        ["20-tasks/261130-clean-the-build/report.md", ""],
+        ["20-tasks/261130-clean-the-build/plan.md", ""],
+      ]),
+    ]);
+    expect(rows.map((r) => (r.kind === "note" ? `note:${r.path}:${r.nested}` : r.kind === "group" ? `group:${r.name}:${r.date}` : `${r.kind}:${r.name}`))).toEqual([
+      "folderFirst:00-inbox",
+      "note:00-inbox/idea.md:false",
+      "folder:20-tasks",
+      "group:clean the build:2026-11-30",
+      "note:20-tasks/261130-clean-the-build/report.md:true",
+      "note:20-tasks/261130-clean-the-build/plan.md:true",
+    ]);
+    // Every row has a key of its own.
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
   });
 });

@@ -3,12 +3,15 @@
 // waiting bubble, its place, its guard against a second send); edited, they wait in the composer.
 // The Live view provides it; the cards, deep in the memoized list of turns, read it.
 import { createContext, useContext } from "react";
+import type { Decision } from "@/lib/decisions";
 
 export interface Decide {
   /** Sends `reply` as the user's message; `key` names the choice while it is on its way. */
   pick(key: string, reply: string, turnId: string): void;
-  /** Puts `reply` in the composer, the caret after it, to be changed before it is sent. */
-  edit(reply: string, turnId: string): void;
+  /** Puts `reply` in the composer, the caret after it, to be changed before it is sent; addressed to
+   * `turnId` when given. A settled decision's chip gives none: its question is closed, so its words
+   * go as a message of their own (decisions D171–D174). */
+  edit(reply: string, turnId?: string): void;
   /** The choice on its way, if one is: every other waits until it is sent. */
   sending: string | null;
 }
@@ -19,6 +22,13 @@ export const DecideProvider = DecideContext.Provider;
 
 export function useDecide(): Decide {
   return useContext(DecideContext);
+}
+
+/** The decision a choice's words are put in the composer for: the turn while its question is open,
+ * none once it is answered, settled, or dismissed (decisions D171–D174), so the closed turn is never
+ * what a draft addresses. */
+export function editTarget(decision: Decision, turnId: string): string | undefined {
+  return decision.state === "answered" ? undefined : turnId;
 }
 
 /** The key of a turn's choice while it is on its way. */

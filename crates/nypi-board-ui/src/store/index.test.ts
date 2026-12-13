@@ -2,7 +2,7 @@
 // by id, replies settled by the turn they write, pieces that skip one, and snapshots that keep
 // what did not change.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatTurn, ChatView, InboxItem, Now, PlaneLive, Process, Step, TaskDetail, ToolLive } from "@/api/types";
+import { TAIL_CHARS, type ChatTurn, type ChatView, type InboxItem, type Now, type PlaneLive, type Process, type Step, type TaskDetail, type ToolLive } from "@/api/types";
 import { recoverFlight } from "@/api/live";
 import { upsertTurns, useBoard } from "./index";
 import { initialDrawer } from "./drawer";
@@ -223,6 +223,83 @@ describe("a piece that skips one (isGap)", () => {
     // The next piece in order is taken as ever.
     board.takeTool("worker", "r-20", 4, tool);
     expect(useBoard.getState().workers["r-20"].tools).toEqual([tool]);
+  });
+});
+
+describe("a burst of pieces in one frame (takePieces)", () => {
+  /** How often the store told its subscribers of a change while `run` ran. */
+  const notified = (run: () => void) => {
+    let n = 0;
+    const stop = useBoard.subscribe(() => {
+      n += 1;
+    });
+    run();
+    stop();
+    return n;
+  };
+  const delta = (id: string, seq: number, text: string, plane: "chat" | "worker" = "chat") => ({ kind: "delta" as const, plane, id, seq, thinking: false, text });
+
+  it("takes a burst of words as one change, its tail cut once to the last TAIL_CHARS characters", () => {
+    useBoard.getState().takePlane(flight({ id: "c-30", seq: 0 }));
+    const words = Array.from({ length: 400 }, (_, i) => delta("c-30", i + 1, `w${i % 10}é `));
+    expect(notified(() => useBoard.getState().takePieces(words))).toBe(1);
+    const live = useBoard.getState().chatLive!;
+    const text = words.map((w) => w.text).join("");
+    expect(live.seq).toBe(400);
+    expect(live.text).toBe(text);
+    expect(Array.from(live.tail)).toHaveLength(TAIL_CHARS);
+    expect(text.endsWith(live.tail)).toBe(true);
+    // The same as taking them one by one.
+    useBoard.getState().takePlane(flight({ id: "c-31", seq: 0 }));
+    for (const w of words) useBoard.getState().takeDelta("chat", "c-31", w.seq, false, w.text);
+    expect(useBoard.getState().chatLive!.tail).toBe(live.tail);
+  });
+
+  it("takes pieces of several flights, words and tool calls, in one change", () => {
+    useBoard.getState().takePlane(flight({ id: "c-32", seq: 0 }));
+    useBoard.getState().takePlane(flight({ plane: "worker", id: "r-32", originKind: "task", taskId: "t-32", seq: 0 }));
+    const tool: ToolLive = { callId: "k", name: "bash", summary: "ls", status: "running", durationMs: null, outputTail: "" };
+    const n = notified(() => useBoard.getState().takePieces([delta("c-32", 1, "Hel"), { kind: "tool", plane: "worker", id: "r-32", seq: 1, tool }, delta("c-32", 2, "lo"), delta("r-32", 2, "out", "worker")]));
+    expect(n).toBe(1);
+    const s = useBoard.getState();
+    expect(s.chatLive?.text).toBe("Hello");
+    expect(s.workers["r-32"].tools).toEqual([tool]);
+    expect(s.workers["r-32"].text).toBe("out");
+  });
+
+  it("joins nothing past a gap, asks once for the flight again, and passes over pieces it holds", () => {
+    useBoard.getState().takePlane(flight({ id: "c-33", seq: 2, text: "ab" }));
+    const n = notified(() => useBoard.getState().takePieces([delta("c-33", 1, "a"), delta("c-33", 2, "b"), delta("c-33", 3, "c"), delta("c-33", 5, "e"), delta("c-33", 6, "f")]));
+    expect(n).toBe(1);
+    expect(useBoard.getState().chatLive?.text).toBe("abc");
+    expect(useBoard.getState().chatLive?.seq).toBe(3);
+    expect(gaps.map((l) => [l.id, l.seq])).toEqual([["c-33", 3]]);
+  });
+
+  it("changes nothing, and tells nobody, for pieces of no flight held or already in", () => {
+    useBoard.getState().takePlane(flight({ id: "c-34", seq: 4, text: "abcd" }));
+    expect(notified(() => useBoard.getState().takePieces([delta("c-other", 1, "x"), delta("c-34", 3, "d"), delta("c-34", 4, "d")]))).toBe(0);
+    expect(notified(() => useBoard.getState().takePieces([]))).toBe(0);
+  });
+});
+
+describe("a home snapshot that changes nothing (setNow)", () => {
+  it("tells no subscriber, however often it comes", () => {
+    const snapshot = nowWith(null, { processes: [process("p1")], inbox: [] as InboxItem[] });
+    useBoard.getState().setNow(snapshot);
+    const held = useBoard.getState();
+    let n = 0;
+    const stop = useBoard.subscribe(() => {
+      n += 1;
+    });
+    useBoard.getState().setNow(structuredClone(snapshot));
+    useBoard.getState().setNow(structuredClone(snapshot));
+    stop();
+    expect(n).toBe(0);
+    expect(useBoard.getState()).toBe(held);
+    // One that does change something is taken.
+    useBoard.getState().setNow(nowWith(null, { processes: [process("p1"), process("p2")], inbox: [] as InboxItem[] }));
+    expect(useBoard.getState().now?.processes).toHaveLength(2);
   });
 });
 

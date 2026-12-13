@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
 import type { InboxItem } from "@/api/types";
 import { decisions, type DecisionTurn } from "./decisions";
-import { linkedNeed, needAnchor, needOrder, nextNeed, openCount, settledNeeds, tailNeeds, turnAnchor, waitingDecisions } from "./needs";
+import { linkedNeed, needAnchor, needOrder, nextNeed, openCount, settledNeeds, TAIL_ORDER, tailNeeds, tailTier, turnAnchor, waitingDecisions } from "./needs";
 
 type Of<K extends InboxItem["kind"]> = Extract<InboxItem, { kind: K }>;
 
@@ -35,13 +35,20 @@ describe("where each thing that waits is drawn", () => {
     for (const item of golden.InboxItem) expect(needAnchor(item).startsWith(item.kind === "decision" ? "turn-" : "need-")).toBe(true);
   });
 
-  it("puts everything but the decisions at the tail, what can wait first and what somebody waits on nearest the box", () => {
+  it("puts everything but the decisions at the tail, what the user must decide above the routine alerts", () => {
     const inbox = [join("j-1", "123456"), approval("ap-1"), decision("c-9"), alert("a-1"), approval("ap-2"), alert("a-2")];
-    expect(tailNeeds(inbox, NONE).map((item) => item.key)).toEqual(["alert:a-1", "alert:a-2", "approval:ap-1", "approval:ap-2", "join:j-1"]);
+    expect(tailNeeds(inbox, NONE).map((item) => item.key)).toEqual(["approval:ap-1", "approval:ap-2", "join:j-1", "alert:a-1", "alert:a-2"]);
     // Nothing is drawn twice: a decision is never also at the tail.
     expect(tailNeeds([decision("c-9")], NONE)).toEqual([]);
     // What was dismissed here is gone at once.
-    expect(tailNeeds(inbox, new Set(["alert:a-1", "approval:ap-2"])).map((item) => item.kind)).toEqual(["alert", "approval", "join"]);
+    expect(tailNeeds(inbox, new Set(["alert:a-1", "approval:ap-2"])).map((item) => item.kind)).toEqual(["approval", "join", "alert"]);
+  });
+
+  it("draws two tiers, every kind of what must be decided before every routine kind", () => {
+    expect(tailTier("approval")).toBe("decide");
+    expect(tailTier("join")).toBe("decide");
+    expect(tailTier("alert")).toBe("routine");
+    for (const decide of ["approval", "join"] as const) expect(TAIL_ORDER[decide]).toBeLessThan(TAIL_ORDER.alert);
   });
 });
 
@@ -102,7 +109,7 @@ describe("where the top bar's capsule leads", () => {
   const order = needOrder(turns, waitingDecisions(inbox, NONE), tailNeeds(inbox, NONE));
 
   it("goes through the open entities as the conversation draws them, top to bottom", () => {
-    expect(order).toEqual(["turn-d1", "turn-d2", "need-alert:a-1", "need-approval:ap-1", "need-join:j-1"]);
+    expect(order).toEqual(["turn-d1", "turn-d2", "need-approval:ap-1", "need-join:j-1", "need-alert:a-1"]);
     // A decision whose turn the page does not hold yet is not led to.
     expect(needOrder([{ turnId: "d2" }], waitingDecisions(inbox, NONE), [])).toEqual(["turn-d2"]);
   });
@@ -121,7 +128,7 @@ describe("where the top bar's capsule leads", () => {
     const at = nextNeed(order, nextNeed(order, null)); // turn-d2
     expect(at).toEqual({ anchor: "turn-d2", index: 1 });
     const left = order.filter((anchor) => anchor !== "turn-d2");
-    expect(nextNeed(left, at)).toEqual({ anchor: "need-alert:a-1", index: 1 });
+    expect(nextNeed(left, at)).toEqual({ anchor: "need-approval:ap-1", index: 1 });
     // The last one answered: round to the first.
     expect(nextNeed(["turn-d1"], { anchor: "need-join:j-1", index: 4 })).toEqual({ anchor: "turn-d1", index: 0 });
     expect(nextNeed([], at)).toBeNull();

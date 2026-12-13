@@ -2,14 +2,14 @@
 // decision is open they are cards: one click sends a choice's words as the user's message (the one
 // recommended carries a mark), and the pencil beside each puts its words in the composer to be
 // changed first. Once the user has answered or dismissed that turn, they settle into one quiet line, the choice
-// picked marked, each still able to fill the composer, so scrolling back past old decisions shows no
-// call to act.
+// picked marked, each still able to fill the composer (as words of the user's own, addressed to
+// nothing: the question is closed), so scrolling back past old decisions shows no call to act.
 import clsx from "clsx";
 import { ArrowUp, Check, Pencil } from "lucide-react";
 import type { DecisionChoiceView } from "@/api/types";
 import type { Decision } from "@/lib/decisions";
 import { Spinner } from "@/components/ui";
-import { choiceKey, useDecide } from "./decide";
+import { choiceKey, editTarget, useDecide } from "./decide";
 
 export function DecisionCards({ turnId, choices, decision }: { turnId: string; choices: readonly DecisionChoiceView[]; decision: Decision }) {
   const { pick, edit, sending } = useDecide();
@@ -23,7 +23,7 @@ export function DecisionCards({ turnId, choices, decision }: { turnId: string; c
             <button
               key={i}
               type="button"
-              onClick={() => edit(choice.reply, turnId)}
+              onClick={() => edit(choice.reply, editTarget(decision, turnId))}
               title={`放入输入框：${choice.reply}`}
               className={clsx(
                 "inline-flex h-6 max-w-full items-center gap-1 rounded-full px-2 transition-colors hover:bg-ink/[0.05] hover:text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30",
@@ -81,7 +81,7 @@ export function DecisionCards({ turnId, choices, decision }: { turnId: string; c
             </button>
             <button
               type="button"
-              onClick={() => edit(choice.reply, turnId)}
+              onClick={() => edit(choice.reply, editTarget(decision, turnId))}
               aria-label={`修改后发送：${choice.label}`}
               title="修改后发送"
               className="grid w-9 shrink-0 place-items-center rounded-r-lg border-l text-ink-3 transition-colors hover:bg-ink/[0.04] hover:text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/35"

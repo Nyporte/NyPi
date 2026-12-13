@@ -382,14 +382,16 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
    about a goal's missing folder.
 8. **The rest of the board's unread wire.** Decision D147 took out what the audit before it named. A search of both
    clients afterwards still finds fields neither reads: a task node's `workspace`, a schedule's `lastActivation`, a
-   stimulus's `taskIds`, a tool step's `truncated`, a trace summary's `activationsCount` and `tasksCount`, a report
+   tool step's `truncated`, a trace summary's `activationsCount` and `tasksCount`, a report
    attachment's `hasReportMd`, and the Principal's card on the stream's `activation` event. Each goes by the same
-   rule, after the same search of the page and NyPi.app.
+   rule, after the same search of the page and NyPi.app. A stimulus's `taskIds` is read now: the page's citation
+   preview looks for a cited step among those tasks first.
 9. **The tags not yet typed, and the pages the board writes itself.** Decisions D148 and D158 typed the states the
-   page has logic or a label for, and the board composes no sentence for the page. Still drawn as they come: an
-   outbox notice's level and source, an inbox alert's level, a memory's and an asset's kind, where a task came from,
-   and the thinking levels (the identifiers the command line and `settings.json` take). Still English: the entry's
-   admission pages (`public.rs`) a browser not yet admitted sees, and the page shown while the page is not built.
+   page has logic or a label for, and the board composes no sentence for the page. The entry's admission pages
+   (`public.rs`) and the page shown while the page is not built (`web.rs`) are Chinese since Wave 2B-1, and the
+   thinking levels are worded on the page (`THINKING_LEVEL` in `words.ts`) since Wave 2B-2A, their identifiers kept as
+   the values the command line and `settings.json` take. Still drawn as they come: an outbox notice's level and
+   source, an inbox alert's level, a memory's and an asset's kind, and where a task came from.
 10. **What is still told by its words, and the hub's commands.** Decision D150 typed the facts its audit named and two
     more a search found afterwards, and decision D152 took out the last match on a harness note's opening outside
     chat's history (`records::said`, which only a conversation with the worker alone used). Left: a task's note in
@@ -403,6 +405,7 @@ Status: `done` · `in progress` · `next` · `planned` · `deferred` · `researc
     program cannot read the file without, and a supervisor of the version before reads it while an update is
     confirmed. They go when the hub's own process is next reshaped, with a file an older reader still takes.
 12. **The documents after their diet.** Decision D151 moved the decision log out and cut AGENTS.md and overview.md;
-    architecture.md's body is still about 310 KB and usage.md about 100 KB, and both still name helpers a reader of
-    the code finds faster there. A row of the decision log is still several kilobytes: the rule since D151 is a few
+    measured on 2026-12-13, architecture.md is 354,396 bytes, decisions.md 292,240, usage.md 119,883, roadmap.md
+    109,869, and AGENTS.md 48,004; architecture.md and usage.md still name helpers a reader of the code finds faster
+    there. A row of the decision log is still several kilobytes: the rule since D151 is a few
     sentences.

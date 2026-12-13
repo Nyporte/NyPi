@@ -8,9 +8,10 @@ import { StaticRouter } from "react-router-dom/server";
 import { describe, expect, it } from "vitest";
 import { golden } from "@/api/golden";
 import type { ChatTurn, InboxItem } from "@/api/types";
-import { decisions } from "@/lib/decisions";
+import { acceptingDecisions, decisions } from "@/lib/decisions";
 import { needAnchor, settledNeeds, tailNeeds, waitingDecisions } from "@/lib/needs";
 import { JoinRequests } from "@/components/needs/Needs";
+import { openReplyTargets } from "./replyTarget";
 import { Turn } from "./Turn";
 import { WaitingTail } from "./Waiting";
 
@@ -45,7 +46,7 @@ describe("the conversation's tail", () => {
     for (const item of drawn) expect(count(html, `id="${needAnchor(item)}"`)).toBe(1);
     // A decision is its turn's bubble: never a card here.
     for (const item of inbox) if (item.kind === "decision") expect(html).not.toContain(item.headline);
-    expect(entities(html)).toEqual(["警报，待你处理", "审批，待你处理", "设备加入，待你处理"]);
+    expect(entities(html)).toEqual(["审批，待你处理", "设备加入，待你处理", "警报，待你处理"]);
     expect(count(html, ">Lucia<")).toBe(3);
     expect(count(html, "待你处理</span>")).toBe(3);
     // The answers are on the entities.
@@ -53,6 +54,24 @@ describe("the conversation's tail", () => {
     // The board's Content-Security-Policy: every colour is a class.
     expect(html).not.toContain("style=");
     expect(html).toContain("bg-spark-fill");
+  });
+
+  it("stands approvals and join requests above the routine alerts, a tier each, in the order the capsule leads", () => {
+    const html = tail(inbox);
+    const decide = html.indexOf('data-tier="decide"');
+    const routine = html.indexOf('data-tier="routine"');
+    expect(decide).toBeGreaterThanOrEqual(0);
+    expect(routine).toBeGreaterThan(decide);
+    // Every approval and join request is drawn before the first alert, as `tailNeeds` orders them.
+    const at = (item: InboxItem) => html.indexOf(`id="${needAnchor(item)}"`);
+    const drawn = tailNeeds(inbox, NONE);
+    const firstAlert = Math.min(...drawn.filter((item) => item.kind === "alert").map(at));
+    for (const item of drawn) if (item.kind !== "alert") expect(at(item)).toBeLessThan(firstAlert);
+    expect(drawn.map(at)).toEqual([...drawn.map(at)].sort((a, b) => a - b));
+    // Alerts alone stand with no rule above them.
+    const alone = tail(inbox.filter((item) => item.kind === "alert"));
+    expect(alone).not.toContain('data-tier="decide"');
+    expect(alone).not.toContain("border-t");
   });
 
   it("marks only the entity the reader was led to", () => {
@@ -165,5 +184,62 @@ describe("a decision Lucia asked for", () => {
     expect(count(html, "待你处理</span>")).toBe(1);
     expect(count(html, ">忽略<")).toBe(1);
     expect(html).not.toContain("请选择");
+  });
+
+  it("wears a calm 受理中 instead of the mark while an answer to it is being taken in, and so does that answer", () => {
+    const pendingAnswer = turn({
+      turnId: "c-10",
+      at: "2026-12-10T10:01:00Z",
+      origin: "userSay",
+      input: { replyTo: "c-9", pending: true },
+      userText: "Merge nypi/fix-importer into main.",
+      replyText: "",
+    });
+    const turns = [asked, pendingAnswer];
+    const decided = decisions(turns);
+    const accepting = acceptingDecisions(turns);
+    const waiting = waitingDecisions([item], settledNeeds([item], decided, NONE));
+    const question = draw(createElement(Turn, { turn: asked, decision: decided.get("c-9"), waiting: waiting.get("c-9"), accepting: accepting.has("c-9") }));
+    expect(question).toContain("受理中");
+    expect(question).not.toContain("待你处理</span>");
+    // It is still open: its cards and Dismiss stay, so another answer can be given.
+    expect(question).toContain('role="group" aria-label="请选择"');
+    const said = draw(createElement(Turn, { turn: pendingAnswer, accepting: accepting.has("c-10") }));
+    expect(said).toContain("受理中");
+    // Once an answer finishes, neither wears it.
+    const done = acceptingDecisions([asked, { ...pendingAnswer, input: { replyTo: "c-9" } }]);
+    expect(draw(createElement(Turn, { turn: asked, decision: decisions([asked]).get("c-9"), waiting: "decision:c-9", accepting: done.has("c-9") }))).not.toContain("受理中");
+    expect(question).not.toContain("style=");
+  });
+
+  it("lets 受理中 go on the question and its unfinished answer once the decision is dismissed or closed", () => {
+    const pendingAnswer = turn({
+      turnId: "c-10",
+      at: "2026-12-10T10:01:00Z",
+      origin: "userSay",
+      input: { replyTo: "c-9", pending: true },
+      userText: "Merge nypi/fix-importer into main.",
+      replyText: "",
+    });
+    const turns = [asked, pendingAnswer];
+    const decided = decisions(turns);
+    // Still open: both wear it.
+    const open = acceptingDecisions(turns, [], openReplyTargets([item], turns, NONE));
+    expect([...open].sort()).toEqual(["c-10", "c-9"]);
+    for (const [inbox, dismissed] of [
+      // Dismissed here, the board having saved it.
+      [[item], new Set([item.key])],
+      // Settled elsewhere: the snapshot no longer lists it.
+      [[], NONE],
+    ] as const) {
+      const shut = openReplyTargets(inbox, turns, dismissed);
+      const accepting = acceptingDecisions(turns, [], shut);
+      expect(accepting.size).toBe(0);
+      const waiting = waitingDecisions(inbox, settledNeeds(inbox, decided, dismissed));
+      const question = draw(createElement(Turn, { turn: asked, decision: decided.get("c-9"), waiting: waiting.get("c-9"), accepting: accepting.has("c-9") }));
+      expect(question).not.toContain("受理中");
+      expect(question).not.toContain("待你处理</span>");
+      expect(draw(createElement(Turn, { turn: pendingAnswer, accepting: accepting.has("c-10") }))).not.toContain("受理中");
+    }
   });
 });

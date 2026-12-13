@@ -91,3 +91,33 @@ export function decisions(turns: readonly DecisionTurn[], pending: readonly Sent
   }
   return out;
 }
+
+/** What is still being taken in (`受理中`): each decision an answer is on its way to, or addressed by
+ * a recorded answer whose turn did not finish (`input.pending`, decision D174), and the user turns
+ * that carry such an answer. A later turn that finishes an answer to the same decision lets both go,
+ * and so does the decision's closing (dismissed, or gone from the inbox): with `open` known (the
+ * decisions still open, by turn id; null before the board's first snapshot), a recorded unfinished
+ * answer counts only while its decision is open. A message the page sent counts until its record
+ * arrives, whatever the board says meanwhile. */
+export function acceptingDecisions(turns: readonly DecisionTurn[], pending: readonly SentWords[] = [], open: ReadonlyMap<string, unknown> | null = null): ReadonlySet<string> {
+  const carriers = new Map<string, string[]>();
+  for (const turn of turns) {
+    const target = turn.input?.replyTo;
+    if (!target) continue;
+    if (turn.input?.pending) {
+      if (isUserSay(turn)) carriers.set(target, [...(carriers.get(target) ?? []), turn.turnId]);
+    } else if (turn.origin === "chatLookup" || isUserSay(turn)) {
+      carriers.delete(target);
+    }
+  }
+  const accepting = new Set<string>();
+  for (const [target, ids] of carriers) {
+    if (open && !open.has(target)) continue;
+    accepting.add(target);
+    for (const id of ids) accepting.add(id);
+  }
+  for (const message of pending) if (message.replyTo) accepting.add(message.replyTo);
+  return accepting.size ? accepting : NOTHING;
+}
+
+const NOTHING: ReadonlySet<string> = new Set();

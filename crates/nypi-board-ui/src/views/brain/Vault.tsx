@@ -1,7 +1,9 @@
 // The Vault: Lucia's notes by folder with a filter, and a note read beside the list (`?path=`);
 // a `[[wikilink]]` arrives as `?link=` and is resolved to its note here. The list keeps its place
 // while a phone reads a note, and a note opened by link is scrolled to in it. With no note asked
-// for, the wide reader opens the note changed last, found in the list this view already reads.
+// for, the wide reader opens the note changed last, found in the list this view already reads. The
+// list is laid out once as rows (a folder's heading, a workspace's heading, a note) and, when long,
+// only the rows near what can be seen are drawn (lib/windowing.ts).
 import clsx from "clsx";
 import { ArrowLeft, FileText, Search } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -11,9 +13,10 @@ import { ago, stamp } from "@/lib/format";
 import { useWide } from "@/lib/media";
 import { useApi } from "@/lib/useApi";
 import { keepScroll, recallScroll } from "@/lib/scroll";
+import { topToShow, useWindow } from "@/lib/windowing";
 import { resolveWikilink } from "@/lib/wikilinks";
 import { Markdown } from "@/components/Markdown";
-import { CopyButton, Empty, ErrorNote, Skeleton } from "@/components/ui";
+import { CopyButton, Empty, ErrorNote, RowGap, Skeleton } from "@/components/ui";
 
 const FOLDER: Record<string, string> = {
   "00-inbox": "收件箱",
@@ -54,17 +57,44 @@ function subfolderLabel(rest: string): { name: string; date: string | null } {
   return { name: m[4].replace(/[-_]/g, " "), date: `20${m[1]}-${m[2]}-${m[3]}` };
 }
 
-/** Notes grouped by the folder they sit in under their top folder, in the order first seen. */
-function bySubfolder<T extends { path: string }>(notes: T[]): { rest: string; notes: T[] }[] {
-  const groups: { rest: string; notes: T[] }[] = [];
+/** Notes grouped by the folder they sit in under their top folder, in the order first seen; each
+ * note is placed once, by its group's name, however many groups there are. */
+export function bySubfolder<T extends { path: string }>(notes: readonly T[]): { rest: string; notes: T[] }[] {
+  const groups = new Map<string, { rest: string; notes: T[] }>();
   for (const n of notes) {
     const rest = n.path.split("/").slice(1, -1).join(" / ");
-    const group = groups.find((g) => g.rest === rest);
+    const group = groups.get(rest);
     if (group) group.notes.push(n);
-    else groups.push({ rest, notes: [n] });
+    else groups.set(rest, { rest, notes: [n] });
   }
-  return groups;
+  return [...groups.values()];
 }
+
+/** One row of the list as it is drawn: a top folder's heading (the first with less room above it),
+ * a workspace's heading, or a note. */
+export type VaultRow =
+  | { kind: "folderFirst" | "folder"; key: string; name: string }
+  | { kind: "group"; key: string; rest: string; name: string; date: string | null }
+  | { kind: "note"; key: string; path: string; nested: boolean };
+
+/** The list's rows, top to bottom: each folder with notes, its notes grouped by workspace. */
+export function vaultRows(folders: readonly VaultFolder[]): VaultRow[] {
+  const rows: VaultRow[] = [];
+  for (const folder of folders) {
+    if (!folder.notes.length) continue;
+    rows.push({ kind: rows.length ? "folder" : "folderFirst", key: `f:${folder.name}`, name: folder.name });
+    for (const group of bySubfolder(folder.notes)) {
+      if (group.rest) rows.push({ kind: "group", key: `g:${folder.name}/${group.rest}`, rest: group.rest, ...subfolderLabel(group.rest) });
+      for (const n of group.notes) rows.push({ kind: "note", key: `n:${n.path}`, path: n.path, nested: !!group.rest });
+    }
+  }
+  return rows;
+}
+
+/** Past this many rows the list draws only those near the view. */
+const WINDOW_FROM = 150;
+/** Each kind of row's height before one is measured. */
+const ROW_ESTIMATE = { folderFirst: 28, folder: 44, group: 30, note: 32 } as const;
 
 function Reader({ path }: { path: string }) {
   const { data, error, reload } = useApi<VaultNoteText>(`/api/vault?path=${encodeURIComponent(path)}`);
@@ -140,6 +170,13 @@ export function Vault() {
   const folders = f ? search.data : data?.folders;
   const listError = f ? search.error : error;
   const showsList = wide || !(path || missing);
+  const rows = useMemo(() => vaultRows(folders ?? []), [folders]);
+  const kinds = useMemo(() => rows.map((row) => row.kind), [rows]);
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const windowed = rows.length > WINDOW_FROM;
+  // Only while the list is shown: a phone reading a note has no scroller, and the list's return
+  // must watch the scroller it brings.
+  const win = useWindow({ scroller, list: rowsRef, kinds, estimates: ROW_ESTIMATE, enabled: showsList && windowed });
   // The list comes back where it was; a note opened by link (not by a click in the list) is
   // brought into view in it, once.
   const hasData = !!data;
@@ -148,8 +185,16 @@ export function Vault() {
     const el = scroller.current;
     if (!el || !hasData || !showsList) return;
     const row = asked ? el.querySelector<HTMLElement>(`[data-note="${CSS.escape(asked)}"]`) : null;
+    // A note not drawn (the list windowed) is found by its place among the rows.
+    const at = asked && !row && windowed ? rows.findIndex((r) => r.kind === "note" && r.path === asked) : -1;
     if (row && !clicked.current) row.scrollIntoView({ block: "nearest" });
-    else el.scrollTop = recallScroll("vault") ?? 0;
+    else if (at >= 0 && !clicked.current) {
+      const listTop = win.listTop();
+      const top = topToShow(win.offsets, at, el.scrollTop - listTop, el.clientHeight);
+      if (top !== null) el.scrollTop = listTop + top;
+    } else el.scrollTop = recallScroll("vault") ?? 0;
+    // The rows where the list now stands are drawn before the browser paints, not a frame later.
+    if (windowed) win.sync();
     clicked.current = false;
   }, [hasData, showsList, asked]);
 
@@ -175,44 +220,49 @@ export function Vault() {
             没有找到与“{filter.trim()}”相关的笔记。
           </Empty>
         ) : (
-          folders.map((folder) => {
-            const notes = folder.notes;
-            if (!notes.length && (f || !folder.notes.length)) return null;
-            return (
-              <div key={folder.name} className="mb-4">
-                <p className="px-2.5 pb-1 pt-2 text-2xs font-medium text-ink-3">{folderName(folder.name)}</p>
-                {/* A folder of notes (a task's workspace) under one heading, its notes beneath it: the
-                    folder's name is said once, not under every note. */}
-                {bySubfolder(notes).map((group) => (
-                  <div key={group.rest || "."} className={clsx(group.rest && "mt-1.5")}>
-                    {group.rest && (
-                      <p className="flex items-baseline gap-2 px-2.5 pb-0.5 pt-1" title={group.rest}>
-                        <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-2 first-letter:uppercase">{subfolderLabel(group.rest).name}</span>
-                        {subfolderLabel(group.rest).date && <span className="num shrink-0 text-2xs text-ink-3">{subfolderLabel(group.rest).date}</span>}
-                      </p>
-                    )}
-                    {group.notes.map((n) => (
-                      <button
-                        key={n.path}
-                        type="button"
-                        data-note={n.path}
-                        aria-current={path === n.path ? "page" : undefined}
-                        onClick={() => open(n.path)}
-                        className={clsx(
-                          "flex w-full items-center gap-2 rounded-md py-1.5 pr-2.5 text-left transition-colors",
-                          group.rest ? "pl-5" : "pl-2.5",
-                          path === n.path ? "bg-raised shadow-soft ring-1 ring-ink/[0.06]" : "hover:bg-ink/[0.035]",
-                        )}
-                      >
-                        <FileText className="h-3.5 w-3.5 shrink-0 text-ink-3" />
-                        <span className="min-w-0 flex-1 truncate text-sm text-ink first-letter:uppercase">{noteTitle(n.path)}</span>
-                      </button>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            );
-          })
+          <div ref={rowsRef}>
+            <RowGap px={win.span.before} />
+            {rows.slice(win.span.start, win.span.end).map((row) => {
+              switch (row.kind) {
+                case "folderFirst":
+                case "folder":
+                  return (
+                    <p key={row.key} data-row-kind={row.kind} className={clsx("px-2.5 pb-1 text-2xs font-medium text-ink-3", row.kind === "folder" ? "pt-6" : "pt-2")}>
+                      {folderName(row.name)}
+                    </p>
+                  );
+                case "group":
+                  // A folder of notes (a task's workspace) under one heading, its notes beneath it:
+                  // the folder's name is said once, not under every note.
+                  return (
+                    <p key={row.key} data-row-kind="group" className="flex items-baseline gap-2 px-2.5 pb-0.5 pt-2.5" title={row.rest}>
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-2 first-letter:uppercase">{row.name}</span>
+                      {row.date && <span className="num shrink-0 text-2xs text-ink-3">{row.date}</span>}
+                    </p>
+                  );
+                case "note":
+                  return (
+                    <button
+                      key={row.key}
+                      type="button"
+                      data-row-kind="note"
+                      data-note={row.path}
+                      aria-current={path === row.path ? "page" : undefined}
+                      onClick={() => open(row.path)}
+                      className={clsx(
+                        "flex w-full items-center gap-2 rounded-md py-1.5 pr-2.5 text-left transition-colors",
+                        row.nested ? "pl-5" : "pl-2.5",
+                        path === row.path ? "bg-raised shadow-soft ring-1 ring-ink/[0.06]" : "hover:bg-ink/[0.035]",
+                      )}
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-ink-3" />
+                      <span className="min-w-0 flex-1 truncate text-sm text-ink first-letter:uppercase">{noteTitle(row.path)}</span>
+                    </button>
+                  );
+              }
+            })}
+            <RowGap px={win.span.after} />
+          </div>
         )}
       </div>
     </div>
